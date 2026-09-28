@@ -31,7 +31,7 @@ The answer is that TAFB does not get them from anywhere -- TAFB *is* one of
 the four desks that draw them. The chart is the UNIFIED SURFACE ANALYSIS, a
 single hand analysis stitched every six hours by WPC (North America), OPC (the
 open Atlantic and Pacific), NHC/TAFB (the tropics) and HFO (Hawaii). The
-picture is the deliverable, but the vertices survive in two text products, and
+picture is the deliverable, but the vertices survive in text products, and
 those are what this module reads:
 
   ASUS02 KWBC (CODSUS)  the coded surface bulletin -- the whole unified
@@ -47,19 +47,23 @@ those are what this module reads:
                         from 02N to 18N", "The ITCZ continues from 10N32W to
                         09N51W."
 
-The third TWD, AXPQ20 from WFO Guam, is deliberately NOT read. It writes the
-west Pacific monsoon trough by island -- "through Chuuk, Pohnpei, and Kosrae"
--- and a parser that turned island names into a polyline would be inventing
-positions rather than reading them.
+  AXPQ20 (WFO Guam)     the west Pacific monsoon trough, 130E to 180, about
+                        once a day. Read for its POSITIONS only -- some days
+                        it writes the trough by island ("through Chuuk,
+                        Pohnpei, and Kosrae"), and a parser that turned
+                        island names into a polyline would be inventing
+                        positions rather than reading them; a day written
+                        that way is no line (see parse_guam).
 
 ...and the basins nobody analyzes
 ---------------------------------
 Between them TAFB's two discussions cover the Atlantic to the African coast
-and the East Pacific out to 140W, north of the equator. That is a third of
-the belt. The rest of it -- the Indian Ocean monsoon trough, the west and
-central Pacific, the southern-hemisphere branches -- is drawn by no desk that
-publishes coordinates, and a globe that simply stopped at 140W would be
-telling the reader the belt stops there.
+and the East Pacific out to 140W, north of the equator, and Guam's the west
+Pacific from 130E to the date line. The rest of it -- the Indian Ocean
+monsoon trough, the South China Sea, the central Pacific, the southern-
+hemisphere branches -- is drawn by no desk that publishes coordinates, and
+a globe that simply stopped at the desks' edges would be telling the reader
+the belt stops there.
 
 So where no desk analyzes, the belt is DETECTED, by the suite's own
 weather_maps.locate_itcz -- the zonal-wind reversal and the trade confluence
@@ -524,8 +528,13 @@ _SECTION = re.compile(r"^\s*\.\.\.\s*(.+?)\s*\.\.\.\s*$", re.M)
 # not one position, so it contributes nothing.
 _POS = re.compile(r"\b(\d{1,2}(?:\.\d)?)\s*([NS])\s*(\d{1,3}(?:\.\d)?)\s*([EW])\b",
                   re.I)
-# The axis of a wave: "has its axis near 53W", "is along 84W", "axis along 98W".
-_AXIS = re.compile(r"\b(?:axis|wave)\s+(?:is\s+)?(?:near|along|at)\s+"
+# The axis of a wave: "has its axis near 53W", "is along 84W", "axis along 98W",
+# "is analyzed along 69W". The participle is optional and was missing: the
+# 27 Sep 2026 AXNT20 wrote its one wave "is analyzed along 69W", read as no
+# wave at all, and the globe struck the Tropical waves row out.
+_AXIS = re.compile(r"\b(?:axis|wave)\s+(?:is\s+)?"
+                   r"(?:(?:now\s+)?(?:analyzed|located|positioned)\s+)?"
+                   r"(?:near|along|at)\s+"
                    r"(\d{1,3}(?:\.\d)?)\s*([EW])\b", re.I)
 # The domain sentence every TWD opens with: "from the Equator to 31N",
 # "from 03.4S to 30N". It is what a wave written only as "north of 03N" is
@@ -921,6 +930,155 @@ def tafb(timeout=20):
 
 
 # ---------------------------------------------------------------------------
+# WFO Guam: the west Pacific monsoon trough
+# ---------------------------------------------------------------------------
+# AXPQ20 PGUM, about once a day near 00Z: "the Western North Pacific between
+# the Equator and 25N from 130E to 180". It was left unread on the grounds
+# that it writes the trough by island ("through Chuuk, Pohnpei, and Kosrae"),
+# and some days it still does. But across the 80 issuances from 23 Jul to
+# 27 Sep 2026 most carry the axis as positions:
+#
+#   "The monsoon trough enters Guam's AOR at 20N130E and extends southeast
+#    through a col at 18N132E. It then continues to 13N130E, turning east
+#    and passes through Guam to 14N160E, turning east-southeast to
+#    12N170E, to exit the AOR at 9N180."
+#
+# So the positions are read and the island names are not: a run needs two
+# stated positions, and a day written in islands is still no line.
+#
+# The desk's own shorthand is read as positions too: "9N180" (the date line
+# carries no E or W), "crossing the Date Line near 7N", "beyond 25N near
+# 148E", and "13N140" with the E dropped (the whole AOR is east longitude).
+# Typos that cannot be a position ("185N130E", "6N1277E") match nothing.
+#
+# The trough is followed SENTENCE BY SENTENCE and only through sentences
+# whose subject IS the trough -- "The trough then...", "It then...", "Here,
+# the trough..." -- because the same section also carries positions that are
+# not the axis: "a low-level circulation ... just south of the trough near
+# 11.9N 157.2E", "a squall line ... from 15N131E to 16N136E", and "It's
+# currently positioned north of a line from 8N130E to 20N162E".
+GUAM_WMO = "AXPQ20"
+# The domain sentence, as (west, east, south, north) in 0-360 longitude.
+GUAM_DOMAIN = (130.0, 180.0, 0.0, 25.0)
+# It is a once-a-day product. Older than this and the desk's line is a day
+# behind the field it is drawn on; the detector takes the domain back.
+GUAM_MAX_AGE_H = 30.0
+_GUAM_SECTION = re.compile(r"^\s*(?:\.\.\.)?\s*MONSOON\s+TROUGH\s*\.\.\.\s*$",
+                           re.I | re.M)
+# Any other header line ends the section: "SURFACE TROUGHS...",
+# "...OTHER WEATHER SYSTEMS...", "TUTT...".
+_GUAM_NEXT = re.compile(r"^\s*(?:\.\.\.)?[A-Z][A-Z /()-]+\.\.\.\s*$|^\$\$",
+                        re.M)
+# A sentence whose subject is the trough. "A ... monsoon trough" (a second
+# fragment) is one too, but it starts a new run.
+_GUAM_SUBJECT = re.compile(
+    r"^\s*(?:(?:today|then|finally|currently)\s+"
+    r"|[\w'-]+(?:\s+[\w'-]+){0,3}\s*,\s*)*"
+    r"(?:the\s+(?:(?!surface\b|trade|upper\b|tutt\b)[\w-]+\s+){0,2}trough\b"
+    r"|it\b|this\s+trough\b|the\s+(?:center\s+)?axis\b"
+    r"|(?P<new>an?\s+(?:[\w-]+\s+){0,2}monsoon\s+trough\b))", re.I)
+# ...but not a sentence that locates the trough against a LINE (bounding
+# it, not tracing it), one about where it is GOING, or an "It" the desk
+# glosses as something else: "It (the moisture ribbon) then ... to near
+# 25N171E".
+_GUAM_NOT_AXIS = re.compile(r"\bof\s+a\s+line\b|\blooks\s+to\b|\bexpected\b"
+                            r"|\bover\s+the\s+(?:next|coming)\b"
+                            r"|^\s*it\s*\((?![^)]*trough)", re.I)
+# "20N130E", "13.5N143E", "13N140" (E implied), "9N180". Three-digit
+# longitude, not followed by another digit: "6N1277E" is nothing.
+_GUAM_POS = re.compile(r"\b(\d{1,2}(?:\.\d)?)\s*([NS])\s*(\d{3}(?:\.\d)?)"
+                       r"\s*([EW])?(?![\d])", re.I)
+_GUAM_DATELINE = re.compile(r"\bdate\s*line\b(?:\s+to\s+the\s+east)?\s+"
+                            r"(?:near|around|at|along)\s+"
+                            r"(\d{1,2}(?:\.\d)?)\s*([NS])\b", re.I)
+_GUAM_BEYOND = re.compile(r"\bbeyond\s+(\d{1,2}(?:\.\d)?)\s*([NS])\s+"
+                          r"(?:near|at|around)\s+(\d{3}(?:\.\d)?)\s*E\b", re.I)
+
+
+def _guam_positions(sentence):
+    """Every position in one axis sentence, in the order it is written, as
+    [lon 0-360, lat]."""
+    found = []
+    for m in _GUAM_POS.finditer(sentence):
+        lon = float(m.group(3))
+        if (m.group(4) or "E").upper() == "W":
+            lon = 360.0 - lon
+        found.append((m.start(), lon, _signed(m.group(1), m.group(2))))
+    for m in _GUAM_DATELINE.finditer(sentence):
+        found.append((m.start(), 180.0, _signed(m.group(1), m.group(2))))
+    for m in _GUAM_BEYOND.finditer(sentence):
+        found.append((m.start(), float(m.group(3)),
+                      _signed(m.group(1), m.group(2))))
+    # ...inside the AOR: "a disturbance near 8N172W" is past the date line
+    # and past the desk's own edge
+    return [[lon, lat] for _, lon, lat in sorted(found)
+            if abs(lat) <= 40.0 and 100.0 <= lon <= GUAM_DOMAIN[1]]
+
+
+def parse_guam(text):
+    """The monsoon trough out of one WFO Guam discussion, as belt runs in
+    the same shape parse_itcz hands back (`src` "guam", basin "west
+    pacific"), longitudes in 0-360 -- the whole AOR is 130E to 180, and the
+    date line stays 180 rather than wrapping to -180."""
+    body = ""
+    for m in _GUAM_SECTION.finditer(text or ""):
+        rest = text[m.end():]
+        nxt = _GUAM_NEXT.search(rest)
+        body += "\n" + (rest[:nxt.start()] if nxt else rest)
+    if not body.strip():
+        return []
+    chains, pts, kind, on_axis = [], [], "monsoon", False
+    for sentence in _BELT_SENTENCE.split(" ".join(body.split())):
+        wx = _BELT_WX.search(sentence)
+        axis = sentence[:wx.start()] if wx else sentence
+        subj = _GUAM_SUBJECT.search(axis)
+        # a lower-case start is the tail of a sentence a stray full stop
+        # cut in two: "...to 92C near 13N178E. before exiting ... at 12N180."
+        # -- the tail of an AXIS sentence, that is, and nothing else's
+        tail = on_axis and bool(re.match(r"\s*[a-z]", axis))
+        on_axis = bool(subj or tail) and not _GUAM_NOT_AXIS.search(axis)
+        if not on_axis:
+            continue
+        if subj and subj.group("new") and pts:
+            chains.append((kind, pts))
+            pts = []
+        if "ITCZ" in axis.upper() or "INTERTROPICAL" in axis.upper():
+            kind = "itcz"
+        for p in _guam_positions(axis):
+            if not pts or pts[-1] != p:
+                pts.append(p)
+    chains.append((kind, pts))
+    return [{"kind": k, "pts": [[round(x, 2), round(y, 2)] for x, y in p],
+             "basin": "west pacific", "src": "guam"}
+            for k, p in chains if len(p) >= 2]
+
+
+def guam(timeout=20, now=None):
+    """WFO Guam's newest discussion, read. Returns (runs, issued), or
+    ([], None) when there is none, it is older than GUAM_MAX_AGE_H, or it
+    carries no run of positions -- in every one of which the detector keeps
+    the west Pacific."""
+    try:
+        text, issued = latest_product(GUAM_WMO, timeout=timeout)
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("surface analysis: %s unavailable (%s)", GUAM_WMO, e)
+        return [], None
+    if not text or issued is None:
+        return [], None
+    age = ((now or datetime.now(timezone.utc)) - issued).total_seconds()
+    if age > GUAM_MAX_AGE_H * 3600.0:
+        log.info("surface analysis: %s is %.0f h old -- the detector keeps "
+                 "the west Pacific", GUAM_WMO, age / 3600.0)
+        return [], None
+    runs = parse_guam(text)
+    if not runs:
+        log.info("surface analysis: %s names no run of positions today",
+                 GUAM_WMO)
+        return [], None
+    return runs, issued
+
+
+# ---------------------------------------------------------------------------
 # The belt where no desk analyzes it
 # ---------------------------------------------------------------------------
 # The boxes weather_maps.locate_itcz is run over, in the GFS's own 0-360
@@ -932,6 +1090,12 @@ def tafb(timeout=20):
 # detected line through either and the reader gets two lines for one belt and
 # no way to tell which is which -- so the detector starts where the desks
 # stop, at 140W in the Pacific and below the equator everywhere.
+#
+# The one exception is WFO Guam's 130E-180, and it is deliberate: the west
+# Pacific box runs straight over it, because the detected axis there is what
+# Guam's few positions are drawn along (draw_on_field), and yield_to_desk
+# then takes the detected line out of Guam's domain on any day Guam wrote
+# the trough in positions. On a day it did not, the box keeps the ground.
 #
 # The boxes are also basin-shaped rather than one 300-degree band, because
 # locate_itcz carries its axis edge to edge of the frame it is given
@@ -1564,6 +1728,285 @@ def detect_itcz(timeout=60, boxes=DETECTOR_BOXES, mesh=None):
     return out, valid
 
 
+# --- Where two runs of one belt meet at a box edge ------------------------
+# The boxes are drawn around paperwork -- TAFB's AOR stops at 140W, and the
+# detector's north Indian and west Pacific boxes split at 105E -- and the belt
+# does not stop at either. Each side is analyzed on its own, so each arrives
+# at the edge at its own latitude: over twelve GFS analyses 22-27 Sep 2026
+# the west Pacific axis met TAFB's 140W endpoint a mean 2.2 deg off (north of
+# it seven times in eight, because TAFB carries the trough INTO its boundary
+# low and the u=0 line passes north of the centre), and the two detector
+# boxes met over Indochina up to 5.6 deg apart. On the globe that is a belt
+# with a step in it at exactly the meridian a desk's paperwork changes hands.
+#
+# So the ends are joined, and who moves is the same rule as everywhere else
+# in this module: a desk's stated position stands and the detected line bends
+# onto it; two detected lines meet halfway. The bend is a cosine taper long
+# enough that the line never climbs faster than SEAM_TAPER_SLOPE -- the same
+# drift weather_maps.ITCZ_SPAN_SLOPE lets the frame span wander -- so it reads
+# as the belt changing latitude and not as a kink. Two ends further apart
+# than SEAM_JOIN_MAX_DEG are left apart: that is two features, and a line
+# bent six degrees to meet the other is a line nobody analyzed.
+SEAM_REACH_DEG = 2.5        # two run ends this close in longitude share a seam
+SEAM_JOIN_MAX_DEG = 6.0     # ...and are joined if this close in latitude
+SEAM_TAPER_MIN_DEG = 6.0    # the shortest stretch a bend is spread over
+SEAM_TAPER_SLOPE = 0.5      # deg lat per deg lon the bend may climb at most
+
+
+def _run_ends(pts):
+    """(west index, east index) of a lat(lon) run, whichever way it is
+    written -- TAFB writes its runs westward, the detector eastward."""
+    return (0, len(pts) - 1) if pts[0][0] <= pts[-1][0] \
+        else (len(pts) - 1, 0)
+
+
+def _bend_end(pts, end, lat):
+    """`pts` with its `end` (index 0 or -1) moved to `lat`, the move spread
+    back along the run over a cosine taper, as a new list."""
+    import math
+    ex, ey = pts[end]
+    shift = lat - ey
+    span = max(SEAM_TAPER_MIN_DEG,
+               0.5 * math.pi * abs(shift) / SEAM_TAPER_SLOPE)
+    out = []
+    for x, y in pts:
+        d = abs(x - ex)
+        w = 0.5 * (1.0 + math.cos(math.pi * d / span)) if d < span else 0.0
+        out.append([x, round(y + shift * w, 2)])
+    return out
+
+
+def _end_choices(z, side):
+    """The vertex indices a run may be joined at on its `side` ("w"/"e").
+    A detected run: its own end. A desk's: every vertex on its extreme
+    meridian -- Guam's 27 Sep trough "enters ... at 20N130E ... through a col
+    at 18N132E ... then continues to 13N130E", and the belt coming in from
+    the west joins it at 13N, not at the col branch's 20N."""
+    w, e = _run_ends(z["pts"])
+    if z.get("src") == "gfs":
+        return [w if side == "w" else e]
+    xs = [p[0] for p in z["pts"]]
+    edge = min(xs) if side == "w" else max(xs)
+    return [k for k, x in enumerate(xs) if abs(x - edge) < 0.01]
+
+
+def _east_of(ax, bx):
+    """bx - ax in degrees east, across the date line when that is shorter:
+    Guam's trough ends on 180 and the detected run beyond it starts on -180."""
+    d = bx - ax
+    return d + 360.0 if d < -180.0 else d - 360.0 if d > 180.0 else d
+
+
+def join_belt_seams(runs):
+    """The belt's runs, with every detected run that stops at a box edge
+    joined onto the run waiting on the other side of it (see SEAM_REACH_DEG).
+
+    A desk's run is never moved: the detected one bends onto the desk's end
+    position and runs to it. Two detected runs each bend half the gap and
+    meet on the seam. Desk against desk is left alone -- TAFB's own breaks
+    ("it resumes south of Odalys") are the analysis, not a seam. Runs cut at
+    the antimeridian already share a vertex there and never pair up here.
+    """
+    runs = [dict(z, pts=[list(p) for p in z.get("pts") or []]) for z in runs]
+    pairs = []
+    for i, a in enumerate(runs):
+        if len(a["pts"]) < 2:
+            continue
+        for j, b in enumerate(runs):
+            if i == j or len(b["pts"]) < 2:
+                continue
+            if a.get("src") != "gfs" and b.get("src") != "gfs":
+                continue
+            for ae in _end_choices(a, "e"):
+                for bw in _end_choices(b, "w"):
+                    (ax, ay), (bx, by) = a["pts"][ae], b["pts"][bw]
+                    dx = _east_of(ax, bx)
+                    if -0.5 <= dx <= SEAM_REACH_DEG \
+                            and 0.0 < abs(by - ay) <= SEAM_JOIN_MAX_DEG:
+                        pairs.append((abs(dx) + abs(by - ay), i, ae, j, bw))
+    used, joined = set(), 0
+    for _d, i, ae, j, bw in sorted(pairs):
+        if (i, "e") in used or (j, "w") in used:
+            continue
+        used |= {(i, "e"), (j, "w")}
+        a, b = runs[i], runs[j]
+        (ax, ay), (bx, by) = a["pts"][ae], b["pts"][bw]
+        a_desk, b_desk = a.get("src") != "gfs", b.get("src") != "gfs"
+        if a_desk:
+            meet = [ax, ay]
+        elif b_desk:
+            meet = [bx, by]
+        else:
+            meet = [round(ax + 0.5 * _east_of(ax, bx), 2),
+                    round(0.5 * (ay + by), 2)]
+        for z, end, desk, east_end in ((a, ae, a_desk, True),
+                                       (b, bw, b_desk, False)):
+            if desk:
+                continue
+            # the meeting point in THIS run's own longitude frame: 180 is
+            # -180 to a run that starts on the far side of the date line
+            ex = z["pts"][end][0]
+            here = [ex + _east_of(ex, meet[0]), meet[1]]
+            pts = _bend_end(z["pts"], end, meet[1])
+            # ...and the detected run then reaches the meeting point itself,
+            # dropping whatever of it lay past the seam
+            if east_end:
+                keep = [p for p in pts if p[0] < here[0]]
+            else:
+                keep = [p for p in pts if p[0] > here[0]]
+            if end == 0:
+                keep = [here] + keep
+            else:
+                keep = keep + [here]
+            if len(keep) >= 2:
+                z["pts"] = keep
+        joined += 1
+    if joined:
+        log.info("surface analysis: %d belt seam(s) joined", joined)
+    return runs
+
+
+# --- A desk that writes a few positions, drawn on the model's trough -------
+# WFO Guam states the trough at three to six places across fifty degrees of
+# longitude, and some days at two: "enters the area near 11N130E ... passing
+# over the Marianas ... to beyond the Date Line near 10N" (24 Sep 2026). The
+# straight line between those two is 4 deg south of the Marianas it names,
+# and fit_itcz_to_field cannot reach that far: its window is
+# ITCZ_FIT_WINDOW_DEG either side of the straight line, sized for TAFB legs a
+# few degrees long.
+#
+# So between the desk's positions the line is the DETECTED trough, bent onto
+# every one of them locally (see _warp_leg): the desk's positions stand
+# exactly and the model supplies the shape between them. Where the model's
+# axis is more than GUAM_WARP_MAX_DEG from a position the desk wrote, it is
+# on some other feature at that longitude, and that leg falls back to the fit
+# and then to the desk's straight line.
+#
+# Scored on the six 00Z issuances 22-27 Sep 2026 against the 00Z GFS, two
+# ways: drop each interior position, draw from the rest, and measure the
+# miss at the one dropped; and the island passes the text names ("passes
+# through Guam", "through Rota", "across the Marianas" twice). Mean miss:
+#                                   held-out position   island pass
+#   straight between positions          2.31 deg          1.79 deg
+#   fit_itcz_to_field (TAFB's)          2.10              2.10
+#   offset carried linearly             1.57              0.89
+#   bent locally, bar at 3 deg          1.04              0.81
+#   bent locally, bar at 4 deg          0.71              0.31
+#   (the model's axis on its own        0.75              0.31)
+# The model's own axis sits within 3.1 deg of every stated position on those
+# days except the 27th's col branch (6.6 and 8.9 deg -- another branch
+# entirely), so the bar sits in that gap; at 3 it turned away the 25th's
+# 12N140E and 13N156E by a tenth of a degree each.
+GUAM_WARP_MAX_DEG = 4.0
+
+
+def _belt_curve(runs, basin):
+    """One basin's detected belt as a single lat(lon) curve in 0-360 --
+    the date-line cut _wrap_runs made, undone. (xs, ys) or None."""
+    import numpy as np
+    pts = [(x + 360.0 if x < 0 else x, y) for z in runs
+           if z.get("src") == "gfs" and z.get("basin") == basin
+           for x, y in z.get("pts") or []]
+    if len(pts) < 2:
+        return None
+    xs, k = np.unique(np.array([p[0] for p in pts]), return_index=True)
+    return xs, np.array([p[1] for p in pts])[k]
+
+
+def _warp_leg(p, q, curve):
+    """The detected curve between two stated positions, offset so it runs
+    through both: interior vertices only, in p -> q order. None when the leg
+    is short or steep (the desk's straight line stands), off the curve, or
+    further from it than GUAM_WARP_MAX_DEG at either end."""
+    import numpy as np
+    xs, ys = curve
+    (px, py), (qx, qy) = p, q
+    if abs(qx - px) < 1.0 or abs(qy - py) > abs(qx - px):
+        return None
+    lo, hi = min(px, qx), max(px, qx)
+    if lo < xs[0] - 0.5 or hi > xs[-1] + 0.5:
+        return None
+    dp = py - float(np.interp(px, xs, ys))
+    dq = qy - float(np.interp(qx, xs, ys))
+    if max(abs(dp), abs(dq)) > GUAM_WARP_MAX_DEG:
+        return None
+    inner = xs[(xs > lo) & (xs < hi)]
+    if px > qx:
+        inner = inner[::-1]
+    # Each position bends the curve onto itself over a cosine taper no
+    # steeper than SEAM_TAPER_SLOPE, and never past the middle of the leg,
+    # so every position is met exactly and a long leg is the model's own
+    # axis in between.
+    half = 0.5 * (hi - lo)
+
+    def _bend(d, dist):
+        span = min(half, max(SEAM_TAPER_MIN_DEG,
+                             0.5 * np.pi * abs(d) / SEAM_TAPER_SLOPE))
+        return d * np.where(dist < span,
+                            0.5 * (1.0 + np.cos(np.pi * dist / span)), 0.0)
+
+    lat = (np.interp(inner, xs, ys) + _bend(dp, np.abs(inner - px))
+           + _bend(dq, np.abs(inner - qx)))
+    return [[round(float(x), 2), round(float(y), 2)]
+            for x, y in zip(inner, lat)]
+
+
+def draw_on_field(runs, detected, mesh):
+    """A desk's runs of positions, each drawn leg by leg on the detected
+    trough (see GUAM_WARP_MAX_DEG), falling back to fit_itcz_to_field and
+    then to the straight leg. The positions ship as `anchors`; `fit` says
+    the model had a hand in what lies between them."""
+    try:
+        import weather_maps as wm
+    except Exception:                                          # noqa: BLE001
+        wm = None
+    out = []
+    for z in runs:
+        anchors = [list(p) for p in z.get("pts") or []]
+        curve = _belt_curve(detected, z.get("basin"))
+        cut = _belt_cut(mesh, anchors) if mesh is not None else None
+        line, shaped = [anchors[0]], False
+        for p, q in zip(anchors, anchors[1:]):
+            leg = _warp_leg(p, q, curve) if curve is not None else None
+            if leg is None and cut is not None and wm is not None:
+                try:
+                    fit = wm.fit_itcz_to_field([p, q], *cut)
+                except Exception:                              # noqa: BLE001
+                    fit = None
+                if fit and len(fit) > 2:
+                    leg = [[round(float(x), 2), round(float(y), 2)]
+                           for x, y in fit[1:-1]]
+            shaped = shaped or bool(leg)
+            line += (leg or []) + [q]
+        out.append({**z, "pts": line, "anchors": anchors,
+                    **({"fit": "gfs"} if shaped else {})})
+    return out
+
+
+def yield_to_desk(runs, domain):
+    """The detected runs with every vertex inside a desk's `domain` (0-360
+    box) taken out, split where it was cut -- the ground is the desk's once
+    it has analyzed it, and join_belt_seams then carries what is left onto
+    the desk's own ends."""
+    w, e, s, n = domain
+    out = []
+    for z in runs:
+        if z.get("src") != "gfs":
+            out.append(z)
+            continue
+        piece = []
+        for x, y in z.get("pts") or []:
+            if w <= (x + 360.0 if x < 0 else x) <= e and s <= y <= n:
+                if len(piece) >= 2:
+                    out.append({**z, "pts": piece})
+                piece = []
+            else:
+                piece.append([x, y])
+        if len(piece) >= 2:
+            out.append({**z, "pts": piece})
+    return out
+
+
 # How far a front box reaches over its neighbour before the detector sees it.
 # Sized from what has to clear the cut, not calibrated: the pair of
 # FRONT_EDGE_DEG masks that meet at a seam is 1.4 deg, forecast_maps smooths
@@ -2137,7 +2580,7 @@ def _build(timeout=25, want_storms=True, want_model=True):
     """
     out = {"fronts": [], "centers": [], "waves": [], "itcz": [],
            "storms": [], "sym": {}, "valid": "", "valid_fill": "",
-           "tafb": "", "model": "", "source": "",
+           "tafb": "", "guam": "", "model": "", "source": "",
            "colors": {"front": dict(FRONT_COLORS), "stnry_alt": STNRY_ALT,
                       "center": dict(CENTER_COLORS),
                       "wave": WAVE_COLOR, "itcz": ITCZ_COLOR,
@@ -2171,6 +2614,11 @@ def _build(timeout=25, want_storms=True, want_model=True):
     if tafb_got:
         src.append("NHC TAFB tropical weather discussion ("
                    + " · ".join(tafb_got) + ")")
+    # ...and the third desk, WFO Guam, for the west Pacific monsoon trough
+    guam_runs, guam_at = guam(timeout=timeout)
+    if guam_runs:
+        out["guam"] = _stamp(guam_at)
+        src.append(f"WFO Guam tropical weather discussion ({GUAM_WMO})")
     if want_model:
         # LAST, and appended rather than merged: the desks' features stay
         # first in every list so the viewer paints the analysis over the
@@ -2200,20 +2648,32 @@ def _build(timeout=25, want_storms=True, want_model=True):
             # same question: the detector answers it where nobody analyzed,
             # the fit answers it between two points somebody did.
             out["itcz"] = fit_belts(out["itcz"], mesh)
-        fitted = sum(1 for z in out["itcz"] if z.get("fit"))
-        out["itcz"] = out["itcz"] + belts
+        if guam_runs:
+            # Guam's few positions drawn on the detected trough, and the
+            # detected line then gives the desk its ground
+            guam_runs = draw_on_field(guam_runs, belts, mesh)
+            belts = yield_to_desk(belts, GUAM_DOMAIN)
+        fitted = sorted({z["src"] for z in out["itcz"] + guam_runs
+                         if z.get("fit")})
+        # ...and where the detector's boxes stop at a desk's edge or at each
+        # other, the belt is joined across the seam rather than stepped
+        out["itcz"] = join_belt_seams(out["itcz"] + guam_runs + belts)
         # ...and a detected front that is only the belt read twice goes,
         # weighed against every belt on the map, the desks' and the model's
         fronts = _drop_fronts_on_belts(fronts, out["itcz"])
         out["fronts"] = out["fronts"] + fronts
+        whose = {("tafb",): "TAFB's", ("guam",): "WFO Guam's"}.get(
+            tuple(fitted), "the desks'")
         did = ([]
                + (["detectors (ITCZ, fronts) where no desk analyzes"]
                   if belts or fronts else [])
-               + (["the analyzed belt drawn between TAFB's own positions"]
+               + ([f"the analyzed belt drawn between {whose} own positions"]
                   if fitted else []))
         if did:
             src.append(f"GFS 0.25° {ITCZ_LEVEL_HPA} hPa "
                        + " · ".join(did))
+    else:
+        out["itcz"] = out["itcz"] + guam_runs
     if want_storms:
         out["storms"] = storms(timeout=timeout)
         if out["storms"]:

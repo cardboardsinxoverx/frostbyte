@@ -3525,7 +3525,7 @@ ITCZ_MAX_COUNT  = 3           # at most N axes (e.g. a split ITCZ / twin trough,
                               # trade-wind gap into two analyzable branches)
 ITCZ_LON_OVERLAP = 0.25       # two axes sharing more than this fraction of the
                               # shorter one's longitude span are a fork, not two
-                              # features -> keep the equatorward (ITCZ) branch
+                              # features -> keep the one carrying more trough
 ITCZ_LABEL_MIN_SPAN_DEG = 16.0  # only an axis at least this wide seats the
                               # "ITCZ / MONSOON TROUGH" text without the label
                               # overhanging both ends of the line it names
@@ -3539,6 +3539,37 @@ ITCZ_LINK_GAP_DEG = 6.0       # deg of longitude a track may jump before it is
                               # closed. The ITCZ routinely goes briefly
                               # undetectable under a passing wave; it does not
                               # cease to exist for 6 degrees and then resume
+
+# A NAMED STORM'S OWN CIRCULATION IS NOT THE BELT. Every tropical cyclone puts a
+# u = 0 line with violent cyclonic shear straight through its centre, and two
+# storms side by side put a quasi-zonal one between them: on 27 Sep 2026 12Z
+# the East Pacific's strongest "axis" ran 135W-95W at 20.7N, stringing Odalys
+# and Polo together, five degrees north of the monsoon trough TAFB analyzed
+# south of both. TAFB's practice is to break the trough at a storm ("it
+# continues to the west of TD Eighteen-E", "it resumes south of Odalys"), and
+# the detector now does the same: no candidate within ITCZ_TC_DISC_DEG of a
+# storm-grade 850 hPa vorticity core.
+#
+# Storm-grade is read off the wind field alone, because the sector charts hand
+# this function nothing else. Relative vorticity smoothed at half a degree,
+# measured on that 12Z analysis at every storm on the map: named storms
+# 5.1-8.5e-4 s-1 (Odalys 50 kt the weakest), depressions and invests 0.6-3.0e-4
+# (a TD riding the trough is PART of it, and stays), the belt's own 99.9th
+# percentile 1.6e-4. The bar sits in the gap.
+#
+# The disc and the strongest-first de-fork below were chosen TOGETHER, scored
+# over twelve GFS analyses 22-27 Sep 2026 against the desks' own positions
+# (mean |lat error|, and how many were off by more than 3 deg):
+#                           globe WPac/Guam  EPac chart/TAFB  Atl chart/TAFB
+#   equatorward-first          1.15  3/22      2.79 23/52      1.04  3/39
+#   strongest-first            0.99  2/22      4.27 31/52      1.04  3/39
+#   strongest-first + 3 deg    0.99  2/22      2.37 16/52      1.04  3/39
+#   strongest-first + 4 deg    0.99  2/22      2.58 16/52      1.04  3/39
+# Strongest-first alone hands the East Pacific to its hurricanes; the disc is
+# what makes it safe, and 3 deg scored better than 4.
+ITCZ_TC_VORT = 4.0e-4         # s-1, cyclonic, at ITCZ_TC_SMOOTH_DEG
+ITCZ_TC_SMOOTH_DEG = 0.5      # deg: light, so a storm's core keeps its peak
+ITCZ_TC_DISC_DEG = 3.0        # deg around each core with no candidates
 
 # --- Frame-spanning (analysis convention) ---------------------------------
 # Detection above is a DETECTOR: it answers "where is the reversal / confluence
@@ -3701,6 +3732,8 @@ def locate_itcz(lon2d, lat2d, u, v, extent=None):
                  & (lon2d <= extent[1] - ITCZ_EDGE_DEG)
                  & (lat2d >= extent[2] + ITCZ_EDGE_DEG)
                  & (lat2d <= extent[3] - ITCZ_EDGE_DEG))
+    if ITCZ_TC_DISC_DEG > 0:
+        zone &= ~_itcz_storm_discs(lon2d, lat2d, u, v)
     if not zone.any():
         return []
 
@@ -3817,11 +3850,25 @@ def locate_itcz(lon2d, lat2d, u, v, extent=None):
 
     # De-fork: two axes stacked at the SAME meridians (e.g. off West Africa the
     # ITCZ near 12N and the Saharan intertropical-discontinuity near 20N) would
-    # draw as a fork. Walk candidates equatorward-first and keep one only if it
-    # doesn't overlap an already-kept axis in longitude — so the ITCZ proper
-    # wins and the poleward branch is dropped, while a genuinely SPLIT ITCZ
-    # (separate longitude bands, no overlap) keeps both.
-    out.sort(key=lambda t: (abs(float(np.mean(t[2]))), -t[0]))
+    # draw as a fork. Walk candidates STRONGEST-first -- mean cyclonic shear
+    # times path length, the same number every track was just ranked by --
+    # and keep one only if it doesn't overlap an already-kept axis in
+    # longitude, while a genuinely SPLIT ITCZ (separate longitude bands, no
+    # overlap) keeps both. Equatorward only breaks a tie.
+    #
+    # It used to walk equatorward-first, and the overlap test is against the
+    # SHORTER span, so any fragment lying south of the belt inside its
+    # longitudes won outright. The 27 Sep 2026 12Z west Pacific: the monsoon
+    # trough ran 123E-141W at a mean 13.3N (WFO Guam's analysis that morning:
+    # 13N130E, Guam, 14N160E, 12N170E, 9N180) and was dropped for an 11-deg
+    # piece at 8.8N between 152W and 141W, which the frame span then carried
+    # the whole width of the basin -- a belt 5-6 deg south of the one Guam
+    # drew, and 1.7 deg off TAFB's 11N140W where the two meet.
+    #
+    # Strongest-first is only safe because a named storm's core is already
+    # out of the candidates (ITCZ_TC_DISC_DEG): without that, the u = 0 line
+    # strung between two hurricanes out-shears any belt and wins every fork.
+    out.sort(key=lambda t: (-t[0], abs(float(np.mean(t[2])))))
     kept = []
     for cand in out:
         _, xs, ys = cand
@@ -3849,6 +3896,34 @@ def _itcz_dphi(lat2d):
     the denominator every meridional derivative in this section divides by."""
     d = np.gradient(lat2d, axis=0)
     return np.where(np.abs(d) < 1e-6, np.nan, d)
+
+
+def _itcz_storm_discs(lon2d, lat2d, u, v):
+    """Cells within ITCZ_TC_DISC_DEG of a storm-grade 850 hPa vorticity core
+    (see ITCZ_TC_VORT): one core per connected patch over the bar, at its
+    peak. Cyclonic is positive in both hemispheres."""
+    from scipy.ndimage import label, maximum_position
+    dlat = np.nanmedian(np.abs(np.diff(lat2d[:, 0]))) if lat2d.shape[0] > 1 else 0.25
+    sig = ITCZ_TC_SMOOTH_DEG / max(float(dlat), 1e-6)
+    us = _nan_gaussian(u, sig)
+    vs = _nan_gaussian(v, sig)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        dx = 111e3 * np.cos(np.radians(lat2d)) * np.gradient(lon2d, axis=1)
+        dy = 111e3 * np.gradient(lat2d, axis=0)
+        zeta = (np.gradient(vs, axis=1) / dx
+                - np.gradient(us, axis=0) / dy) * np.sign(lat2d)
+    hot = np.isfinite(zeta) & (zeta >= ITCZ_TC_VORT) \
+        & (np.abs(lat2d) <= ITCZ_BELT_LAT + ITCZ_TC_DISC_DEG)
+    out = np.zeros(lat2d.shape, dtype=bool)
+    lab, n = label(hot)
+    if not n:
+        return out
+    for r, c in maximum_position(np.where(hot, zeta, 0.0), lab,
+                                 range(1, n + 1)):
+        cx, cy = lon2d[r, c], lat2d[r, c]
+        out |= np.hypot((lon2d - cx) * np.cos(np.radians(cy)),
+                        lat2d - cy) <= ITCZ_TC_DISC_DEG
+    return out
 
 
 def _itcz_belt_zone(lat2d, us, vs):

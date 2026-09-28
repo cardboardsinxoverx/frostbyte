@@ -971,10 +971,11 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
             tcsym: false,
             /* ...and, under the belt, HOW MUCH MODEL is in it: whether
                the detected half draws at all, and whether the analyzed
-               half is drawn between TAFB's stated positions or ruled
-               straight between them. On by default because the belt
-               switch is the ask and the field is what makes it answer
-               outside TAFB's two basins and between their coordinates --
+               half is drawn between the desks' stated positions (TAFB's,
+               WFO Guam's) or ruled straight between them. On by default
+               because the belt switch is the ask and the field is what
+               makes it answer outside the desks' basins and between their
+               coordinates --
                a reader who wants the bulletin and nothing else unticks it
                (see the rack's nested row). */
             itczgfs: true,
@@ -6362,9 +6363,11 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
              cursor is their coordinates or the field's reading of the
              stretch between them */
           var zfit = Zh.fit && LY.itczgfs;
+          /* ...and WHICH desk: TAFB's two basins, or WFO Guam's west
+             Pacific, which writes once a day and a few positions at a time */
           near(zfit ? Zh.pts : (Zh.anchors || Zh.pts),
-               (Zh.kind === "monsoon" ? "Monsoon trough (TAFB)"
-                                      : "ITCZ (TAFB)")
+               (Zh.kind === "monsoon" ? "Monsoon trough (" : "ITCZ (")
+               + (Zh.src === "guam" ? "WFO Guam" : "TAFB") + ")"
                + (zfit ? "  \u00b7  drawn between its stated positions on "
                          + "GFS 850 hPa" : ""));
         }
@@ -8272,6 +8275,12 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
       /* the analyzed runs the model also had a hand in: same rung, because
          it is the same question -- how much GFS is in this layer */
       var ZF = ZR.filter(function (z) { return z.fit; }).length;
+      /* ...and whose line it fitted: TAFB's, WFO Guam's, or both */
+      var ZD = {};
+      ZR.forEach(function (z) {
+        if (z.fit) ZD[z.src === "guam" ? "guam" : "tafb"] = 1; });
+      var ZW = ZD.guam && ZD.tafb ? "the desks'"
+             : ZD.guam ? "Guam's" : "TAFB's";
       rows.push(["check", "itcz", null, "ITCZ / monsoon trough",
                  A ? ZR.length : 0]);
       /* the detected half unfolds UNDER the belt switch and only while it
@@ -8280,8 +8289,10 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
          rack noise about nothing */
       if ((ZG || ZF) && LY.itcz)
         rows.push(["check", "itczgfs", null,
-                   !ZG ? "\u00b7 GFS fit, between TAFB's own points"
-                       : ZF ? "\u00b7 GFS detector, and TAFB's line fitted"
+                   !ZG ? "\u00b7 GFS fit, between " + ZW + " own points"
+                       : ZF ? "\u00b7 GFS detector, and " + ZW
+                              + (ZD.guam && ZD.tafb ? " lines" : " line")
+                              + " fitted"
                             : "\u00b7 GFS detector, where no desk analyzes",
                    ZG + ZF]);
       rows.push(["check", "tcsym", null, "\u{1F300} Tropical cyclones",
@@ -13249,6 +13260,11 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
                    ? " (" + OV.sfc.valid_fill + " beyond)" : ""));
     if ((LY.waves || LY.itcz) && OV.sfc && OV.sfc.tafb)
       bits.push("TAFB " + OV.sfc.tafb);
+    /* ...and WFO Guam's, which writes once a day near 00Z: its trough can
+       be most of a day older than TAFB's beside it, and the line says so */
+    if (LY.itcz && OV.sfc && OV.sfc.guam &&
+        (OV.sfc.itcz || []).some(function (z) { return z.src === "guam"; }))
+      bits.push("WFO Guam " + OV.sfc.guam);
     /* ...and a THIRD clock where the belt is detected rather than drawn:
        that half is a model analysis hour, and it is not TAFB's. */
     var isGfs = function (z) { return z.src === "gfs" || z.fit === "gfs"; };

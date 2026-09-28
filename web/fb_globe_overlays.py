@@ -47,8 +47,9 @@ from:
     analysis    fb_sfc_analysis -- the WPC/OPC/NHC unified surface
                 analysis out of its own coded bulletin, plus TAFB's
                 tropical wave axes and ITCZ / monsoon trough read from
-                the Tropical Weather Discussions, in the drawn charts'
-                own front colors; and, over the basins no desk
+                the Tropical Weather Discussions, WFO Guam's west
+                Pacific monsoon trough read from its own, in the drawn
+                charts' own front colors; and, over the basins no desk
                 publishes, weather_maps.locate_itcz reading a global
                 GFS 850 hPa analysis -- the sector charts' own detector,
                 shipped apart from the hand analysis and labelled apart
@@ -67,13 +68,14 @@ Wire format
                "valid": "...", "extent": [...]},
      "sfc":   {"fronts": [{kind, pts:[[lon,lat]..]}], "centers": [...],
                "waves": [{lon, lat0, lat1, open}],
-               "itcz": [{kind, pts, src: "tafb"|"gfs",
+               "itcz": [{kind, pts, src: "tafb"|"guam"|"gfs",
                           anchors, fit: "gfs" -- an analyzed run drawn
                           between its own stated positions at the field's
                           resolution, `anchors` being what the desk wrote}],
                "storms": [...], "sym": {hu/ts/td: <b64 png>},
                "colors": {...}, "valid": "09Z 9 Sep",
-               "tafb": "06Z 9 Sep", "model": "06Z 9 Sep",
+               "tafb": "06Z 9 Sep", "guam": "00Z 9 Sep" (or ""),
+               "model": "06Z 9 Sep",
                "source": "..."},
      "built": "2026-09-05T20:44:00Z"}
 
