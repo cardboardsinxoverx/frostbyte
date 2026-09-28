@@ -387,7 +387,23 @@ def _get(url, timeout, extra=None, params=None):
                   f"{url} (front-end fault; nothing to follow).")
     return r
 
+# What the last list_cycles() could tell: HEADs asked, and how many got an
+# ANSWER (200, or the 403/404 that mean "no such file"). A probe where none
+# did is "could not look", not "no run" -- a NOMADS outage used to print
+# 'CYCLES none' like a storm the model does not run, and the Tropical Models
+# rota filed both as a failure.
+_HEADS = {"asked": 0, "answered": 0}
+
+# The exit code and line for "no run of this model for this storm is posted"
+# (the tc_recon / tc_diagnostics contract; see fb_trop_auto.EXIT_NOTHING): a
+# finished run with nothing to make. HAFS-B did not run on invest EP91 at all
+# (2026-09-28), and the rota asked every half hour, logging a failure each time.
+EXIT_NOTHING = 10
+NOTHING_SAID = "no run of this model is posted for this storm"
+
+
 def _head_ok(url):
+    _HEADS["asked"] += 1
     if _blocked[0]:
         return False
     for _try in range(3):
@@ -403,8 +419,10 @@ def _head_ok(url):
                                       timeout=8, verify=False)
                     _note_status(r.status_code)
             if r.status_code == 200:
+                _HEADS["answered"] += 1
                 return True
             if r.status_code in (403, 404):
+                _HEADS["answered"] += 1
                 return False              # definitive miss (Akamai 403s absent paths)
         except Exception:
             pass
@@ -417,6 +435,7 @@ def list_cycles(storm_id, model):
     md = MODELS[model]
     sid = _storm_sid(storm_id)
     _, _, name = _first_guess(storm_id)
+    _HEADS.update(asked=0, answered=0)
     hits = []
     for cyc in _recent_cycles():
         found = False
@@ -437,8 +456,21 @@ def list_cycles(storm_id, model):
             if found:
                 break
     hits = sorted(set(hits), reverse=True)
+    if not hits and cycles_unknown():
+        # No CYCLES line: both of the GUI's probes read "no line and a
+        # non-zero exit" as a failed probe, which is what this is.
+        print(f"NOMADS did not answer any of {_HEADS['asked']} cycle probes, "
+              f"so whether {storm_id} has a {model} run is unknown.",
+              file=sys.stderr, flush=True)
+        return hits
     print("CYCLES " + (",".join(f"{c:%Y%m%d%H}" for c in hits) if hits else "none"), flush=True)
     return hits
+
+
+def cycles_unknown():
+    """Did the last list_cycles() ask NOMADS and hear nothing back? (A crawl
+    of the legacy models asks no HEADs, and its listing is its answer.)"""
+    return _HEADS["asked"] > 0 and _HEADS["answered"] == 0
 
 
 # ---- product registry --------------------------------------------------------------------
@@ -2003,7 +2035,10 @@ def main():
         print(__doc__); return
     verb = a[0].lower()
     if verb == 'cycles':
-        list_cycles(a[1].upper(), _split_model(a[2] if len(a) > 2 else 'hfsa')[0]); return
+        list_cycles(a[1].upper(), _split_model(a[2] if len(a) > 2 else 'hfsa')[0])
+        if cycles_unknown():
+            sys.exit(1)
+        return
     if verb == 'products':
         for k, v in PRODUCTS.items():
             print(f"{k:14s} {v['label']}")
@@ -2013,7 +2048,13 @@ def main():
     cyc = datetime.strptime(a[4], '%Y%m%d%H').replace(tzinfo=timezone.utc) if len(a) > 4 and a[4].lower() != 'latest' \
         else (list_cycles(storm_id, model) or [None])[0]
     if cyc is None:
-        print("[DEBUG] No available cycles found on NOMADS for this storm/model."); return
+        if cycles_unknown():
+            print("SCRIPT FAILED: NOMADS did not answer the cycle probe, so "
+                  "whether this storm has a run is unknown.", flush=True)
+            sys.exit(1)
+        print("[DEBUG] No available cycles found on NOMADS for this storm/model.")
+        print(f"NOTHING_TO_MAKE {NOTHING_SAID}", flush=True)
+        sys.exit(EXIT_NOTHING)
     if verb == 'plot':
         render_frame(storm_id, model, product, cyc, int(a[5]) if len(a) > 5 else 0,
                      domain=domain)
