@@ -1327,7 +1327,14 @@ def test_the_payload_is_the_fan_and_says_what_is_built(page, tmp_path):
          "ECMWF Ensemble",
          "ECMWF AIFS", "AIGFS", "AIGEFS", "ECMWF AIFS Ensemble",
          "CFS", "NBM", "FrostByte Blend"]
-    assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("CONUS"))
+    # The card's own catalog -- less the HREF's and the SREF's groups while
+    # they are not the model (2026-09-28: their charts are theirs alone, and
+    # their buttons are how in; fb_codmodels.ENS_OWN).
+    import fb_codmodels                                          # noqa: PLC0415
+    model = win.fcst_model.currentText()
+    assert [c["group"] for c in st["catalog"]] == [
+        g for g in win._fcst_groups("CONUS")
+        if g not in fb_codmodels.ENS_OWN or g == model]
     assert st["window"] == [0, 48] and st["step"] == "6"
     assert [s["label"] for s in st["sectors"]][:2] == \
         ["CONUS", "Pacific Northwest"]

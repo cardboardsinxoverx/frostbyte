@@ -1640,3 +1640,81 @@ def test_the_analysis_pane_prints_the_reason_the_rota_gives(host):
     # ...and with nothing wrong, the slot says what it always said.
     owner._ana_state = lambda: ("idle", "")
     assert "appears here" in mb.payload()["empty"]
+
+
+# ---------------------------------------------------------------------------
+# HREF and SREF (2026-09-28): their product groups only while they are the
+# model; their buttons always work, landing on their nearest own chart; and
+# leaving goes back to the chart before
+# ---------------------------------------------------------------------------
+class EnsCard(Owner):
+    GROUPS = {"Surface": ["Surface Forecast (MSLP)", "2 m Temperature"],
+              "Precip & Clouds": ["Total Precip Accumulation",
+                                  "Simulated Reflectivity (HRRR/NAM3k)"],
+              "HREF": list(G.HREF_PRODUCTS),
+              "SREF": list(G.SREF_PRODUCTS)}
+
+    def __init__(self):
+        super().__init__()
+        self.fcst_model.clear()
+        self.fcst_model.addItems(["RRFS", "HRRR", "HREF", "SREF", "GFS"])
+        self.fcst_model.setCurrentText("RRFS")
+        self._FCST_MODEL_MAX = {"RRFS": 60, "HRRR": 48, "HREF": 48,
+                                "SREF": 87, "GFS": 384}
+        self.fcst_map_group.clear()
+        self.fcst_map_group.addItems(list(self.GROUPS))
+        self.fcst_map_type.clear()
+        self.fcst_map_type.addItems([i for v in self.GROUPS.values() for i in v])
+        self.fcst_map_group.setCurrentText("Precip & Clouds")
+        self.fcst_map_type.setCurrentText("Simulated Reflectivity (HRRR/NAM3k)")
+
+    def _fcst_groups(self, code):
+        return dict(self.GROUPS)
+
+
+@pytest.fixture
+def ens(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path / "preview"))
+    owner = EnsCard()
+    return owner, fb_codmodels.ModelBrowser(owner)
+
+
+def test_the_ensembles_own_groups_show_only_on_their_model(ens):
+    owner, mb = ens
+    groups = [c["group"] for c in mb._catalog()]
+    assert "HREF" not in groups and "SREF" not in groups, groups
+    owner.fcst_model.setCurrentText("HREF")
+    groups = [c["group"] for c in mb._catalog()]
+    assert "HREF" in groups and "SREF" not in groups, groups
+
+
+def test_the_href_button_works_from_any_chart_and_says_where_it_goes(ens):
+    owner, mb = ens
+    m = {x["name"]: x for x in mb._models()}
+    assert not m["HREF"]["off"], "HREF was dim, the only way in its own group"
+    assert m["HREF"]["tip"] == "Switches to HREF PMM Composite Reflectivity."
+    assert not m["SREF"]["off"]
+
+
+def test_into_href_and_back_again(ens):
+    owner, mb = ens
+    mb._pick_model("HREF")
+    assert owner.fcst_model.currentText() == "HREF"
+    assert owner.fcst_map_group.currentText() == "HREF"
+    assert owner.fcst_map_type.currentText() == "HREF PMM Composite Reflectivity"
+    # every other model is a way back, to the chart before HREF
+    m = {x["name"]: x for x in mb._models()}
+    assert not m["RRFS"]["off"], m["RRFS"]["tip"]
+    mb._pick_model("RRFS")
+    assert owner.fcst_model.currentText() == "RRFS"
+    assert owner.fcst_map_group.currentText() == "Precip & Clouds"
+    assert owner.fcst_map_type.currentText() == "Simulated Reflectivity (HRRR/NAM3k)"
+
+
+def test_a_counterpart_is_the_nearest_chart_of_their_own():
+    href, sref = list(G.HREF_PRODUCTS), list(G.SREF_PRODUCTS)
+    assert fb_codmodels._counterpart("Total Precip Accumulation", href) == "HREF PMM 1-h QPF"
+    assert fb_codmodels._counterpart("2 m Temperature", sref) == "SREF Mean 2 m Temperature"
+    assert fb_codmodels._counterpart("0-3 km Storm-Relative Helicity", sref) \
+        == "SREF Prob 0-3 km SRH ≥ 200"
+    assert fb_codmodels._counterpart("500 mb Relative Vorticity", href) == href[0]
