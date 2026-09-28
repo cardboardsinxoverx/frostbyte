@@ -160,8 +160,16 @@ LITE_BAND = 0.055
 LITE_FOOT = 0.018
 
 
+# The header is MEASURED at the canvas's 100 dpi and SAVED at the plate's
+# (~175 in the pane look, 200 for a product), and small type sets a few
+# percent wider at the higher resolution: a 6.8 pt source list measured 911 px
+# wide printed at 950, ate the whole gap, and ran into the title
+# (2026-09-28). The fit plans for the wider of the two.
+TEXT_SLACK = 1.06
+
+
 def _wrap_title_rows(fig, t_title, t_right, x0, x1, top, rule_y,
-                     keep=0.85, gap_frac=0.02):
+                     keep=0.85, gap_frac=0.02, title_share=0.34):
     """Break the minimal row's title onto two rows when one row would have to
     shrink below `keep` of its size to fit beside the stamp. Breaks after a
     " — " or ": " when there is one near the middle (the product and its
@@ -183,9 +191,16 @@ def _wrap_title_rows(fig, t_title, t_right, x0, x1, top, rule_y,
         if len(words) < 2:
             return
         span = float(x1) - float(x0)
-        avail = span * (1 - gap_frac) - (_w(t_right) if t_right is not None
-                                         else 0.0)
-        if avail <= 0 or _w(t_title) <= avail / keep:
+        # The stamp as _fit_header_row will LEAVE it: capped so the title keeps
+        # `title_share` of the row. Measured at its full size, a long source
+        # list left no room at all, the break was never tried, and the title
+        # went straight to an ellipsis ("Southe…", 2026-09-28).
+        right_w = 0.0
+        if t_right is not None:
+            right_w = min(_w(t_right) * TEXT_SLACK,
+                          (1.0 - title_share - gap_frac) * span)
+        avail = span * (1 - gap_frac) - right_w
+        if avail <= 0 or _w(t_title) * TEXT_SLACK <= avail / keep:
             return
         fs = t_title.get_fontsize()
         probe = fig.text(0, -1, "", fontsize=fs, fontweight='bold')
@@ -269,11 +284,11 @@ def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
                     right_floor,
                     t_right.get_fontsize() * max(0.6, cap / max(_w(t_right),
                                                                 1e-6))))
-        avail = span - (_w(t_right) if t_right is not None else 0.0) \
-            - gap_frac * span
+        avail = span - (_w(t_right) * TEXT_SLACK if t_right is not None
+                        else 0.0) - gap_frac * span
         if avail <= 0:
             return
-        w = _w(t_title)
+        w = _w(t_title) * TEXT_SLACK
         for _ in range(8):
             if w <= avail:
                 return
@@ -282,7 +297,7 @@ def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
                 t_title.set_fontsize(floor)
                 break
             t_title.set_fontsize(fs)
-            w = _w(t_title)
+            w = _w(t_title) * TEXT_SLACK
         # Still over at the floor: trim, with an ellipsis so it reads as
         # trimmed rather than as a title someone forgot to finish.
         #
@@ -294,7 +309,7 @@ def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
         # the one thing this exists to stop. An ellipsis alone says the row is
         # full, which is true, and is legible in a way an overprint is not.
         txt = t_title.get_text()
-        while txt and _w(t_title) > avail:
+        while txt and _w(t_title) * TEXT_SLACK > avail:
             txt = txt[:-2]
             t_title.set_text((txt.rstrip() + "\u2026") if txt.strip()
                              else "\u2026")
@@ -311,6 +326,37 @@ LITE_GUTTER_IN = 0.22
 # "FROSTBYTE" left under half a point over a 0.9 pt rule, and on a short
 # figure the rule ran through them. 0.58 leaves about a point of air.
 LITE_BRAND_CLEAR_EM = 0.58
+
+
+# THE MINIMAL ROW SAYS ITS SOURCES SHORT. A blended surface analysis names
+# eight of them, and at full length ("RAP RUN 17Z · RTMA RUN 17Z · GFS RUN
+# 12Z · RRFS RUN 15Z · NDBC BUOY · METAR · IEM MESONETS · WPC SFC ANALYSIS")
+# the list plus the valid time filled the row and the title beside it was cut
+# to "Southe…" (Evan, 2026-09-28: "shorten it so the title fits"). Every
+# source stays named; each just says less: a model run is its model and hour,
+# an obs network its short name. The broadcast plate's chip keeps the long
+# form -- it has room, and drops whole sources off the end when it does not.
+_SHORT_SOURCE = {"NDBC BUOY": "NDBC", "IEM MESONETS": "IEM",
+                 "WPC SFC ANALYSIS": "WPC", "NWS WATCHES/WARNINGS": "NWS WWA",
+                 "SPC WATCH BOXES": "SPC WATCHES",
+                 "SPC SIG-SEVERE HATCH": "SPC SIG HATCH"}
+_RUN_LABEL = re.compile(r"^(\S+) RUN (\d{2}Z)$")
+
+
+def compact_stamp(stamp):
+    """`stamp` (take_stamp's ' · ' list) in the minimal row's short form."""
+    out = []
+    for part in str(stamp or "").split(" · "):
+        part = part.strip()
+        if not part:
+            continue
+        part = _RUN_LABEL.sub(r"\1 \2", part)
+        part = _SHORT_SOURCE.get(part, part)
+        if part.startswith("METAR ("):
+            part = "METAR"
+        if part not in out:
+            out.append(part)
+    return " · ".join(out)
 
 
 def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
@@ -384,7 +430,7 @@ def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
     y = top - LITE_BAND * 0.62
     t_title = fig.text(x0, y, (title or "").strip(), color='white', fontsize=fs,
                        fontweight='bold', ha='left', va='center', zorder=40)
-    right_bits = [b for b in ((stamp or '').strip(), (sub_text or '').strip()) if b]
+    right_bits = [b for b in (compact_stamp(stamp), (sub_text or '').strip()) if b]
     t_right = None
     if right_bits:
         t_right = fig.text(x1, y, '   ·   '.join(right_bits), color=accent,
