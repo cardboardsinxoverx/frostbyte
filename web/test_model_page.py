@@ -1564,3 +1564,53 @@ def test_the_icons_say_what_they_are_where_there_is_room(page, tmp_path):
     """, tmp_path)
     assert got["narrow"] == [False] * 4, "words laid over the chart itself"
     assert got["wide"] == [True] * 4, "the icons stayed bare circles beside empty matte"
+
+
+def test_the_rail_drops_a_model_list_the_model_strip_already_says(page, tmp_path):
+    """2026-09-28: "Simulated Reflectivity (HRR…" -- the rail cut its rows off
+    on a parenthesis naming the models, which the strip above says lit or dim."""
+    cat = [{"group": "Precip & Clouds",
+            "items": ["Simulated Reflectivity (HRRR/NAM3k)", "Surface Forecast (MSLP)",
+                      "Dust Optical Depth (NASA GEOS)", "Near-Surface Smoke (HRRR)",
+                      "Echo Chart (HRRR)", "Echo Chart (RRFS)"]},
+           {"group": "Wind Shear", "items": ["Sfc-6 km Bulk Shear"]}]
+    got = _run(page, """
+      const row = l => E('prod-' + l.replace(/[^A-Za-z0-9]+/g, '_'));
+      const read = () => NEXT.catalog[0].items.map(l => [row(l).textContent, row(l).title]);
+      W.FB_SET(NEXT);
+      const fcst = read(), shear = E('grp-Wind_Shear').textContent;
+      W.FB_SET(Object.assign({}, NEXT, {mode: 'Analysis'}));
+      console.log(JSON.stringify({fcst, shear, ana: read().map(x => x[0])}));
+    """, tmp_path, next_state=_state(catalog=cat, group="Precip & Clouds",
+                                     product="Surface Forecast (MSLP)"))
+    names = [t for t, _tip in got["fcst"]]
+    assert names == ["Simulated Reflectivity", "Surface Forecast (MSLP)",
+                     "Dust Optical Depth (NASA GEOS)", "Near-Surface Smoke",
+                     "Echo Chart (HRRR)", "Echo Chart (RRFS)"], names
+    assert [tip for _t, tip in got["fcst"]] == cat[0]["items"], "the full name left the tooltip"
+    assert got["shear"] == "Shear"
+    assert got["ana"] == cat[0]["items"], "the Analysis side has no model strip to say it"
+
+
+def test_a_frame_of_another_size_is_fit_at_its_own(page, tmp_path):
+    """Evan, 2026-09-28: "this chart looks warped" -- a 1.46:1 map on screen at
+    1.2:1. The page learned a frame's size once per key and drew every later
+    frame into that box, so a chart re-rendered at another size under the
+    same key (a taller legend band; the pane look's key moved to the side)
+    was stretched."""
+    got = _run(page, """
+      const resize = () => pending.forEach(i => {
+        if (/frame_006/.test(i.src)) { i.naturalWidth = i.width = 1734; i.naturalHeight = i.height = 1145; }
+      });
+      resize(); flush(); r.settle();
+      const a = [S().natW, S().natH, S().hour];
+      E('fh6').dispatch('click', {}); r.settle();
+      resize(); flush(); r.settle();
+      const b = [S().natW, S().natH, S().hour];
+      E('fh0').dispatch('click', {}); r.settle(); flush(); r.settle();
+      const c = [S().natW, S().natH, S().hour];
+      console.log(JSON.stringify({a, b, c}));
+    """, tmp_path)
+    assert got["a"] == [1600, 1024, 0]
+    assert got["b"] == [1734, 1145, 6], "the new frame was drawn into the old one's box"
+    assert got["c"] == [1600, 1024, 0]

@@ -746,7 +746,16 @@ function drawNow() {
   unsayUnreadable();
   ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
   ctx.clearRect(0, 0, s.W, s.H);
-  if (!natW) { natW = f.w; natH = f.h; }
+  /* EVERY FRAME IS DRAWN AT ITS OWN SIZE. The size used to be learned once
+     and kept until the key or the map's extent changed, so a chart drawn
+     again at another size under the same key -- the analysis rota's next
+     render with a taller legend band, a fan's hours re-rendered once the
+     pane look's key moved to the side -- was stretched into the old one's
+     box (Evan, 2026-09-28: "this chart looks warped", a 1.46:1 map shown
+     at 1.2:1). A frame of another size is fit again. */
+  if (f.w && f.h && (f.w !== natW || f.h !== natH)) {
+    natW = f.w; natH = f.h; fitted = false;
+  }
   if (!fitted) { fit(); return; }
   ctx.save();
   ctx.setTransform(s.dpr * scale, 0, 0, s.dpr * scale, s.dpr * tx, s.dpr * ty);
@@ -1298,7 +1307,33 @@ function buildRows() {
    and a thirty-row list read top to bottom (Evan, 2026-09-21). */
 var GROUP_SHORT = {"Hazards (WWA)": "Hazards", "Observed Precip": "Obs Precip",
                    "Severe 14-Day": "14-Day Svr", "Precip & Clouds": "Precip",
-                   "Aviation Wx": "Aviation"};
+                   "Aviation Wx": "Aviation", "Wind Shear": "Shear"};
+/* A trailing "(HRRR/NAM3k)" names the models that draw the chart -- which
+   the model strip already says, lit or dim, on the Forecast side -- and it
+   is what cut the rail's rows off ("Simulated Reflectivity (HRR…", 2026-09-28).
+   Those rows are shown without it, the whole name kept as the tooltip. A
+   parenthesis that says what the chart IS ("(MSLP)", "(NASA GEOS)") stays,
+   and so does any name that would then read the same as another row's. */
+var MODEL_TOKEN = /^(HRRR|RAP|RRFS|NAM|NAM ?3 ?km?|GFS|ECMWF|ICON|GDPS|RDPS|UKMET|HREF|SREF|NBM|CFS|AIFS|AIGFS|GEFS|GEPS)$/i;
+function bareLabel(label) {
+  var m = /^(.*\S)\s*\(([^()]*)\)$/.exec(String(label));
+  if (!m) return label;
+  var toks = m[2].split(/\s*[\/,]\s*/);
+  return toks.every(function (t) { return MODEL_TOKEN.test(t); }) ? m[1] : label;
+}
+function rowNames(cat) {
+  var out = {}, seen = {};
+  if (S.mode !== "Forecast") return out;
+  cat.forEach(function (c) {
+    (c.items || []).forEach(function (l) {
+      var b = bareLabel(l);
+      out[l] = b;
+      seen[b] = (seen[b] || 0) + 1;
+    });
+  });
+  for (var l in out) if (out[l] !== l && seen[out[l]] > 1) out[l] = l;
+  return out;
+}
 function paramLevel(label) {
   var m = /^(\d{3,4} mb|\d+ PVU)\b/.exec(String(label));
   return m ? m[1] : null;
@@ -1308,6 +1343,7 @@ function buildProducts() {
   clear(host);
   EL.__groups = {};
   var cat = S.catalog || [];
+  var names = rowNames(cat);
   if (openGroup == null || !cat.some(function (c) { return c.group === openGroup; })) openGroup = S.group || (cat[0] && cat[0].group) || null;
   var pick = mk("div", "catPick", "catpick");
   host.appendChild(pick);
@@ -1337,7 +1373,7 @@ function buildProducts() {
         panel.appendChild(mk("div", null, "lvl", lvl));
         last = lvl;
       }
-      var b = mk("button", "prod-" + label.replace(/[^A-Za-z0-9]+/g, "_"), (label === S.product && c.group === S.group) ? "selected" : "", label);
+      var b = mk("button", "prod-" + label.replace(/[^A-Za-z0-9]+/g, "_"), (label === S.product && c.group === S.group) ? "selected" : "", names[label] || label);
       b.title = label;
       b.addEventListener("click", function () { emit({kind: "param", group: c.group, label: label}); });
       panel.appendChild(b);
