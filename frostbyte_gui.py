@@ -4805,6 +4805,13 @@ GLOBE_FAIL_COOLDOWN_MAX_S = 3 * 3600
 # a radar mosaic every two, and a warning is issued the moment it is issued.
 # Nothing is fetched at all unless a switch is on (see _globe_overlay_tick).
 GLOBE_OVERLAY_REFRESH_S = 5 * 60
+# ...but a LAUNCH opens on the last session's sky up to this old. The splash
+# holds for the imagery pane's first sky, and under a five-minute window
+# every relaunch ten or twenty minutes after the last one sat out the whole
+# 75 s leash on a fresh fetch (2026-09-28). The bundle is adopted, the pane
+# shows it with its own valid time, and the tick fetches a new one at once
+# -- adopting is the first answer, not the last (see _adopt, _tick).
+GLOBE_OVERLAY_ADOPT_S = 2 * 3600
 
 # How old the storm globe may be before opening it re-asks the feeds. The
 # advisory cycle is six-hourly and the b-decks update on the same beat, so
@@ -10675,7 +10682,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
     def _adopt(self, path):
         import time
         try:
-            if time.time() - os.path.getmtime(path) > GLOBE_OVERLAY_REFRESH_S:
+            if time.time() - os.path.getmtime(path) > GLOBE_OVERLAY_ADOPT_S:
                 return
             with open(path, "r", encoding="utf-8") as fh:
                 blob = fh.read().strip()
@@ -39999,6 +40006,13 @@ class WeatherLauncherApp(QMainWindow):
                          getattr(self, "_satrad_imgstyle", "sandwich"),
                          "--frame-cache", os.path.join(gdir, "satrad_frames"),
                          "--prewarm", str(SatRadGlobePanel.PREWARM_LEVEL),
+                         # a launch opens on a whole base already on disk
+                         # (fb_globe_overlays.PREWARM_BOOT_FRESH_S); this is
+                         # the only warm that says so -- the panel's own
+                         # keeps the rota's clock
+                         "--prewarm-boot-fresh",
+                         str(int(__import__("fb_globe_overlays")
+                                 .PREWARM_BOOT_FRESH_S)),
                          "--prewarm-first",
                          f"{self._satrad_first_lon():.1f}", "0.0"])
             logging.info("satrad globe: boot warm started (level %d, "
@@ -40039,6 +40053,14 @@ class WeatherLauncherApp(QMainWindow):
                 else:
                     self._satrad_warm_line = (
                         "sharpening level %d — %d of %d" % (z, done, total))
+            elif bits[0] == "WARM_BASE_OK" and len(bits) >= 2:
+                # Said on the splash as what it is: the base on disk is
+                # whole and will do to open on, and it refreshes behind
+                # the window rather than under the splash.
+                self._satrad_warm_line = (
+                    "the world imagery on disk is whole (%s min old) — "
+                    "it refreshes behind the window" % bits[1])
+                self._satrad_warm_frac = 1.0
             elif bits[0] == "WARM_LEVEL" and len(bits) >= 2:
                 if int(bits[1]) >= GO.WORLD_BASE_LEVEL:
                     self._satrad_base_ready = True

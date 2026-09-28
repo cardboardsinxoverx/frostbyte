@@ -2976,11 +2976,49 @@ def _tile_is_fresh(cache_dir, tag, z, tx, ty, within=PREWARM_FRESH_S,
 # birds, two pictures each under the Sandwich, at ~9 s a picture.
 PREWARM_EUMET_TILE_S = 90.0
 
+# WHAT A LAUNCH WILL OPEN ON. The splash holds for the world base (level 1,
+# eighteen tiles), and the warm judged it by the rota's clock -- thirty
+# minutes -- so every relaunch more than half an hour after the last warm
+# rebuilt most of the base under the splash: 119 s of a 231 s launch on
+# 2026-09-28, between relaunches ten and twenty minutes apart. What the
+# splash is FOR is a globe that is whole ("DO NOT SHARPEN IMAGES UNTIL THE
+# FULL GLOBE HAS LOADED"), and a complete base an hour old is whole; the
+# current scan is the warm's job, and it carries on doing it behind the open
+# window. So a launch opens on a base whose every tile STANDS (_tile_stands:
+# every bird the world has) and is younger than this -- twice it over the
+# Meteosat-only ground, whose rota clock is already four times longer. A
+# first launch of the day, a missing tile or a tile short of a bird still
+# waits under the splash as before.
+PREWARM_BOOT_FRESH_S = 2 * 3600
+
+
+def _base_will_do(cache_dir, tag, cells, within_of, got, cov, ext):
+    """(True, oldest age in s) when every level-1 cell in `cells` -- (tx, ty,
+    box) -- holds a standing tile younger than within_of(box); else (False,
+    None)."""
+    import glob
+    oldest = 0.0
+    for tx, ty, box in cells:
+        if not _tile_is_fresh(cache_dir, tag, WORLD_BASE_LEVEL, tx, ty,
+                              within=within_of(box), box=box, birds=got,
+                              cov=cov, ext=ext):
+            return False, None
+        names = glob.glob(os.path.join(
+            cache_dir, "tile_%s_%d_%d_%d_*.json" % (tag, WORLD_BASE_LEVEL,
+                                                    tx, ty)))
+        newest = max(os.path.basename(n)[:-len(".json")].rsplit("_", 1)[-1]
+                     for n in names)
+        age = (_loop_anchor()
+               - datetime.strptime(newest, "%Y%m%d%H%M")).total_seconds()
+        oldest = max(oldest, age)
+    return True, oldest
+
 
 def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
             cache_dir=None, product=SAT_DEFAULT_PRODUCT, birds=None,
             max_tiles=SAT_FOCUS_TILES, stop=None, progress=None,
-            first=None, level_done=None, eumet_tile_s=None):
+            first=None, level_done=None, eumet_tile_s=None,
+            boot_fresh=None, base_ok=None):
     """Build the pyramid over the WHOLE GLOBE, into the cache.
 
     The focus pyramid only ever built the ground someone was looking at,
@@ -3023,11 +3061,6 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
                              fits=fits)
 
     ext = list(extent or WORLD_EXTENT)
-    world, got, _stamps, fits, cov = _world_pass(
-        ext, ppd, _mosaic, src_of, imagery, cache_dir, 12, tag=tag)
-    if not got or cov is None:
-        log.warning("prewarm: no world pass to measure coverage against")
-        return 0
     import sector_map as SM
 
     def _slider_sees(box):
@@ -3039,6 +3072,48 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
             if _bird_window(SM, sid, box, 4.0, 4.0) is not None:
                 return True
         return False
+
+    # A LAUNCH may open on the base already on disk (PREWARM_BOOT_FRESH_S),
+    # judged against the newest world on disk too -- which birds it had and
+    # where each one reaches -- so the answer costs no network at all: the
+    # live world pass below was 25 s of a launch on its own. Nothing cached
+    # (a first launch) is simply no answer, and the walk below is the wait.
+    if boot_fresh and level_done is not None:
+        _w, c_got, _st, _f, c_cov = _world_pass(
+            ext, ppd, _mosaic, src_of, imagery, cache_dir, 12,
+            any_bucket=True, tag=tag)
+        if c_got and c_cov is not None:
+            d = FOCUS_L0_DEG / (2 ** WORLD_BASE_LEVEL)
+            base = []
+            for ty in range(int(math.ceil(180.0 / d))):
+                for tx in range(int(round(360.0 / d))):
+                    b = _focus_tile_box(WORLD_BASE_LEVEL, tx, ty)
+                    if min(abs(b[2]), abs(b[3])) > PREWARM_MAX_LAT:
+                        continue
+                    b = [max(b[0], ext[0]), min(b[1], ext[1]),
+                         max(b[2], ext[2]), min(b[3], ext[3])]
+                    # ground no bird gives the merge any weight has no
+                    # tile to wait for -- the warm builds nothing there
+                    if (b[1] - b[0] >= 0.25 and b[3] - b[2] >= 0.25
+                            and _birds_needed(b, c_got)):
+                        base.append((tx, ty, b))
+            ok, oldest = _base_will_do(
+                cache_dir, tag, base,
+                lambda b: (boot_fresh if _slider_sees(b) else 2 * boot_fresh),
+                c_got, c_cov, ext)
+            if ok:
+                log.info("prewarm: the base on disk will do to open on "
+                         "(oldest tile %.0f min); refreshing it behind the "
+                         "window", oldest / 60.0)
+                if base_ok:
+                    base_ok(oldest)
+                level_done(WORLD_BASE_LEVEL, 0)
+
+    world, got, _stamps, fits, cov = _world_pass(
+        ext, ppd, _mosaic, src_of, imagery, cache_dir, 12, tag=tag)
+    if not got or cov is None:
+        log.warning("prewarm: no world pass to measure coverage against")
+        return 0
 
     bucket = _loop_anchor().strftime("%Y%m%d%H%M")
     built = 0
@@ -4264,6 +4339,13 @@ def main(argv=None):
                     metavar=("LON", "LAT"),
                     help="fill outward from this point, so a warm cut short "
                          "has sharpened the ground the session opens facing")
+    ap.add_argument("--prewarm-boot-fresh", type=float, default=None,
+                    metavar="SECONDS",
+                    help="with --prewarm: say the world base is ready at once "
+                         "(WARM_BASE_OK, WARM_LEVEL) when every level-1 tile "
+                         "on disk stands and is younger than this (twice it "
+                         "over Meteosat-only ground), then refresh it anyway "
+                         "-- what a launch opens on; see PREWARM_BOOT_FRESH_S")
     ap.add_argument("--prewarm", type=int, default=None, metavar="LEVEL",
                     help="build the pyramid over the WHOLE GLOBE up to this "
                          "level, into --frame-cache, and write no bundle: "
@@ -4334,10 +4416,14 @@ def main(argv=None):
         def _level(z, built):
             print("WARM_LEVEL %d %d" % (z, built), flush=True)
 
+        def _base_ok(oldest_s):
+            print("WARM_BASE_OK %d" % int(round(oldest_s / 60.0)), flush=True)
+
         n = prewarm(extent=a.extent, mode=a.sat_mode, ppd=a.sat_ppd,
                     levels=a.prewarm, cache_dir=a.frame_cache,
                     product=a.sat_product, first=a.prewarm_first,
                     progress=_say, level_done=_level,
+                    boot_fresh=a.prewarm_boot_fresh, base_ok=_base_ok,
                     eumet_tile_s=(PREWARM_EUMET_TILE_S
                                   if a.eumetview_budget > 0 else None))
         print("WARM_DONE %d" % n, flush=True)
