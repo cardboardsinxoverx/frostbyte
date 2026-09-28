@@ -17607,7 +17607,56 @@ class WeatherLauncherApp(QMainWindow):
         self._search_bar.setObjectName("SearchBar")
         self._search_bar.setCursor(Qt.CursorShape.PointingHandCursor)
         self._search_bar.clicked.connect(self._open_palette)
-        search_row.addWidget(self._search_bar, 1)
+        # A launcher, not a field: it keeps its own width and the Recent chips
+        # beside it take the slack.
+        self._search_bar.setMinimumWidth(250)
+        self._search_bar.setMaximumWidth(430)
+        search_row.addWidget(self._search_bar)
+
+        # THE RIBBON, FOLDED IN (2026-09-28). It was a second band under
+        # this one -- Recent, Folders, Reference, Jobs -- and every tab below
+        # paid ~56 px of height for it; the Charts page's chart is fit by
+        # height, so that was map not drawn. Its contents live on this row
+        # now: the Recent chips beside the search, the two folders and the
+        # four references behind a button each, and the Jobs toggle at the
+        # end (the dock's own header at the bottom carries Clear finished).
+        #
+        # Jump-to chips: the user's recent products (padded with the curated
+        # QUICKSTART_PRODUCTS on a fresh install). Populated in _refresh_chips()
+        # once the product index exists — a click reveals the tab and arms the
+        # pickers but deliberately does NOT run, so a stray click can't fire a
+        # job (and the forecaster still gets to set the hour/model first).
+        # A FitRow, not a box: the chips show while they fit and the tail ones
+        # step out on a narrow window, instead of five chips' width becoming
+        # the whole launcher's minimum (see FitRow).
+        chip_host = QWidget()
+        chip_host.setToolTip("Recent products — a click opens its tab with the "
+                             "pickers set; nothing runs until you say so.")
+        self._chip_bar = FitRow(chip_host, spacing=PAD_S)
+        search_row.addWidget(chip_host, 1)
+        search_row.addWidget(_rule(vertical=True))
+
+        # One level up from the file, and the whole tree. "This product" is
+        # the product's own folder, holding every dated run of it -- it used
+        # to open the ROOT and be called "Open output folder", which is what
+        # people pressed when they wanted their map. The map itself is
+        # 📁 Folder on the product bar.
+        self._folders_btn = QPushButton("\U0001F4C1  Folders")
+        self._folders_btn.setObjectName("Outline")
+        self._folders_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._folders_btn.setProperty("fbMenu", True)
+        self._folders_btn.setToolTip("Open the output folders in the file manager.")
+        fmenu = QMenu(self._folders_btn)
+        a = fmenu.addAction("\U0001F4C1  This product's folder",
+                            self._open_parent_product_folder)
+        a.setToolTip("Every dated run of the product on screen (or of your "
+                     "most recent saved result). Ctrl+Shift+O")
+        a = fmenu.addAction("\U0001F5C2  The whole output tree",
+                            self._open_output_folder)
+        a.setToolTip("Every product, every date. Ctrl+O")
+        fmenu.setToolTipsVisible(True)
+        self._folders_btn.setMenu(fmenu)
+        search_row.addWidget(self._folders_btn)
         # Presets sit beside the search bar rather than in Settings: a preset is
         # something you reach for while setting up a product, and a control you
         # have to leave the product tab to find is a control nobody uses. The
@@ -17636,98 +17685,31 @@ class WeatherLauncherApp(QMainWindow):
         self.header_products_btn.clicked.connect(self._reopen_last_products)
         self.header_products_btn.setEnabled(False)
         search_row.addWidget(self.header_products_btn)
+        # The Jobs toggle lands here once the dock is built (see the Jobs
+        # dock section) -- before the Help button, which stays in the corner.
+        self._header_jobs_slot = QHBoxLayout()
+        self._header_jobs_slot.setContentsMargins(0, 0, 0, 0)
+        self._header_jobs_slot.setSpacing(PAD_S)
+        search_row.addLayout(self._header_jobs_slot)
         # The reference desk software keeps a Help affordance in the same
-        # corner; ours opens the shortcut sheet, which nothing else lists.
+        # corner. Ours was the shortcut sheet alone; with the ribbon folded in
+        # it is the Reference group too -- the sheet first, since that is what
+        # it always opened (F1 still does).
         self._shortcuts_btn = QPushButton("?")
         self._shortcuts_btn.setObjectName("Outline")
-        self._shortcuts_btn.setFixedWidth(34)
+        self._shortcuts_btn.setProperty("fbMenu", True)
         self._shortcuts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._shortcuts_btn.setToolTip("Keyboard shortcuts  (F1)")
-        self._shortcuts_btn.clicked.connect(self._show_shortcuts)
+        self._shortcuts_btn.setToolTip("Shortcuts, the course and the guides")
+        hmenu = QMenu(self._shortcuts_btn)
+        hmenu.addAction("\u2328  Keyboard shortcuts\tF1", self._show_shortcuts)
+        hmenu.addSeparator()
+        hmenu.addAction("\U0001F393  FrostByte School",
+                        lambda: self._open_weather_school())
+        hmenu.addAction("\U0001F4D5  User Guide\tF2", self._open_user_guide)
+        hmenu.addAction("\U0001F4D0  Theory & Math", self._open_theory)
+        self._shortcuts_btn.setMenu(hmenu)
         search_row.addWidget(self._shortcuts_btn)
         outer.addWidget(header)
-
-        # --- Ribbon ------------------------------------------------------
-        # The app-wide command strip, borrowed wholesale from the reference:
-        # controls in CLUSTERS, each cluster captioned in small caps and
-        # fenced off by a hairline rule. This is what stops a toolbar reading
-        # as a wall — the eye gets told where one group ends before it has to
-        # read a single button label.
-        #
-        # It also empties the bottom of the window. Recent used to be a loose
-        # row up here while the folder and documentation buttons were a
-        # second loose row down there, sharing a strip with the Jobs toggle
-        # and the helper text. Same buttons, four named groups, one band.
-        ribbon = QWidget()
-        ribbon.setObjectName("Ribbon")
-        ribbon.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        rib = QHBoxLayout(ribbon)
-        rib.setContentsMargins(PAD_S, PAD_XS, PAD_S, PAD_XS)
-        rib.setSpacing(0)
-
-        # Jump-to chips: the user's recent products (padded with the curated
-        # QUICKSTART_PRODUCTS on a fresh install). Populated in _refresh_chips()
-        # once the product index exists — a click reveals the tab and arms the
-        # pickers but deliberately does NOT run, so a stray click can't fire a
-        # job (and the forecaster still gets to set the hour/model first).
-        # A FitRow, not a box: the chips show while they fit and the tail ones
-        # step out on a narrow window, instead of five chips' width becoming
-        # the whole launcher's minimum (see FitRow).
-        chip_host = QWidget()
-        self._chip_bar = FitRow(chip_host, spacing=PAD_S)
-        rib.addWidget(_ribbon_group([chip_host], "Recent", stretch=True), 1)
-        rib.addWidget(_rule(vertical=True))
-
-        # One level up from the file: the product's own folder, holding every
-        # dated run of it. This used to open the ROOT of the output tree and be
-        # called "Open output folder", which is what people pressed when they
-        # wanted their map — and the root is a hundred product folders none of
-        # which is obviously theirs. The map itself is 📁 Folder on the product
-        # bar; this is the browse-around button, and says so.
-        parent_btn = _btn("\U0001F4C1 This product", self._open_parent_product_folder,
-                          width=None, kind="ghost")
-        parent_btn.setToolTip(
-            "Open the product folder for the result on screen — one level up "
-            "from the map, so you see every dated run of that product. Nothing "
-            "on screen: the product of your most recent saved result.\n"
-            "For the map itself, use 📁 Folder on the Preview tab's product "
-            "bar.")
-        # The whole tree. It was buried three clicks deep in Settings, which is
-        # a strange place to keep the folder all your work lands in.
-        tree_btn = _btn("\U0001F5C2 Output tree", self._open_output_folder,
-                        width=None, kind="ghost")
-        tree_btn.setToolTip("Open the root of the output tree — every product, "
-                            "every date.")
-        rib.addWidget(_ribbon_group([parent_btn, tree_btn], "Folders"))
-        rib.addWidget(_rule(vertical=True))
-
-        # (📍 Pick a point lived here as a group of its own. It is on the
-        # Mesoanalysis tab's sub-tab strip now — see setup_mesoanalysis_tab.)
-
-        # Bundled documentation — always one click away on every tab.
-        # The course leads the group: it's the one reference somebody reads
-        # end to end, and it belongs beside the two PDFs, not only on Guides.
-        school_btn = _btn("\U0001F393 FrostByte School",
-                          lambda _=False: self._open_weather_school(),
-                          width=None, kind="ghost")
-        school_btn.setToolTip(
-            "Open the Weather School course page (GUIDES/weather-school.html) "
-            "— the full course, in the app.")
-        guide_btn = _btn("\U0001F4D5 User Guide", self._open_user_guide,
-                         width=None, kind="ghost")
-        theory_btn = _btn("\U0001F4D0 Theory & Math", self._open_theory,
-                          width=None, kind="ghost")
-        keys_btn = _btn("\u2328 Shortcuts", self._show_shortcuts,
-                        width=None, kind="ghost")
-        rib.addWidget(_ribbon_group([school_btn, guide_btn, theory_btn, keys_btn],
-                                    "Reference"))
-        rib.addWidget(_rule(vertical=True))
-
-        # The Jobs group is assembled here but its widgets are made below,
-        # with the dock they control — see the Jobs dock section.
-        self._ribbon_jobs_slot = rib
-        outer.addWidget(ribbon)
-
         # The window keeps the native OS title bar (minimize / maximize /
         # close); no in-app title strip is drawn above the tabs.
         self.tabs = QTabWidget()
@@ -17815,12 +17797,13 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Jobs dock -------------------------------------------------------
         # The dock sits under the tabs, with its own header above it and a
-        # copy of its controls in the ribbon's last group. (The Interactive
-        # toggle lives in the Storm Tracker row, built later in
+        # copy of its toggle near the end of the window's header row. (The
+        # Interactive toggle lives in the Storm Tracker row, built later in
         # setup_specialty_plots_tab.)
         # The dock answers to two toggles that say the same thing: the one in
-        # the ribbon, and one on the dock's OWN header at the bottom of the
-        # window. The header went away when these controls moved up to the
+        # the header row (the ribbon's, until 2026-09-28 folded the ribbon
+        # into that row), and one on the dock's OWN header at the bottom of
+        # the window. The header went away when these controls moved up to the
         # ribbon, and Evan, 2026-09-20, looking at the bottom of the window
         # where the jobs are: "put the minimize button back for the jobs
         # section at the bottom." A panel you fold is folded from its own
@@ -17828,10 +17811,7 @@ class WeatherLauncherApp(QMainWindow):
         # are looking at is the long way round.
         self._jobs_toggles = []
         self._jobs_toggle = self._make_jobs_toggle()
-        clear_btn = _btn("Clear finished", self._clear_finished_jobs,
-                         width=None, kind="ghost")
-        self._ribbon_jobs_slot.addWidget(
-            _ribbon_group([self._jobs_toggle, clear_btn], "Jobs"))
+        self._header_jobs_slot.addWidget(self._jobs_toggle)
 
         # The dock's header. It stays on screen while the dock is folded --
         # it is the only way back -- and leaves with the last job card, so an
@@ -19519,7 +19499,10 @@ class WeatherLauncherApp(QMainWindow):
                 f"  background:{C('inset')}; color:{C('cyan')};"
                 f"  border:1px solid {C('border')}; border-radius:13px;"
                 # Stands ROW_H tall like every other control on the strip.
+                # Normal weight said here: the ribbon's own QSS used to, and
+                # on the header row a bold chip outshouts the buttons.
                 "   padding:5px 14px; min-height:15px; font-size:11px;"
+                "   font-weight:normal;"
                 "}"
                 f"QPushButton:hover {{ border:1px solid {C('cyan')};"
                 f"  background:{C('outline_btn_hover')}; }}")
@@ -19927,8 +19910,8 @@ class WeatherLauncherApp(QMainWindow):
 
     def _make_jobs_toggle(self):
         """One more button that folds the Jobs dock, registered so the text
-        and the flash reach every copy. The ribbon has one; the dock's own
-        header has the other."""
+        and the flash reach every copy. The window's header row has one; the
+        dock's own header has the other."""
         b = QPushButton()
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.setStyleSheet(self._jobs_toggle_style(C("cyan")))
@@ -19998,7 +19981,7 @@ class WeatherLauncherApp(QMainWindow):
         self._refresh_status()
 
     def _update_jobs_toggle_text(self):
-        """Put the live count on the ribbon's Jobs button.
+        """Put the live count on the header row's Jobs button.
 
         With the dock auto-hiding when it is empty, the button is the only
         thing on screen that says whether anything is running — so it says how
@@ -21903,8 +21886,24 @@ class WeatherLauncherApp(QMainWindow):
         corner = QWidget()
         corner.setObjectName("Row")
         ch = QHBoxLayout(corner)
-        ch.setContentsMargins(0, 0, PAD_XS, PAD_XS)
+        ch.setContentsMargins(0, 0, PAD_XS, 0)
+        ch.setSpacing(PAD_S)
+        # Everything on this strip stands 26 px tall, not the house 30, and
+        # the strip has no top or bottom margin: a corner widget is only ever
+        # as tall as the tab bar less its overlap -- about 29 px for these
+        # text-only sub-tabs on Evan's screen -- and once the Charts page's
+        # row joined Pick a point, its 30 px Saved-look combo (and then a
+        # 2 px margin each side) made the row taller than that and the
+        # buttons' tops were cut off (Evan, 2026-09-28, twice). A parent's
+        # sheet outranks the window's.
+        corner.setStyleSheet(
+            "QPushButton { min-height: 12px; max-height: 12px; }"
+            "QPushButton#Param { min-height: 14px; max-height: 14px; }"
+            "QComboBox { min-height: 12px; max-height: 12px; }")
         ch.addWidget(self.locator_btn)
+        # The Charts page's Analysis | Forecast row joins this corner when the
+        # page is built (_build_model_browser), in front of Pick a point.
+        self._meso_corner_lay = ch
         self.meso_subtabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
 
         # -- Browse: the panel wants every pixel, so no scroll wrap ----------
@@ -26400,8 +26399,24 @@ class WeatherLauncherApp(QMainWindow):
             "background — clicking it is instant.")
         row.addWidget(self._mb_ana_btn)
         row.addWidget(self._mb_fcst_btn)
-        row.addStretch(1)
-        host.layout().insertWidget(0, swap)
+        # ON THE SUB-TAB STRIP (2026-09-28). This row was a band of its own
+        # over the page, ~38 px the chart -- fit by height -- never got. The
+        # strip it moves to had nothing on it but two tabs and Pick a point,
+        # and it shows only while Products is the sub-tab in front, since
+        # every control on it is the Charts page's.
+        corner_lay = getattr(self, "_meso_corner_lay", None)
+        if corner_lay is not None:
+            swap.setObjectName("Row")
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addSpacing(PAD_L)
+            corner_lay.insertWidget(0, swap)
+            self._mb_mode_row = swap
+            self.meso_subtabs.currentChanged.connect(
+                lambda _i: self._sync_mb_mode_row())
+            self._sync_mb_mode_row()
+        else:
+            row.addStretch(1)
+            host.layout().insertWidget(0, swap)
         # ONE PLACE TO PICK A PRODUCT. The launcher column beside this held a
         # group + product combo per region — a second product picker, sitting
         # next to this one, offering the same catalogue. Evan, 2026-09-15:
@@ -39213,6 +39228,16 @@ class WeatherLauncherApp(QMainWindow):
         "npolar": (None, "arc_polar_product", "on_run_arctic_polar"),
         "spolar": (None, "polar_product", "on_run_antarctica_polar"),
     }
+
+    def _sync_mb_mode_row(self):
+        """The Analysis | Forecast row is on the sub-tab strip, which both
+        sub-tabs share; it is shown only while Products is in front."""
+        row = getattr(self, "_mb_mode_row", None)
+        sub = getattr(self, "meso_subtabs", None)
+        if row is None or sub is None:
+            return
+        row.setVisible(sub.currentWidget()
+                       is getattr(self, "_meso_products_page", None))
 
     def _meso_menu_spec(self, det):
         """What the right-click menu offers at this point, as data: the

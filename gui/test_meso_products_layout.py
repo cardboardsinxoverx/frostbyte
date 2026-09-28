@@ -24,6 +24,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import frostbyte_gui as G                                      # noqa: E402
 from PyQt6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
+from PyQt6.QtCore import Qt                                    # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -198,10 +199,9 @@ def test_hide_map_never_blanks_the_model_page_half(win):
         assert _on_screen(mb, page), "the model page did not come back"
         assert win._mb_on_page
         assert win._meso_grid_cols == 1, "the rows restacked behind the page"
-        pressable = [b for b in page.findChildren(QPushButton)
-                     if _on_screen(b, page)]
+        # the two sides and ⚙ Rows ride the sub-tab strip (2026-09-28)
         for b in (win._mb_ana_btn, win._mb_fcst_btn, win._mb_rows_btn):
-            assert b in pressable, f"{b.text()!r} went off screen"
+            assert _on_screen(b, win.meso_subtabs), f"{b.text()!r} went off screen"
 
         # ...and the map is one press away again, its way back and all.
         mb.apply_event({"kind": "map"})
@@ -211,6 +211,29 @@ def test_hide_map_never_blanks_the_model_page_half(win):
     finally:
         win._show_model_browser(True)
         QApplication.processEvents()
+
+
+def test_the_mode_row_rides_the_sub_tab_strip_on_products_only(win):
+    """2026-09-28: Analysis | Forecast, the Saved look and ⚙ Rows were a band
+    of their own over the Charts page, ~38 px of height a chart fit by height
+    never got. They stand on the sub-tab strip now, beside Pick a point, and
+    only while Products is in front -- every one of them is the page's."""
+    if getattr(win, "model_browser", None) is None:
+        pytest.skip("fb_codmodels not importable in this environment")
+    sub = win.meso_subtabs
+    row = win._mb_mode_row
+    assert row.parentWidget() is sub.cornerWidget(Qt.Corner.TopRightCorner)
+    assert not win._meso_map_host.isAncestorOf(win._mb_ana_btn), \
+        "the band over the page is still there"
+    names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
+    try:
+        sub.setCurrentIndex(names.index("Global Analysis"))
+        QApplication.processEvents()
+        assert not _on_screen(row, sub), "the Charts page's row stood over the globe"
+        assert _on_screen(win.locator_btn, sub)
+    finally:
+        _products(win)
+    assert _on_screen(row, sub) and _on_screen(win.locator_btn, sub)
 
 
 def test_the_region_picker_describes_the_model_page_it_serves(win):
@@ -2555,10 +2578,10 @@ def test_the_saved_look_stands_in_the_row_above_the_page(page):
     alike."""
     from PyQt6.QtWidgets import QComboBox                        # noqa: PLC0415
     win, _mb = page
-    products = win._meso_products_page
-    host = win._meso_map_host
+    _products(win)
+    row = win._mb_mode_row
     on_row = [cb for cb in win._saved_look_combos
-              if host.isAncestorOf(cb) and _on_screen(cb, products)]
+              if row.isAncestorOf(cb) and _on_screen(cb, win.meso_subtabs)]
     assert on_row, "the Saved-look choice is not on the Charts page's row"
     assert len(on_row) == 1, f"{len(on_row)} Saved-look combos on one row"
     cb = on_row[0]
