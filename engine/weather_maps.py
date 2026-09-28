@@ -19443,6 +19443,38 @@ def _maybe_normalize_lons(lon, lat, fields, extent):
     return lon, lat, fields
 
 
+# THREDDS indexes a run's hours into its file as they arrive, and the run's own
+# hour can land after the ones behind it: at 10:15Z on 2026-09-28 the RAP 09Z
+# file answered "Requested time 2026-09-28T09:00:00Z does not intersect actual
+# time range 2026-09-28T10:00:00Z - ...", and every chart on the profile stack
+# (the supercell and significant-tornado composites among them) stopped.
+_NCSS_RANGE = re.compile(r"does not intersect actual time range "
+                         r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)")
+
+
+def _get_run_hour(ncss, q, ds_name):
+    """ncss.get_data(q) at the run's own hour (named in `ds_name`), or -- when
+    the file does not hold that hour yet -- at the first hour it does, which
+    is the hour a fetcher with no time filter is served anyway. A name with
+    no run in it gets no filter, as before."""
+    m = re.search(r'(\d{8})_(\d{4})', ds_name or '')
+    if not m:
+        return ncss.get_data(q)
+    run = datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M')
+    q.time(run)
+    try:
+        return ncss.get_data(q)
+    except Exception as e:                                 # noqa: BLE001
+        hit = _NCSS_RANGE.search(str(e))
+        if not hit:
+            raise
+        first = datetime.fromisoformat(hit.group(1))
+        logging.info(f"The {run:%HZ} run has no {run:%HZ} hour on THREDDS yet; "
+                     f"using its first, {first:%HZ}.")
+        q.time(first)
+        return ncss.get_data(q)
+
+
 def fetch_cape_layers(extent, catalog=RAP_CATALOG, valid_dt=None):
     """Model-native CAPE/CIN grids: surface (SB) + every pressure-difference
     layer the feed carries (RAP: 255-0 mb only; GFS: 90/180/255-0 mb).
@@ -19451,7 +19483,6 @@ def fetch_cape_layers(extent, catalog=RAP_CATALOG, valid_dt=None):
     logging.info("Fetching model CAPE/CIN layers"
                  + (f" (valid {valid_dt:%Y-%m-%d %H%MZ})" if valid_dt else "") + "...")
     try:
-        import re as _re
         if valid_dt is None and ANALYSIS_DT is not None:
             valid_dt = ANALYSIS_DT   # --past archive hour via the Best series
             ncss = _tds_subset(catalog)
@@ -19471,11 +19502,9 @@ def fetch_cape_layers(extent, catalog=RAP_CATALOG, valid_dt=None):
                     'Convective_inhibition_pressure_difference_layer')
         if valid_dt is not None:
             q.time(valid_dt.replace(tzinfo=None) if valid_dt.tzinfo else valid_dt)
+            data = ncss.get_data(q)
         else:
-            m = _re.search(r'(\d{8})_(\d{4})', ds_name)
-            if m:
-                q.time(datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M'))
-        data = ncss.get_data(q)
+            data = _get_run_hour(ncss, q, ds_name)
 
         def grab(name):
             if name not in data.variables:
@@ -19549,7 +19578,6 @@ def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
                  + "Z + psfc)"
                  + (f" (valid {valid_dt:%Y-%m-%d %H%MZ})" if valid_dt else "") + "...")
     try:
-        import re as _re
         if valid_dt is None and ANALYSIS_DT is not None:
             valid_dt = ANALYSIS_DT   # --past archive hour via the Best series
             ncss = _tds_subset(catalog)
@@ -19603,11 +19631,9 @@ def fetch_profile_stack(extent, catalog=RAP_CATALOG, valid_dt=None, stride=2,
             q.add_query_parameter(horizStride=int(stride))
         if valid_dt is not None:
             q.time(valid_dt.replace(tzinfo=None) if valid_dt.tzinfo else valid_dt)
+            data = ncss.get_data(q)
         else:
-            m = _re.search(r'(\d{8})_(\d{4})', ds_name)
-            if m:
-                q.time(datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M'))
-        data = ncss.get_data(q)
+            data = _get_run_hour(ncss, q, ds_name)
 
         def coord_of(vname):
             v = data.variables[vname]
