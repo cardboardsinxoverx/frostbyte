@@ -157,8 +157,14 @@ button{font-family:inherit}
 /* ---------- the display: COD's #display + #animator ---------- */
 #display{flex:1 1 auto;min-width:0;height:100%;display:flex;flex-direction:column;
   padding:6px 8px 8px;gap:6px;position:relative}
-#quickmod{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;flex:0 0 auto}
-#quickmod button{height:22px;padding:0 10px;border:1px solid var(--fb-border);border-radius:11px;
+/* WRAPS, NEVER SCROLLS. A one-row strip (2026-09-28) squeezed the chips
+   and still grew a scrollbar at a 1914 px window; Evan: "give the area where
+   the models are clicked on some space", "just no scroll bar". So: compact
+   chips that take one row where they fit and a second where they do not,
+   with room above and below -- the look he signed off on ("pretty"). */
+#quickmod{display:flex;flex-wrap:wrap;gap:6px 5px;justify-content:center;flex:0 0 auto;
+  padding:6px 8px 4px}
+#quickmod button{flex:0 0 auto;white-space:nowrap;height:22px;padding:0 7px;border:1px solid var(--fb-border);border-radius:11px;
   background:var(--fb-surface);color:var(--fb-muted);font-size:11px;cursor:pointer;transform:skew(-10deg)}
 #quickmod button span{display:inline-block;transform:skew(10deg)}
 #quickmod button:hover{border-color:var(--fb-cyan);color:var(--fb-text)}
@@ -196,18 +202,37 @@ button{font-family:inherit}
 #mapToggle{top:31px}#settingsToggle{top:76px}#helpToggle{top:121px}#saveToggle{top:166px}
 /* the control bar: COD's #controls — a 25px row, 75% bar, five 5% buttons */
 #controls{flex:0 0 25px;height:25px;display:flex;width:100%;user-select:none;font-size:12px}
+/* THE BAR IS THE FAN. Every hour of the window has its place along it --
+   built hours in the bar's own blue, hours still to build dark, hours the
+   model does not post hatched -- with a line where each UTC day begins. A
+   whole fan reads exactly as the solid bar always did; a filling one shows
+   where the gaps are, and the handle sits at its hour's true place. */
 #timerBar{position:relative;flex:1 1 75%;height:25px;overflow:hidden;
-  background:linear-gradient(180deg,var(--fb-accent),var(--fb-cyan));text-align:center;line-height:25px;
+  background:var(--fb-surface-high);text-align:center;line-height:25px;
   color:var(--fb-text);text-shadow:0 1px 1px rgba(0,0,0,.45);cursor:pointer;font-size:11px}
+#timerBar::after{position:relative;z-index:2;pointer-events:none}
+#track{position:absolute;inset:0;z-index:1;pointer-events:none}
+#track .tk{position:absolute;top:0;bottom:0}
+#track .tk.b{background:linear-gradient(180deg,var(--fb-accent),var(--fb-cyan))}
+#track .tk.m{background:transparent}
+#track .tk.s{background:repeating-linear-gradient(135deg,rgba(255,255,255,.14) 0 2px,transparent 2px 6px)}
+#track .day{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.45)}
+#track .dayl{position:absolute;top:0;font-size:9px;line-height:11px;padding-left:3px;
+  color:rgba(255,255,255,.85);text-shadow:0 1px 1px rgba(0,0,0,.7);white-space:nowrap;text-align:left}
+#tbTip{position:absolute;bottom:6px;z-index:20;background:rgba(0,0,0,.72);color:#fff;
+  font:11px "DejaVu Sans Mono",Monaco,monospace;padding:3px 7px;border-radius:4px;
+  pointer-events:none;white-space:nowrap;transform:translateX(-50%)}
+#tbTip:empty{display:none}
 /* COD's .incomplete: a ten-second orange warning that settles back to the
    bar's own colour — a fan here fills for minutes in twelve-hour pieces, so
    the warning pulses once per landed piece and otherwise reads as the bar */
-#timerBar.incomplete{background:linear-gradient(180deg,var(--fb-warn) 0%,#e0b45a 33%,var(--fb-accent) 66%,var(--fb-cyan) 100%);
-  background-size:100% 300%;animation:warn 10s ease 1;animation-fill-mode:forwards}
-#timerBar.incomplete::after{content:"Incomplete data set"}
-@keyframes warn{0%{background-position:50% 0%;color:#2b1a00;text-shadow:0 1px 0 rgba(255,255,255,.35)}
-  90%{background-position:50% 0%;color:#2b1a00;text-shadow:0 1px 0 rgba(255,255,255,.35)}
-  100%{background-position:50% 100%;color:var(--fb-text);text-shadow:0 1px 1px rgba(0,0,0,.45)}}
+/* ...and COD's ten-second orange warning lands on the hours still missing,
+   which is where it was always pointing */
+#timerBar.incomplete::after{content:"Incomplete data set";animation:warnText 10s ease 1 forwards}
+#timerBar.incomplete #track .tk.m{animation:warn 10s ease 1 forwards}
+@keyframes warn{0%,90%{background:rgba(231,179,77,.55)}100%{background:transparent}}
+@keyframes warnText{0%,90%{color:#2b1a00;text-shadow:0 1px 0 rgba(255,255,255,.35)}
+  100%{color:var(--fb-text);text-shadow:0 1px 1px rgba(0,0,0,.45)}}
 #timerBar.empty{background:var(--fb-surface-high);color:var(--fb-muted);animation:none}
 #timerBar.empty::after{content:"No hour built yet"}
 #slider{position:absolute;top:0;left:0;width:40px;height:25px;line-height:23px;z-index:10;
@@ -285,13 +310,14 @@ button{font-family:inherit}
         <div id="status"></div>
         <div id="rateChange"></div>
         <div id="emptyMsg"></div>
+        <div id="tbTip"></div>
         <div class="featureToggles" id="mapToggle" title="Key Shortcut (M)"><b>🗺</b>Region map</div>
         <div class="featureToggles" id="settingsToggle" title="Key Shortcut (O)"><b>⚙</b>Feature settings</div>
         <div class="featureToggles" id="helpToggle" title="Key Shortcut (?)"><b>?</b>Keyboard shortcuts</div>
         <div class="featureToggles" id="saveToggle" title="Key Shortcut (D)"><b>💾</b><span id="saveLabel">Save this hour</span></div>
       </div>
       <div id="controls">
-        <div id="timerBar" title="Key Shortcut (← →)"><div id="slider">---</div></div>
+        <div id="timerBar" title="Key Shortcut (← →)"><div id="track"></div><div id="slider">---</div></div>
         <button id="stepPrev" name="step" value="-" title="Step back one hour — Key Shortcut (←)">|◀</button>
         <button id="rateDown" name="rate" value="-" title="Slower — Key Shortcut (-)">≪</button>
         <button id="loopToggle" name="loopToggle" value="stopped" title="Play / stop the loop — Key Shortcut (Space)">▶</button>
@@ -836,25 +862,139 @@ function pulseIncomplete() {
   requestAnimationFrame(function () { syncHourUI(); });
 }
 /* COD's slider arithmetic: the usable width is the bar less the handle,
-   and the handle's left edge is width * index / (n - 1). */
+   and the handle's left edge is width * index / (n - 1) -- where the index
+   is the hour's place in the WHOLE window, not among the built hours, so
+   the handle sits over its own square of the track (buildTrack). A built
+   hour the window no longer holds falls back to COD's built-only count. */
+var HANDLE = 40;            // #slider's width; the track is laid out to it
+function trackList() {
+  var hs = hours();
+  return (hs.length >= 2 && hs.indexOf(cur) >= 0) ? hs : builtHours();
+}
 function placeSlider() {
-  var bh = builtHours();
+  var list = trackList();
   var sl = $("slider"), tb = $("timerBar");
   var w = Math.max(0, tb.getBoundingClientRect().width - sl.getBoundingClientRect().width);
-  var i = bh.indexOf(cur);
-  if (i < 0 || bh.length < 2) { sl.style.left = "0px"; return; }
-  sl.style.left = Math.round(w * i / (bh.length - 1)) + "px";
+  var i = list.indexOf(cur);
+  if (i < 0 || list.length < 2) { sl.style.left = "0px"; return; }
+  sl.style.left = Math.round(w * i / (list.length - 1)) + "px";
+}
+/* The fractional place along the window under clientX, and the built hour
+   nearest it: a press over a stretch still to build lands on the closest
+   hour that is there. */
+function barPos(clientX, n) {
+  var tb = $("timerBar").getBoundingClientRect();
+  var sw = $("slider").getBoundingClientRect().width || HANDLE;
+  var w = Math.max(1, tb.width - sw);
+  var x = clientX - tb.left - sw / 2;
+  return Math.max(0, Math.min(n - 1, x / w * (n - 1)));
 }
 function hourAtX(clientX) {
   var bh = builtHours();
   if (!bh.length) return null;
-  var tb = $("timerBar").getBoundingClientRect();
-  var sw = $("slider").getBoundingClientRect().width || 40;
-  var w = Math.max(1, tb.width - sw);
-  var x = clientX - tb.left - sw / 2;
-  var i = Math.round(x / w * (bh.length - 1));
-  i = Math.max(0, Math.min(bh.length - 1, i));
-  return bh[i];
+  var hs = hours();
+  var on = bh.filter(function (h) { return hs.indexOf(h) >= 0; });
+  if (hs.length < 2 || !on.length) {
+    var i = Math.round(barPos(clientX, bh.length));
+    return bh[Math.max(0, Math.min(bh.length - 1, i))];
+  }
+  var pos = barPos(clientX, hs.length), best = on[0], bd = Infinity;
+  on.forEach(function (h) {
+    var d = Math.abs(hs.indexOf(h) - pos);
+    if (d < bd) { bd = d; best = h; }
+  });
+  return best;
+}
+/* WHEN AN HOUR IS VALID: the run (S.run_stamp, YYYYMMDDHH in UTC) plus the
+   hour -- or the minute, on a sub-hourly fan. null with no run stamp. */
+function validOf(h) {
+  var st = String(S.run_stamp || "");
+  if (!/^\d{10}$/.test(st)) return null;
+  var t = Date.UTC(+st.slice(0, 4), +st.slice(4, 6) - 1, +st.slice(6, 8), +st.slice(8, 10));
+  return new Date(t + (Number(h) || 0) * (byMinute() ? 60000 : 3600000));
+}
+var DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+var MONS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function z2(n) { return (n < 10 ? "0" : "") + n; }
+function validText(d) {
+  var z = DAYS[d.getUTCDay()] + " " + d.getUTCDate() + " " + MONS[d.getUTCMonth()] + " "
+        + z2(d.getUTCHours()) + z2(d.getUTCMinutes()) + "Z";
+  var loc = "";
+  try {
+    loc = d.toLocaleTimeString([], {hour: "numeric", minute: "2-digit", timeZoneName: "short"});
+  } catch (e) { /* no Intl: Z only */ }
+  return loc ? z + " · " + loc : z;
+}
+/* Each hour of the window owns the stretch of bar around the place the
+   handle stands for it: calc() keeps that on the handle's travel (the bar
+   less HANDLE) at any width, the two end hours reaching out to the bar's
+   edges. Hours in the same state are drawn as ONE run -- a square per hour
+   left hairline seams wherever two sub-pixel edges failed to meet. A line
+   marks each new UTC day, captioned where there is room for it. */
+function edgeAt(k, n) {
+  /* the bar position of the boundary before hour k (k = n: the far end) */
+  if (k <= 0) return "0px";
+  if (k >= n) return "100%";
+  return (HANDLE / 2) + "px + (100% - " + HANDLE + "px) * " + ((k - 0.5) / (n - 1));
+}
+function stateOf(h) { return isSkip(h) ? "s" : isBuilt(h) ? "b" : "m"; }
+/* Rebuilt only when what it shows changed. Qt pushes the whole state on
+   every change, and a fresh run of missing hours restarts the orange
+   warning -- which is meant for a piece landing (pulseIncomplete), not for
+   every status line. */
+var trackSig = null;
+function buildTrack() {
+  var tr = $("track");
+  var hs = hours(), n = hs.length;
+  var wpx = $("timerBar").getBoundingClientRect().width || 0;
+  var sig = [S.mode, S.run_stamp, S.unit, Math.round(wpx), hs.map(stateOf).join("")].join("|")
+          + "|" + hs.join(",");
+  if (sig === trackSig) return;
+  trackSig = sig;
+  clear(tr);
+  if (S.mode !== "Forecast" || n < 2) return;
+  for (var a = 0; a < n;) {
+    var kind = stateOf(hs[a]), b = a;
+    while (b + 1 < n && stateOf(hs[b + 1]) === kind) b++;
+    var run = mk("span", null, "tk " + kind);
+    run.style.left = "calc(" + edgeAt(a, n) + ")";
+    run.style.width = "calc((" + edgeAt(b + 1, n) + ") - (" + edgeAt(a, n) + "))";
+    tr.appendChild(run);
+    a = b + 1;
+  }
+  if (!validOf(hs[0])) return;
+  var edges = [];
+  for (var i = 1; i < n; i++) {
+    var a = validOf(hs[i - 1]), b = validOf(hs[i]);
+    if (a.getUTCDate() !== b.getUTCDate()) edges.push(i);
+  }
+  edges.forEach(function (i, k) {
+    var x = "calc(" + edgeAt(i, n) + ")";
+    var ln = mk("span", null, "day");
+    ln.style.left = x;
+    tr.appendChild(ln);
+    /* room for a caption: the day's share of the travel, in pixels */
+    var next = k + 1 < edges.length ? edges[k + 1] : n - 0.5;
+    var room = (wpx - HANDLE) * (next - i) / (n - 1);
+    if (room < 38) return;
+    var d = validOf(hs[i]);
+    var lb = mk("span", null, "dayl", DAYS[d.getUTCDay()] + " " + d.getUTCDate());
+    lb.style.left = x;
+    tr.appendChild(lb);
+  });
+}
+/* What is under the pointer: the hour, when it is valid, and whether it is
+   there yet -- the bar's own tooltip said only the arrow keys. */
+function barTip(e) {
+  var tip = $("tbTip"), hs = hours();
+  if (S.mode !== "Forecast" || hs.length < 2) { tip.textContent = ""; return; }
+  var i = Math.round(barPos(e.clientX, hs.length)), h = hs[i];
+  var d = validOf(h);
+  tip.textContent = frameLabel(h) + (d ? " · " + validText(d) : "") + " · "
+      + (isSkip(h) ? "not posted by this model" : isBuilt(h) ? "built" : "not built yet");
+  var box = $("stage").getBoundingClientRect();
+  var x = Math.max(box.left + 120, Math.min(box.left + box.width - 120, e.clientX));
+  tip.style.left = Math.round(x - box.left) + "px";
 }
 
 /* ----------------------------------------------------------- the loop */
@@ -1512,6 +1652,7 @@ window.FB_SET = function (state) {
   buildRows();
   buildProducts();
   buildGrid();
+  buildTrack();
   buildSettings();
   if ($("loopmk").classList.contains("show")) buildLoopMaker();
   syncPlayBtn();
@@ -1688,6 +1829,8 @@ function wire() {
     wasLooping = false;
   }
   tb.addEventListener("mousedown", slideStart);
+  tb.addEventListener("mousemove", barTip);
+  tb.addEventListener("mouseleave", function () { $("tbTip").textContent = ""; });
   sl.addEventListener("mousedown", function (e) { slideStart(e); if (e.stopPropagation) e.stopPropagation(); });
   window.addEventListener("mousemove", slideMove);
   window.addEventListener("mouseup", slideEnd);
@@ -1697,7 +1840,7 @@ function wire() {
   st.addEventListener("mouseleave", function () { $("readout").textContent = ""; });
   window.addEventListener("keydown", onKey);
   document.addEventListener("visibilitychange", onVisibility);
-  window.addEventListener("resize", function () { refit(); placeSlider(); });
+  window.addEventListener("resize", function () { refit(); buildTrack(); placeSlider(); });
   if (FB && FB.observe) FB.observe(st, function () { refit(); placeSlider(); });
   applyIcons();
   buildSettings();
