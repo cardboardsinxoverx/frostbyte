@@ -356,12 +356,17 @@ _THIN_BDECK = 3   # RAL served <=this many fixes -> also try the .tcw history fe
 _NEW_SYSTEM_GAP_H = 48
 
 
+def _is_invest(atcf_id):
+    """True for a 90-99 number, the ones handed out again through a season."""
+    m = re.match(r"[A-Za-z]{2}(\d{2})\d{4}$", atcf_id or "")
+    return bool(m) and int(m.group(1)) >= 90
+
+
 def _newest_system(atcf_id, rows):
     """{time: fix} of the newest system that has held this invest number: the
     fixes after the last gap over _NEW_SYSTEM_GAP_H. Numbered storms pass
     through untouched."""
-    m = re.match(r"[A-Za-z]{2}(\d{2})\d{4}$", atcf_id or "")
-    if not m or int(m.group(1)) < 90:
+    if not _is_invest(atcf_id):
         return rows
     times = sorted(rows)
     start = 0
@@ -496,12 +501,13 @@ def _merge_persist_bdeck(atcf_id, live):
     return _rows_to_bd(merged, name)
 
 
-def fetch_bdeck(atcf_id, timeout=15):
+def fetch_bdeck(atcf_id, timeout=15, now=None):
     """Observed JTWC BEST track. Prefers RAL's open b-deck, falls back to JTWC's
     public .tcw feed when RAL is missing/thin, then merges with the persisted
     history cache so a truncated source still yields the full track. Returns
     dict(time[list datetime], lat, lon, vmax, mslp, name) sorted by time, or None.
     No staleness gate (we want full history even for a just-ended storm)."""
+    now = now or datetime.now(UTC)
     import urllib3
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     m = re.match(r"([A-Za-z]{2})(\d{2})(\d{4})", atcf_id or "")
@@ -534,8 +540,17 @@ def fetch_bdeck(atcf_id, timeout=15):
     # tropical_wpac._fetch_jtwc_products_bdeck.
     # Thin is judged on the newest holder of the number: RAL's WP files keep
     # every earlier holder above it (bwp912026.dat carries four 91Ws).
+    # So is an invest whose newest holder ENDED days ago: RAL can lag a
+    # reissued number by a day or more, and until it catches up its file is
+    # all the previous holder (bwp932026.dat on 2026-09-28 was August's 93W,
+    # last fix Aug 16, while the live 93W sat at 15N 156E). Asking .tcw costs
+    # one request, and it has nothing for a finished storm, so a just-ended
+    # storm keeps its full history.
     live_rows = _bd_to_rows(ral) if ral else {}
-    if len(_newest_system(atcf_id, live_rows)) < _THIN_BDECK:
+    newest = _newest_system(atcf_id, live_rows)
+    stale = (_is_invest(atcf_id) and newest
+             and now - max(newest) > timedelta(hours=_NEW_SYSTEM_GAP_H))
+    if len(newest) < _THIN_BDECK or stale:
         tcw = _fetch_tcw_bdeck(atcf_id, timeout=timeout)
         if tcw is not None:
             _dbg(f"b-deck via JTWC .tcw: {len(tcw['time'])} fixes for {atcf_id}"
@@ -881,6 +896,18 @@ def _shear_at(box, la, lo):
     return dm, dd, mm, md
 
 
+# NOMADS keeps about ten days of GFS cycles; a fix older than that has no
+# field left to read shear from.
+_NOMADS_DAYS = 10
+
+
+def _outside_nomads(t, now):
+    """Is fix time `t`'s synoptic cycle older than NOMADS still holds?"""
+    cyc = t.replace(minute=0, second=0, microsecond=0)
+    cyc = cyc.replace(hour=(cyc.hour // 6) * 6)
+    return cyc < now - timedelta(days=_NOMADS_DAYS)
+
+
 def compute_shear_series(bd, ids):
     """Deep + mid shear at each b-deck fix. Caches per cycle in data/tcdiag_shear_<id>.json,
     so reruns only fetch new cycles. Fixes older than NOMADS' ~10-day window are left NaN."""
@@ -891,7 +918,7 @@ def compute_shear_series(bd, ids):
             cache = json.load(fh)
     except Exception:
         pass
-    horizon = datetime.now(UTC) - timedelta(days=10)
+    now = datetime.now(UTC)
     N = len(bd["time"])
     dmag = np.full(N, np.nan); ddir = np.full(N, np.nan)
     mmag = np.full(N, np.nan); mdir = np.full(N, np.nan)
@@ -904,7 +931,7 @@ def compute_shear_series(bd, ids):
             c = cache[key]
             dmag[i], ddir[i], mmag[i], mdir[i] = c["dm"], c["dd"], c["mm"], c["md"]
             continue
-        if cyc < horizon:
+        if _outside_nomads(t, now):
             skipped += 1
             continue
         box = _gfs_uv_box(bd["lat"][i], bd["lon"][i], cyc)
@@ -948,12 +975,45 @@ def _shear_color(mag):
     return "#FF3030"
 
 
+# A run that worked and found nothing to draw: an invest whose best track
+# nobody has posted yet. RAL lags a reissued number (its file is still the
+# previous holder's) and JTWC has no .tcw before a TCFA, so a new West Pacific
+# invest can go a day with no track anywhere. Same code and marker line as
+# tc_recon.EXIT_NO_FLIGHTS: the tropical auto-build books it on its own clock
+# instead of the 45-minute fail leash (fb_trop_auto.NOTHING_SAID["diag"] says
+# it in these words), and a job card does not call it a failure. A NAMED storm
+# with no track is still a failure: that is an outage, not a quiet basin.
+EXIT_NOTHING = 10
+NOTHING_SAID = "no best track posted for it yet"
+NOTHING = "nothing"          # plot_* return value for the outcome above
+
+
+def _nothing(said, sentence):
+    print(sentence)
+    print(f"NOTHING_TO_MAKE {said}", flush=True)
+    return NOTHING
+
+
 def plot_shear(ids, out_path, hoursfwd=0):
     _dbg(f"shear: {ids['atcf']} ({ids['short']})")
     bd = fetch_bdeck(ids["atcf"])
+    invest = _is_invest(ids["atcf"])
     if not bd:
+        if invest:
+            return _nothing(NOTHING_SAID,
+                            f"No best track has been posted for {ids['atcf']} "
+                            f"yet, so there is no shear trend to draw.")
         print(f"SCRIPT FAILED: no best-track for {ids['atcf']}.")
         return False
+    if invest and all(_outside_nomads(t, datetime.now(UTC))
+                      for t in bd["time"]):
+        # Every fix is past NOMADS' window: the file is an earlier holder of
+        # the number (or a long-dead invest), not the system that is live.
+        return _nothing(NOTHING_SAID,
+                        f"The only best track for {ids['atcf']} ends "
+                        f"{max(bd['time']):%b %d} -- an earlier system that "
+                        f"held the number. None has been posted for this one "
+                        f"yet, so there is no shear trend to draw.")
     dmag, ddir, mmag, mdir, nf = compute_shear_series(bd, ids)
     if not np.isfinite(dmag).any():
         print(f"SCRIPT FAILED: no GFS shear could be computed for {ids['atcf']} "
@@ -1317,6 +1377,8 @@ def _main(argv=None):
         ok = tc_shear_fcst.plot_shear_forecast(ids, out)
     else:
         ok = plot_shear(ids, out, hoursfwd=args.hoursfwd)
+    if ok == NOTHING:
+        return EXIT_NOTHING
     if ok:
         # Emit the path in the form the GUI's DYNAMIC_CONUS preview picker matches.
         print(f"Saved: {os.path.abspath(out)}")

@@ -783,7 +783,9 @@ def test_nothing_to_make_is_only_spoken_by_the_rows_that_say_it():
     assert T.outcome("recon:AL982026", 0) == "built"
     assert T.outcome("recon:AL982026", T.EXIT_NOTHING) == "nothing"
     assert T.outcome("recon:AL982026", 1) == "failed"
-    for key in ("discussion:AL052026", "track:AL052026", "diag:AL052026",
+    # diag (the shear trend) and shearfcst speak it too since 2026-09-28, for
+    # an invest with no track posted yet -- pinned in test_nothing_to_make.
+    for key in ("discussion:AL052026", "track:AL052026", "shear:AL",
                 "outlook:AL"):
         assert T.outcome(key, T.EXIT_NOTHING) == "failed", key
 

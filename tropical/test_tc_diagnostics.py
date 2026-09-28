@@ -10,6 +10,7 @@ import fb_sources as _fb_sources
 _fb_sources.install()
 # --- end FrostByte paths ---
 import json
+import os
 from datetime import datetime, timezone
 
 import pytest
@@ -208,3 +209,72 @@ def test_every_legend_hangs_under_the_date_axis(chart):
     labels = [t.get_window_extent(r) for t in leg.get_texts() if t.get_text()]
     assert all(frame.x0 <= b.x0 and b.x1 <= frame.x1 for b in labels)
     assert not any(a.overlaps(b) for i, a in enumerate(labels) for b in labels[i + 1:])
+
+
+# ---------------------------------------------------------------------------
+# an invest with no track posted yet: nothing to make, not a failure
+# ---------------------------------------------------------------------------
+# 93W as RAL served it on 2026-09-28: August's holder of the number, while the
+# live 93W sat near 15N 156E with no best track, no .tcw and no a-deck. The
+# auto-build logged "Shear trend/forecast failed" every ~80 minutes for it.
+AUG_93W = [("2026081512", 23.9, 144.8, 20.0), ("2026081518", 24.7, 144.7, 20.0),
+           ("2026081600", 25.4, 144.9, 20.0)]
+SEP_93W = [("2026092718", 13.9, 158.2, 15.0), ("2026092800", 14.5, 157.3, 15.0),
+           ("2026092806", 15.2, 156.1, 20.0)]
+
+
+def test_a_reissued_number_ral_still_holds_asks_jtwc_for_the_live_one(
+        cache, monkeypatch):
+    """RAL's file is ALL the earlier holder -- enough fixes not to look thin
+    -- so the old test never asked .tcw. An invest whose newest holder ended
+    days ago is thin too."""
+    ral = "".join(f"WP, 93, {s},   , BEST,   0, {round(la*10)}N, "
+                  f"{round(lo*10):04d}E,  20, 1001, XX,\n"
+                  for s, la, lo, _v in AUG_93W)
+    tcw = "".join(f"93{s[2:]} {round(la*10)}N{round(lo*10):04d}E  {round(v)}\n"
+                  for s, la, lo, v in SEP_93W)
+    asked = []
+
+    def _get(url, *a, **k):
+        asked.append(url)
+        if "ral.ucar.edu" in url:
+            return _Resp(ral)
+        if url.endswith("/wp9326.tcw"):
+            return _Resp(tcw)
+        return _Resp("", 404)
+    monkeypatch.setattr(tcd.requests, "get", _get)
+    bd = tcd.fetch_bdeck("WP932026", timeout=1, now=_t("2026092812"))
+    assert _stamps(bd) == [s for s, *_ in SEP_93W]
+    # ...and a storm that simply ended keeps RAL's history when .tcw is empty.
+    tcw = ""
+    os.remove(tcd._bdeck_cache_path("WP932026"))
+    bd = tcd.fetch_bdeck("WP932026", timeout=1, now=_t("2026081912"))
+    assert _stamps(bd) == [s for s, *_ in AUG_93W]
+
+
+@pytest.fixture
+def no_gfs(monkeypatch):
+    """compute_shear_series must not even be reached for these."""
+    monkeypatch.setattr(tcd, "compute_shear_series",
+                        lambda *a, **k: pytest.fail("asked NOMADS anyway"))
+
+
+@pytest.mark.parametrize("track", [None, "august"])
+def test_an_invest_with_no_track_yet_has_nothing_to_make(
+        track, cache, no_gfs, monkeypatch, tmp_path, capsys):
+    bd = None if track is None else _bd(AUG_93W)
+    monkeypatch.setattr(tcd, "fetch_bdeck", lambda *a, **k: bd)
+    code = tcd._main(["shear", "WP932026", "--out", str(tmp_path / "s.png")])
+    out = capsys.readouterr().out
+    assert code == tcd.EXIT_NOTHING
+    assert f"NOTHING_TO_MAKE {tcd.NOTHING_SAID}" in out
+    assert "SCRIPT FAILED" not in out and "Saved:" not in out
+
+
+def test_a_named_storm_with_no_track_is_still_a_failure(
+        cache, no_gfs, monkeypatch, tmp_path, capsys):
+    """A numbered storm always has a best track; missing one is an outage."""
+    monkeypatch.setattr(tcd, "fetch_bdeck", lambda *a, **k: None)
+    code = tcd._main(["shear", "WP252026", "--out", str(tmp_path / "s.png")])
+    out = capsys.readouterr().out
+    assert code == 1 and "SCRIPT FAILED" in out and "NOTHING_TO_MAKE" not in out
