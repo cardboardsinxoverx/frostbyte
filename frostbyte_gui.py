@@ -23616,8 +23616,15 @@ class WeatherLauncherApp(QMainWindow):
         names = []
         if group not in fb_ana_rota.NO_WALK_GROUPS:
             names += [tcb.itemText(i) for i in range(tcb.count())]
-        for g, items in (getattr(self, "_meso_row_groups", {})
-                         .get(region) or {}).items():
+        # The row's LIVE catalog, not the table of what it can hold. The
+        # United States row on Alaska, Hawaii, Puerto Rico or the overview is
+        # the GFS adapter, whose list is shorter; walking the CONUS table
+        # there asked us_weather_maps.py for 98 RAP-only charts it has no
+        # subcommand for, and 938 lanes died on "invalid choice" in a week.
+        live = getattr(self, "_analysis_row_groups", None)
+        row_groups = (live(region) if callable(live)
+                      else getattr(self, "_meso_row_groups", {}).get(region))
+        for g, items in (row_groups or {}).items():
             if g != group and g not in fb_ana_rota.NO_WALK_GROUPS:
                 names += list(items)
         seen = {first["label"]}
