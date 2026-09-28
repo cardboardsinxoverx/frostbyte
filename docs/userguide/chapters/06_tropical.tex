@@ -83,6 +83,12 @@ The wind-radii ladder is drawn as a filled envelope rather than three thin rings
 in yellow, $50$\,kt in orange, $64$\,kt in red---so the asymmetry reads at a glance instead
 of having to be traced quadrant by quadrant.
 
+Each system's glyph and forecast dots follow the cone charts' rule for what the system
+\emph{is} (Section~\ref{sec:stamps}): hollow once it is post-tropical, half-filled while it
+is subtropical, with the wind color unchanged. \emph{Post-trop} and \emph{Subtropical}
+chips join the key---on screen, in the PNG capture and in the print---whenever one is
+drawn.
+
 \section{Built in the background}
 \label{sec:tropauto}
 
@@ -107,7 +113,7 @@ lands.
 \textbf{Microwave passes} & Every live system's newest passes, drawn by FrostByte into the cache the Satellite page's \menu{FrostByte Microwave} gallery reads (Section~\ref{sec:tcmicrowave}). Hourly.\\
 \textbf{Aircraft recon}& The newest mission for every system in the NHC basins (Atlantic, East and Central Pacific)---the HDOB feed does not cover JTWC's. \textbf{$20$\,min while an aircraft is on station}, $6$\,h once nothing is flying.\\
 \textbf{AI discussion} & \textbf{Not queued.} A discussion is written only when you ask for one, from the \menu{TC Discussion} row (Section~\ref{sec:tcdisc}). Each run loads the local model, which holds $15$--$18$\,GB while it works, and a queue of them spread between the other storm products kept it loaded for most of the session.\\
-\textbf{Basin rows}    & The genesis outlook, shear map and wave height ($6$\,h) and SST and currents ($12$\,h) for the Atlantic, East Pacific and West Pacific, whether or not anything is spinning there; the season ACE chart ($12$\,h) for those basins and any other with a live system.\\
+\textbf{Basin rows}    & The genesis outlook, shear map and wave height ($6$\,h) and SST and currents ($12$\,h) for the Atlantic, East Pacific and West Pacific, whether or not anything is spinning there, with the three SST-anomaly charts and ocean heat ($12$\,h) and dry air, Saharan dust and steering flow ($6$\,h) for the same basins; the season ACE chart ($12$\,h) for those basins and any other with a live system.\\
 \end{tabularx}
 \end{optbox}
 
@@ -141,6 +147,13 @@ full window; a failure, or a build cut short by closing the app, holds it for
 \textbf{45~minutes}, long enough that relaunching does not re-fire it and short enough that
 a dropped connection costs one cycle rather than half a day.
 
+A run that worked and found \textbf{nothing to make} is neither, and answers to a window
+of its own. Recon on a storm no aircraft has flown is held for six hours. A new invest
+that has no best track posted anywhere yet has no shear trend to draw, and one with no
+forecast track has no shear forecast; both are asked again \textbf{hourly}, because the
+first track can land at any hour and looking costs only a b-deck and an a-deck. A named
+storm with no track is still a failure: that is an outage, not a quiet basin.
+
 The storm tracker answers to a third test, because it quotes the bulletin rather than the
 data under it. It leaves a stamp beside itself naming the advisory it was built from, and
 once NHC or CPHC has a newer advisory out, the tracker is rebuilt however new its file is. Only the advisory number counts, so an intermediate
@@ -162,10 +175,10 @@ run pinned to one named flight does not count as the newest-mission plot the que
 \begin{tipbox}
 \textbf{Where the queue reports.} A short status beside the \uikey{Auto} switch says what is
 happening now: \emph{building Storm tracker $\cdot$ ERIN (AL052026) $\cdot$ 7 to go},
-\emph{built \ldots}, \emph{failed \ldots}, \emph{all current}, or \emph{waiting for the
-box} when the machine is already running as many background renders as FrostByte allows
-(it tries again on the next minute). The full narration---each product's own progress
-lines, then one line saying it was built or, with the exit code, that it failed---goes to
+\emph{built \ldots}, \emph{nothing to make $\cdot$ \ldots}, \emph{failed \ldots},
+\emph{all current}, or \emph{waiting for the box} when the machine is already running as
+many background renders as FrostByte allows (it tries again on the next minute). The full
+narration---each product's own progress lines, then one line saying it was built or, with the exit code, that it failed---goes to
 the terminal FrostByte was started from, every line prefixed \texttt{[trop-auto]}. A line
 such as \emph{Aircraft recon $\cdot$ INVEST (AL952026) failed} is one product that exited
 with an error; nothing else waits on it, and it comes back round in 45~minutes. Turning
@@ -210,6 +223,54 @@ $\cdot$ Awaiting \ldots\ Official Forecast}. The office's name goes on a plate o
 forecast under it is the office's.
 \end{tipbox}
 
+\noindent
+The consensus is averaged at the same \emph{valid} time, the way NHC's interpolator builds
+its early aids. Its members come from mixed cycles---$00$Z globals beside $06$Z
+interpolated aids---and each counts hours from its own start, so every member is first put
+on the fix's clock and moved onto the fix, with the same offset carried down its whole
+track; a member more than $5\degree$ off the fix at that time is following some other
+vortex and is left out. The first point is the fix, stamped with its own synoptic hour, and
+the forecast points fall on the advisory steps after it, so the track no longer steps
+backward from the fix when older runs analyzed the vortex off it. The wind-radii wedges on
+a consensus cone are the average of the quadrant radii the hurricane models
+publish---HAFS-A and -B, HWRF, HMON and COAMPS-TC---read at each of $34$, $50$ and
+$64$\,kt and re-timed to the same valid hours; a threshold or hour none of them covers falls
+back to a climatological wind profile. The theory reference gives the arithmetic.
+
+\subsection{Stamps and callouts}
+\label{sec:stamps}
+
+On the cone, a track stamp's color is still the wind---the Saffir--Simpson ladder and its
+letter---but its fill now says what the system \emph{is} at that hour, the way NHC's own
+cone graphic does:
+
+\begin{optbox}[What a stamp's fill says]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Solid}       & A tropical cyclone. A JTWC point marked \emph{becoming extratropical} is still one, and stays solid.\\
+\textbf{Hollow}      & Post-tropical---extratropical, a remnant low, dissipated: white, with the category color moved to the rim and the letter. It is still sized by its wind, so a $30$-kt remnant is a hollow D.\\
+\textbf{Half-filled} & Subtropical depression or storm: the left half in the category color, the right half white.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The state is read hour by hour from the office's own forecast---the deck, the advisory text,
+or the JTWC warning---and the current fix follows the advisory's class. The legend's point
+table draws each row the way the map does, and a \emph{Post-Tropical (hollow)} or
+\emph{Subtropical (half)} key row appears whenever one is on the chart.
+
+Each marked point carries a callout on a leader: valid time, position to $0.1\degree$ (the
+advisory's own precision), and sustained wind with gust. The callouts are placed around what
+is already on the map---never over other text, a forecast marker, an observed fix or
+another leader---and, for a point over water, off land and the watch and warning coastline
+wherever there is open water to use, so a Central Pacific cone no longer parks its words on
+the Hawaiian Islands. A point already inland takes the nearest clear spot, since a
+landfalling track has no water to offer. Callouts sit perpendicular to the track: above and
+below an east--west track, beside a north--south one. Parallels are labeled in whole
+degrees. The box in the top-left corner says what its time is: \emph{Imagery} and the scan
+time when a satellite backdrop is under the cone, \emph{Synoptic} and the forecast's
+synoptic hour when not---so an $1800$\,UTC stamp beside a $2100$\,UTC advisory no longer
+reads as a contradiction.
+
 \section{Landfall wind impacts}
 
 The cone says where the center is going. It does not say \emph{when the wind arrives at
@@ -246,10 +307,28 @@ Several cards diagnose \emph{why} a storm will strengthen or weaken:
 \menu{TC Diagnostics} & Intensity-consensus and shear plots---the satellite estimators (ADT, SATCON) against best track, the shear history, and the shear forecast ahead of the storm.\\
 \menu{Wind Shear}     & The basin-wide $200$--$850$\,hPa deep-layer shear with favorability shading and streamlines, with each live system's own circulation taken out.\\
 \menu{Ocean / SST}    & Sea-surface temperature and ocean currents---the fuel supply for intensification.\\
+\menu{SST Anomaly}    & The same ocean as a departure, off the OISST v2.1 daily analysis: \emph{Anomaly} against the 1991--2020 daily normal, \emph{7-day change} in that departure (a cold wake or upwelling shows blue), and \emph{vs.\ global mean}, the departure less the global ocean's own. \emph{High-res SST (MUR 1\,km)} is the absolute field at 1\,km.\\
 \menu{Waves / Swell}  & WW3 / GFS-Wave significant wave height and swell.\\
 \menu{Tropical Models} & High-resolution hurricane-model (HAFS) fields for a chosen storm---a page of its own, next section.\\
 \end{tabularx}
 \end{optbox}
+
+\noindent
+On the \menu{TC Diagnostics} row, the shear-trend, intensity-consensus and Dvorak charts
+hang their legends in a strip under the date axis, clear of the data. Invest numbers are
+handed out again through a season, and a best-track history kept by number can hold several
+systems---RAL's West Pacific files carry every earlier holder---so for an invest these
+charts start after the last gap of more than $48$\,h in the fixes: only the newest system on
+that number is drawn, not a track ruled straight across a month-long gap. When the public
+file for a reused number still holds only the previous system, FrostByte asks JTWC's own
+working track for the live one, and if no track has been posted anywhere yet the run ends
+with nothing to make rather than failing (Section~\ref{sec:tropauto}).
+
+The three \menu{SST Anomaly} departures ride NOAA PSL's OISST server, which can refuse
+for an hour at a time. When it does, they---and the storm globe's \menu{SST anom}
+layer---draw from the cached analysis, up to three days old, rather than drawing nothing.
+OISST posts once a day and every chart stamps the date it drew, so you can see which day
+you have; past three days an outage is a failure again.
 
 \shot[0.6]{tc_shear.png}{Deep-layer wind shear with favorability colors: greens are
 favorable for intensification, reds hostile.}{fig:shear}
@@ -393,6 +472,12 @@ set asks every half hour whether a newer run has posted. Unlike the forecast rot
 one downloads model GRIB, so it has its own switch in the page's \menu{Feature settings}; it is on by
 default. The pre-built frames wear the minimal in-app look.
 
+Not every hurricane model is run on every system---HAFS-B skips some invests---so when
+NOMADS answers and holds no run of the chosen model for the storm, the page says exactly
+that rather than reporting a failed build, and the rota asks again after its cooldown;
+\uikey{Build} asks now. If NOMADS does not answer at all, whether a run exists is unknown,
+and that is reported as a failure.
+
 On demand is still there, and small: the two \uikey{Generate} buttons at the foot of the
 sidebar render the hour on screen, or the whole window as a loop with an MP4, in the
 broadcast plate, and those land on the \menu{Preview} tab. \uikey{Pick active storm} on
@@ -433,6 +518,13 @@ The \menu{Aircraft Recon} card decodes Hurricane Hunter data. Choose a basin and
 pick a product, and use \uikey{Planned} or \uikey{Check Active} to find the latest
 missions. It plots high-density observations (HDOB) as maps and time series, and decodes
 dropsondes into skew-$T$ profiles.
+
+NHC's recon archive is not real time: it can sit half an hour or more behind an aircraft
+that is still transmitting. So a window ending within the last twelve hours also reads Iowa
+State's IEM copy of the same bulletins, which carries each message within a couple of
+minutes, and fills in whatever the archive has not posted yet---each run during a live
+mission draws the newest obs rather than the archive's last. The archive's copy takes over
+once it posts, and the credit line reads \emph{via NHC / IEM}.
 
 \textbf{Close-in Recent Obs} is the aircraft's last thirty minutes up close. The track map
 keeps one barb in ten so a whole pattern fits; the close-in draws one a minute and tags
@@ -572,7 +664,7 @@ a day older---at that footprint it can say whether a secondary ring is there, no
 the moat. It will not, however, \emph{pair} a sounder against an imager and call the
 difference a change in the storm: an ATMS $89$V beside a GMI color-$89$ once read as an eye
 that had vanished, when what changed was the footprint. A clean, fresh pass is also no
-longer dropped in favour of an older pairing. And when a read fails, the card says the AI
+longer dropped in favor of an older pairing. And when a read fails, the card says the AI
 call failed---it no longer blames the satellite for it.
 
 \subsection{The words are yours to change}

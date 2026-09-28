@@ -51,8 +51,9 @@ refreshes the list) to auto-center on it---with a \menu{Source} choice, toggles 
 predicts the next microwave overpasses of the storm. \menu{Style} decides what
 \uikey{Generate} writes: \menu{Broadcast (TV)} is the full plate, banner over the map and
 color scale under it, with the plain picture saved beside it; \menu{Simple} makes the plain
-picture the product. There is no Animate switch: Generate makes the still, and the map's
-player makes the loop (Section~\ref{sec:sectormap}).
+picture the product. There is no Animate switch: the map's \uikey{Generate} menu offers the
+still and the full-resolution loop as two items, and the map's player saves the loop already
+on screen (Section~\ref{sec:sectormap}).
 
 Both overlays reach the \textbf{live sector map}, not just the file a
 \uikey{Generate} writes---so what you toggle and what you are looking at agree without
@@ -94,6 +95,21 @@ The view you are looking at is fetched as a finer sheet of its own, so leaning i
 the picture rather than magnifying it. \uikey{N} and \uikey{S} open the polar discs, and a
 double-click refits the whole planet.
 
+\textbf{The whole planet comes first.} Nothing sharpens until the world underneath is
+whole: every tile of the globe's base on disk, each built from every satellite that should
+be drawing over its ground. Until then the bar's status reads ``Loading the full
+globe---\emph{n} of \emph{m} base tiles, sharpening waits\ldots'' rather than ``Live'', and the
+missing tiles are built first. A tile made while a bird was down---a Meteosat outage, say---no
+longer passes for fresh once that bird is back; it is rebuilt, rather than left to end
+GOES-19's faded limb in a hard line against the Meteosat disc. If three passes still cannot
+finish the base, the hold lifts rather than keep the view at world resolution for good.
+
+A launch opens on the last session's sky if it is under two hours old, with its own valid
+time, and fetches the current one at once. The base behind it, if every tile is whole and
+under two hours old (four over the ground only Meteosat sees), goes up without waiting on the
+network and refreshes behind the window. A first launch, or a base with a hole in it or past
+that age, still waits for the base to be built.
+
 \begin{optbox}[The globe's bar]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{Imagery} & The full-color satellite mosaic---GeoColor from GOES-East, GOES-West and Himawari, and each Meteosat's own full-color view---merged at the seam where two birds are equally foreshortened. On by default.\\
@@ -102,14 +118,27 @@ double-click refits the whole planet.
 \uikey{Hazards} & Every active NWS watch, warning and advisory, the SPC watch boxes and mesoscale discussions, and the convective outlook, as polygons the hover can name. US only; off by default.\\
 \uikey{Loop} & Plays the imagery and the echoes as time-matched frames, as deep, as far apart and as fast as the rail's loop controls say, holding on the newest frame. Off by default: the first fetch after you switch it on builds the back frames and takes a few minutes, and after that only the newest frame is built.\\
 \uikey{Sectors} & The sector chooser. The imagery dims and every bird's sector boxes come up---an index of regions first, then a region's own sectors---and clicking one sets the rail to it (switching birds if it has to), flies the camera there, and puts the boxes away. \uikey{Esc} backs out one level at a time.\\
-\uikey{Generate} & The same render the flat map's \uikey{Generate} makes, from the same rail.\\
-\uikey{Now}, \uikey{Save}, \uikey{Enlarge} & Refresh now instead of waiting a few minutes for the next one; save the globe as a \textbf{picture}---a credited plate of what is on screen, the same as every other \uikey{Save} on a product bar; or give the globe a window of its own, which keeps refreshing and follows you between the two pages.\\
+\uikey{Now} & Refresh now instead of waiting a few minutes for the next one.\\
+\uikey{Save} & A menu. \menu{Screenshot} is a credited plate of exactly what is on screen, at once, keyed only for what it draws---no jet key, since this globe traces no jet axes. \menu{Full-res product} is the same render the flat map's \uikey{Generate} makes, from the same rail, and on the \menu{Satellite} page \menu{Full-res animation} renders the loop frame by frame.\\
+\uikey{Enlarge} & Give the globe a window of its own, which keeps refreshing and follows you between the two pages. \uikey{Put back}, or closing the window, returns it to the tab.\\
 \end{tabularx}
 \end{optbox}
 
 \noindent
 Picking a box on the flat sector map aims the globe too, so it is already facing that
 ground the next time you bring it forward.
+
+\textbf{The bars read the ground under the pointer.} The radar ladder and the imagery's ramp
+along the bottom each carry the marker the flat map's key does (Section~\ref{sec:sectormap}):
+a white rule edged in black standing across the bar at the value under the cursor, the number
+on a tag beneath it. The radar bar names the $5$\,dBZ bin (``35--40'', or $\geq 75$ past the
+top of the table). On the Sandwich and the thermal bands the ramp gives a brightness
+temperature from measured values that travel beside the picture at half its resolution,
+decoded the first time you hover, so the first reading on a new sheet trails the pointer by a
+beat; the reflective bands read their gray. Where a Meteosat's own rendering carries the
+picture, nothing measured stands behind it and the ramp stays bare, and GeoColor and the RGB
+recipes have no ramp to mark. Pointing at a bar itself reads nothing, and no save carries the
+marker.
 
 \begin{tipbox}
 \textbf{A globe you come back to is the globe you left.} Leaving the tab, or popping the
@@ -170,7 +199,28 @@ SLIDER already colored in CIRA's palette, so on the map and the globe the water 
 and IR imagery used to sit under a FrostByte ladder that described none of it. The three water
 vapor bands, ozone ($9.6$\,\textmu m) and the $10.3$ and $11.2$\,\textmu m windows are now
 redrawn from brightness temperature through the same color scale the key is built from. A
-band whose tiles arrive without their raw counts keeps CIRA's picture.
+band whose tiles arrive without their raw counts keeps CIRA's picture. The Sandwich's ladder
+is its tint alone, in the colors the map paints: the IR table from $-110$ to $-20\,\degC$,
+the span the tint covers. Warmer than that the picture is plain GeoColor.
+
+\begin{tipbox}
+\textbf{The key reads the pixel under the pointer.} Point anywhere on the map and a white
+rule edged in black stands on the ladder at that pixel's value, with the number on a
+tag beside it. On the thermal bands and the Sandwich it is the brightness temperature to a
+tenth of a degree, read from the measured counts behind the frame on screen and never from
+its color: the IR table repeats white, black and its grays at several temperatures, and the
+Sandwich multiplies its tint into GeoColor, so a color alone cannot say which temperature it
+is. The visible and other reflective bands read their own gray as the relative brightness
+their ladder is marked in. On a loop the marker follows the frame under a resting cursor; the
+first reading on a frame can take a moment while its numbers are read off the tiles already
+on disk.
+
+Where nothing measured stands behind the picture, the marker stays off rather than guess:
+the RGB recipes (a chip key has no rungs), a product showing GeoColor in its place,
+EUMETSAT's own Meteosat pictures, a thermal band that arrived as CIRA's colored picture, and
+a visible pixel with an echo or a lightning mark over it. The marker is on screen only---no
+saved frame, GIF or MP4 carries it.
+\end{tipbox}
 
 \subsection{Finding a sector: index, then region}
 
@@ -220,7 +270,7 @@ choosing a sector for.
 \textbf{Transport} & Play/pause, step either way by the frame interval, jump to first or last, and a scrubber you can drag in real time.\\
 \textbf{Mode} & A toggle between a straight loop and a rocker that bounces at the ends.\\
 \textbf{Readout} & Frame \emph{i\,/\,n} with that frame's own timestamp---the point of scrubbing is knowing what you are looking at.\\
-\uikey{Generate} & Everything that leaves the pane, in one menu. Under \emph{Make the product}, \menu{Generate the full product\ldots} renders this view properly---the full plate or the plain picture, per \menu{Style}---and files it in the output tree and on the Preview tab. Under \emph{Keep what's on screen}, \menu{This frame (PNG)}, \menu{The loop (animated GIF)} and \menu{The loop (MP4)} save what is already loaded, in seconds.\\
+\uikey{Generate} & Everything that leaves the pane, in one menu. Under \emph{Make the product}, \menu{Generate the full product\ldots} renders this view properly---the full plate or the plain picture, per \menu{Style}---and files it in the output tree and on the Preview tab; on the satellite map, \menu{Generate the animation\ldots} renders the loop frame by frame at full resolution, as deep and as fast as the rail's loop controls say, and files an MP4 beside the frames. Under \emph{Keep what's on screen}, \menu{This frame (PNG)}, \menu{The loop (animated GIF)} and \menu{The loop (MP4)} save what is already loaded, in seconds.\\
 \end{tabularx}
 \end{optbox}
 
@@ -367,10 +417,20 @@ correlation coefficient. Each product family keeps its own floor. Moving it does
 render anything: the scans already carry what they need, and the picture changes as you
 drag. The hydrometeor classification and the VWP have no scale and ignore it.
 
+\textbf{Reading a gate.} Point at the scan and a white rule edged in black stands on that
+pane's key at the value of the gate under the cursor, with the number on a tag in the
+product's unit, and a $\geq$ where the gate is past the top of the scale. It is read from the
+scan's own values, not its colors, and it follows the loop under a resting cursor. A gate the
+threshold has hidden reads nothing, the way it shows nothing, and the hydrometeor
+classification and the VWP, having no scale, have no marker. It is on screen only: a saved
+loop does not carry it.
+
 \menu{Select Number of Images} sets how many scans the loop holds---$6$, $12$, $24$, $48$,
 $96$ or $200$, at roughly six minutes a scan; for VWP, how many volume scans wide the wall
 is. \menu{FPS} paces the loop ($8$ to start), and \emph{Warnings}, on by default, draws the
-active NWS watch, warning and advisory polygons on every scan.
+active NWS watch, warning and advisory polygons on every scan. They are drawn once for the
+view and reused for every scan they have not changed on, so a coastal storm's thousands of
+zone polygons no longer slow the loop or the pointer.
 
 There is no Generate in this mode, and nothing is written to the output tree unless you
 save a loop or a cross-section yourself (\textbf{Save}, below). Picking a product \textbf{loads} it into the
@@ -513,8 +573,8 @@ global composite, and a couple of dozen more) for the RainViewer worldwide compo
 line under the picker says which of the two feeds you are about to draw and how often it
 updates: about every two minutes for MRMS, every ten for the worldwide composite. Pick a
 \textbf{product}, leave \emph{Warnings} on to overlay NWS watch/warning polygons, and
-\uikey{Generate} from the map's menu or the globe's bar. The echoes draw over a terrain
-hillshade in both engines.
+\uikey{Generate} from the map's menu, or \menu{Full-res product} under the globe's
+\uikey{Save}. The echoes draw over a terrain hillshade in both engines.
 
 \subsection{The radar map has three levels}
 
@@ -553,9 +613,14 @@ map splits each SPC sector into a $2\times2$, $3\times3$ or $4\times4$ grid of b
 \end{optbox}
 
 \noindent
-Each severe family wears its own color table and unit on the rendered frame and on the live
-map alike. A product a mosaic does not publish is refused before anything is fetched, and
-only reflectivity and QPE are recolored for winter precipitation type.
+Each severe family wears its own color table and unit on the rendered frame. The live map
+previews reflectivity whatever the product---moving echoes are what an animating map is
+for---and it now carries a key: the NWS table in its $5$\,dBZ bins, one flat color each,
+pointed at the top for the black past $75$\,dBZ and square at the foot, since nothing under
+$5$ is drawn. The satellite map's marker (Section~\ref{sec:sectormap}) stands on the bin
+under the pointer, its tag naming the span: ``35--40'', or ``75+''. A product a mosaic does
+not publish is refused before anything is fetched, and only reflectivity and QPE are
+recolored for winter precipitation type.
 
 \shot[0.72]{radar_mrms.png}{MRMS base reflectivity over CONUS, with cities and warning
 polygons---the still that \protect\uikey{Generate} writes. For a loop, play it on the map

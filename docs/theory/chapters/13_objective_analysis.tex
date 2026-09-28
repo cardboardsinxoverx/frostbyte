@@ -4,7 +4,8 @@
 The surface charts are not raw model output: point observations from METARs and
 buoys are blended onto the model grid by a Gaussian objective analysis, guarded by a
 buddy-check quality control, after a mean-sea-level-pressure reduction. This chapter
-documents the analysis, the QC, and the pressure reduction.
+documents the analysis, the QC, the pressure reduction, and the objective fronts the
+globe draws where no desk analyzes.
 
 \section{Model gridding by Delaunay interpolation}
 
@@ -92,6 +93,50 @@ native data,
   \label{eq:tierblend}
 \end{equation}
 so lower tiers fill only the coverage gaps of higher ones.
+
+\section{Objective fronts where no desk analyzes}
+
+Outside the unified surface analysis's domain the globe's fronts are detected from a
+GFS analysis at $850\,\si{\hecto\pascal}$. A front is located on the zero line of the
+thermal front parameter \citep{renard1965},
+\begin{equation}
+  \text{TFP}=-\nabla\lvert\nabla T\rvert\cdot\frac{\nabla T}{\lvert\nabla T\rvert},
+  \label{eq:tfp}
+\end{equation}
+on smoothed temperature---the warm edge of the baroclinic zone---inside the ground
+where $\lvert\nabla T\rvert$ reaches a floor. A line is cut where the
+$\theta_e$ advection changes sign and each piece is classified on its own: cold
+advection by the $850\,\si{\hecto\pascal}$ flow is a cold front, warm a warm front,
+neither a stationary one, and a piece still carrying both signs close to a closed
+low an occlusion.
+
+The analysts' fronts are told from every other gradient maximum by the wind shift
+along the line, and by the polar-front jet. As a gate the jet fails: the false
+candidates sit right under the fastest cores, where the jet's own baroclinic zone
+reaches $850\,\si{\hecto\pascal}$, and the analysts' cold fronts lie a median
+$2.4\degree$ equatorward of the nearest polar-jet axis. As a rank it works---the
+analysts' fronts stand a median $4.9\degree$ from a polar-front jet axis, the
+detector's rejects $8.2\degree$---so each candidate is scored with a logistic,
+\begin{equation}
+  p=\bigl[1+e^{-z}\bigr]^{-1},\qquad
+  z=0.008+0.122\,\zeta+0.058\,\lvert\nabla T\rvert-0.028\ln(1+d_L)-1.05\,s-0.080\,d_J,
+  \label{eq:frontscore}
+\end{equation}
+with $\zeta$ the cyclonic $850\,\si{\hecto\pascal}$ vorticity along the line
+($10^{-5}\,\si{\per\second}$), $\lvert\nabla T\rvert$ in $\si{\kelvin}$ per
+$100\,\si{\kilo\meter}$, $d_L$ the distance in km from the nearer end to a closed low,
+$s=1$ for a stationary line, and $d_J$ the median distance in degrees from the line to
+the nearest polar-front jet axis (capped at $30\degree$, which is also its value with no
+axis at all). A \emph{polar-front jet} axis is a traced PFJ or superposed axis whose
+dynamic tropopause is polar, $\theta_{\text{DT}}<337.5\,\si{\kelvin}$
+(Chapter~\ref{ch:jets}), so a curvature-demoted tropical segment never counts. Up to six
+pieces per box with $p\ge0.30$ are drawn. The weights were fitted on nine synoptic hours
+of the coded bulletin (23--27 September 2026) and tested on six more: end to end over
+all fifteen hours the score drew a third more of the analysts' fronts at the old
+precision (reach $30.7\to33.6\%$, precision $66.7\%$ both), and $32.6\to34.4\%$ reach
+at $58.3\to63.2\%$ precision on the held-out six. A $\theta_{\text{DT}}$ term was fitted
+and dropped, its sign having no physical reading. The sector charts and forecast
+frames do not score; they keep the gated detector.
 
 \begin{prodbox}
 \textbf{Products.} The CONUS surface analysis and the six GFS regional adapters

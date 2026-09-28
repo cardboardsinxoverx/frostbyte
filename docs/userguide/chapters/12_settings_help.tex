@@ -307,9 +307,18 @@ The last panel names the version you are running and holds three housekeeping to
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Update check} & This beta is not code-signed, so no app store or updater will ever tell you a new build landed. FrostByte can read its own releases page instead---at startup, if you leave the switch on, or on demand with \uikey{Check now}---and link you to it. It never downloads or installs anything on its own, and it stays silent rather than claiming you are up to date on a check it could not complete.\\
 \textbf{Restart} & \uikey{Restart FrostByte} (or \uikey{Ctrl+Shift+R}) closes the app and opens it again on whatever build is on disk at that moment. It is the step after installing an update: FrostByte reads its code once, when it starts, so a new \texttt{.deb} or \texttt{.exe} installed over the top---or a fresh build of a development tree---changes nothing in the window you are looking at until it is restarted. Your settings, presets and rendered maps are kept, and so is the session: the pickers, the popped-out maps and the recent products all come back the way you left them. Jobs still running are stopped, and it says how many before it does anything.\\
-\textbf{Diagnostics} & \uikey{Export diagnostics\dots} collects what someone would need to work out what went wrong---your version, this machine's setup, your settings, the logs of the jobs open in the app, and the local model server's last two logs---into one zip file. API keys and the PPS e-mail are replaced with a note that one was present. Nothing is uploaded: you choose where the file goes and who sees it.\\
+\textbf{Diagnostics} & \uikey{Export diagnostics\dots} collects what someone would need to work out what went wrong---your version, this machine's setup, your settings, the logs of the jobs open in the app, the error journal every part of the app writes its failures to, and the local model server's last two logs---into one zip file. API keys and the PPS e-mail are replaced with a note that one was present. Nothing is uploaded: you choose where the file goes and who sees it.\\
 \end{tabularx}
 \end{optbox}
+
+\noindent
+A background builder that fails has no job card to turn red, so a failure that keeps
+coming back gets a warning of its own on the status bar instead---\emph{N problems
+repeating}---shown once the same failure has been journaled five
+or more times in 24 hours. The same failure over many charts or storms counts as one
+problem. Click it for the list, most frequent first, with the newest line of each;
+\uikey{Copy} puts the list on the clipboard, \uikey{Export Diagnostics\dots} is the zip
+above, and \uikey{Mark as seen} hides the line until something repeats again.
 
 \begin{findbox}
 \textbf{Finding FrostByte in a process list.} On Linux the app shows in System Monitor or
@@ -423,22 +432,23 @@ sector map in full pane---so it reopens the way you left it.
 \section{Help and documents}
 
 \begin{findbox}
-\textbf{Find it:} the \menu{Jobs} bar (visible on every tab).
+\textbf{Find it:} the \uikey{?} menu at the right end of the header row (visible on every tab).
 \end{findbox}
 
-FrostByte ships its own documentation, one click away. Two buttons in the \menu{Jobs} bar open
-these PDFs in your system viewer:
+FrostByte ships its own documentation, one click away. The \uikey{?} menu opens the keyboard
+shortcuts (\uikey{F1}) and the FrostByte School course, and these two PDFs in your system
+viewer:
 
 \begin{optbox}[Documentation buttons]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\uikey{User Guide}   & This guide---the interface tour and product walkthroughs.\\
+\uikey{User Guide}   & This guide---the interface tour and product walkthroughs (\uikey{F2}).\\
 \uikey{Theory \& Math} & \emph{Mathematical \& Physical Foundations}: the equations, constants, and physics behind every product, for when you want to know exactly how a number was computed.\\
 \end{tabularx}
 \end{optbox}
 
 \begin{tipbox}
 \textbf{That's the tour.} You now know the whole app: pick a product, set its options,
-\uikey{Generate}, and read it in the product window---then click the map for more,
+\uikey{Generate}, and read it on the \menu{Preview} tab---then click the map for more,
 right-click it to ask what is already there, or export it to GIS. Everything else is just
 another product in the picker. Happy forecasting.
 \end{tipbox}

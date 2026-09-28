@@ -152,11 +152,24 @@ data is warm and about half a minute when it is not.
 fronts, troughs and analyzed H and L centers come from the WPC / OPC / NHC unified surface
 analysis, read out of its coded bulletin every three hours. The tropical wave axes and the
 ITCZ / monsoon trough come from TAFB's Tropical Weather Discussions, the belt drawn along
-the 850\,mb wind field between the positions TAFB states. Where no desk publishes
-coordinates, FrostByte detects them from a global GFS analysis and keeps the two apart:
-fronts east of Greenwich in the Northern Hemisphere and across the whole Southern
-Hemisphere, and the belt past $140\degree$W, across the Indian Ocean and south of the
-equator, which wears a finer dash and reads \emph{ITCZ (GFS)}. Live tropical cyclones ride
+the 850\,mb wind field between the positions TAFB states. The west Pacific monsoon trough
+comes the same way from WFO Guam's discussion, drawn through every position Guam states
+and along the model's trough between them, and named for its desk---\emph{Monsoon trough
+(WFO Guam)}. Guam writes once a day, near 00\,Z, so its hour gets a place of its own on the
+key line beside TAFB's, and a Guam discussion more than 30 hours old is set aside.
+
+Where no desk publishes coordinates, FrostByte detects them from a global GFS analysis and
+keeps the two apart: fronts east of Greenwich in the Northern Hemisphere and across the
+whole Southern Hemisphere, and the belt from $180\degree$ to $140\degree$W, west of
+$130\degree$E, across the Indian Ocean and south of the equator (and across Guam's area on
+a day Guam gives no positions), which wears a finer dash and reads \emph{ITCZ (GFS)}. The
+detected fronts are chosen with the polar-front jet in mind: the analysts' fronts stand
+well nearer a polar-front jet axis than the detector's false starts do, so a candidate
+beside the jet can draw with no low near it and one far from any polar jet needs a
+stronger case. The detected belt breaks at a named storm, the way the desks break theirs,
+rather than threading a line through the storm's own circulation. Where a detected run
+meets a desk's line at the edge of the desk's area, the detected run bends to meet the
+desk's end, which stands; two detected runs meet halfway. Live tropical cyclones ride
 along in the symbols the tropical products stamp.
 
 \emph{NWS} and \emph{Surface analysis} each bring several families, and the rack on the
@@ -267,8 +280,11 @@ The \menu{Products} sub-tab is where maps are made: pick a region and a product,
 after the College of DuPage forecast page---a sidebar of choices down the left, the chart
 beside it with a player bar underneath. It opens on its \menu{Forecast} side.
 
-A row above the page holds the two sides, \uikey{Analysis} and \uikey{Forecast}, and the
-side you press is the side the page comes to. \menu{Analysis} shows the current analysis
+While \menu{Products} is in front, the \menu{Mesoanalysis} sub-tab strip carries the page's
+own row: the two sides, \uikey{Analysis} and \uikey{Forecast}, then the \menu{Saved look}
+dropdown and \uikey{Rows}, with \uikey{Pick a point} at the end---on the strip rather than
+in a band of their own, so the chart gets that height. The side you press is the side the
+page comes to. \menu{Analysis} shows the current analysis
 of the product you pick, already made and waiting on the page: no model, no run and no
 hours, and one button, \uikey{Render again}. \menu{Forecast} adds the model, the run, the
 hour window and the hour grid. The \menu{World Region Picker} takes the
@@ -278,17 +294,17 @@ clicking one puts the model page on that region and brings it back (\uikey{Chart
 picker brings the page back without picking anything). \uikey{Rows}
 unfolds the per-region launcher column beside the page for what the page does not carry:
 the CONUS archive scroll, the round polar discs and the render overlays
-(Section~\ref{sec:analysismaps}). The \menu{Saved look} dropdown sits at the top of that
-column.
+(Section~\ref{sec:analysismaps}). The column carries a copy of the \menu{Saved look}
+dropdown at its top; the two are one setting.
 
 \begin{optbox}[The model page sidebar]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{Select Model} & Twenty-three models, grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{RRFS}, \menu{RRFS Ensemble}, \menu{HREF}, \menu{SREF}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}, \menu{RDPS}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}, \menu{ICON}, \menu{GDPS}, \menu{UKMET}, \menu{GEFS Ensemble}, \menu{GEPS Ensemble}, \menu{ECMWF Ensemble}), \menu{AI} (\menu{ECMWF AIFS}, \menu{AIGFS}, \menu{AIGEFS}, \menu{ECMWF AIFS Ensemble}), \menu{Climate} (\menu{CFS}) and \menu{Blend} (\menu{NBM}, \menu{FrostByte Blend}). Each names its last forecast hour. The global models draw every region---the Atlantic, the Pacifics, Europe, the Middle East, Australia's domains, the whole planet and the U.S.\ outside CONUS---over that region's own box; the CONUS-gridded ones go dim outside CONUS (the RRFS keeps Alaska, Hawaii and Puerto Rico, which are domains of its own), and the round polar discs are GFS only. A model that cannot draw the product you picked is dim too, and its tip says why.\\
+\menu{Select Model} & Twenty-three models, grouped by reach: \menu{Short Range} (\menu{HRRR}, \menu{RRFS}, \menu{RRFS Ensemble}, \menu{HREF}, \menu{SREF}, \menu{NAM 3km}), \menu{Medium Range} (\menu{NAM}, \menu{RDPS}), \menu{Long Range} (\menu{GFS}, \menu{ECMWF}, \menu{ICON}, \menu{GDPS}, \menu{UKMET}, \menu{GEFS Ensemble}, \menu{GEPS Ensemble}, \menu{ECMWF Ensemble}), \menu{AI} (\menu{ECMWF AIFS}, \menu{AIGFS}, \menu{AIGEFS}, \menu{ECMWF AIFS Ensemble}), \menu{Climate} (\menu{CFS}) and \menu{Blend} (\menu{NBM}, \menu{FrostByte Blend}). Each names its last forecast hour. The global models draw every region---the Atlantic, the Pacifics, Europe, the Middle East, Australia's domains, the whole planet and the U.S.\ outside CONUS---over that region's own box; the CONUS-gridded ones go dim outside CONUS (the RRFS keeps Alaska, Hawaii and Puerto Rico, which are domains of its own), and the round polar discs are GFS only. A model that cannot draw the product you picked is dim too, and its tip says why. On the \menu{Forecast} side the same models also stand across the top of the chart as a strip of chips, clustered in these groups with each group's name in small caps; a group never splits across rows, so on a narrow window the strip wraps between groups rather than scrolling.\\
 \menu{Select Run} & \menu{Latest}, or a posted cycle from the per-date table; \menu{list the cycles again} refetches it. A pinned run is part of the recipe, so the background builds that cycle's hours. A pin is checked against the model's own feed---DWD's for the ICON, the Canadian Datamart for the GDPS, RDPS and GEPS---so a cycle that feed has not posted is refused rather than drawn.\\
 \menu{Region} \; \menu{Sector} & One region for both sides. On the \menu{Forecast} side CONUS adds its SPC \menu{Sector}, and Australia, the Arctic and Antarctica a \menu{Domain}; picking the Arctic or Antarctica starts on the round polar chart.\\
 \menu{Step} \; \menu{to} & The hour window: a step of 1, 3, 6, 12 or 24 hours, out to the hour you type, capped at what the model and run reach. A window run out to a model's cap means the whole run: switch from a short model to a longer one and it follows to the new cap (RRFS's F060 becomes the GFS's F384). Any other hour is remembered and restored once the model reaches it. The step follows the model the same way: a model switch puts \menu{Step} on the new model's cadence across its whole run---1 for the \menu{HRRR}, \menu{RRFS}, \menu{NAM 3km}, \menu{RRFS Ensemble} and \menu{HREF}; 6 for the \menu{GEPS Ensemble}, the three AI models, the \menu{CFS} and ECMWF's two ensembles; 3 for the rest. The \menu{FrostByte Blend} takes its fine tier's: 1 on CONUS, 3 elsewhere. Only a change of model (or of the Blend's tier) moves it; a region switch that keeps the model keeps the step you chose.\\
-Product groups & The catalog laid out the way \menu{Global Analysis} lays out its parameters: every category on screen at once as a picker, and one list of products under it---the same menus the launcher rows carry. A list that runs by level is broken up by level headings (925, 850, 700\,mb\dots).\\
-Hour grid & The forecast hours, eight to a row. A lit hour is built and shows at once; a dim one is not built yet; a hatched one is an hour this model does not post. \uikey{Build} asks for the next missing piece now.\\
+Product groups & The catalog laid out the way \menu{Global Analysis} lays out its parameters: every category on screen at once as a picker, and one list of products under it---the same menus the launcher rows carry. A list that runs by level is broken up by level headings (925, 850, 700\,mb\dots). On the \menu{Forecast} side a row that only named its models in parentheses---\emph{Simulated Reflectivity (HRRR, \dots)}---drops them, since the model strip already shows which models can draw it; the full name stays in its tooltip.\\
+Hour grid & The forecast hours, eight to a row. A lit hour is built and shows at once; a dim one is not built yet; a hatched one is an hour this model does not post. \uikey{Build} asks for the next missing piece now. A run total---total and convective precipitation, snowfall, freezing rain---has nothing to show at F000, so its grid starts one step in.\\
 \uikey{Generate this hour} & Render the hour on screen as a file, styled per \menu{Saved look}. Once an hour is up it names it: \uikey{Generate F024 as a file}.\\
 \uikey{Generate the loop + MP4} & Asks which frames to animate---the first and the last of them, and every one in between or every second, third or fourth---and how many frames a second the loop plays and the MP4 is encoded at, typed into a box (a whole number, 1 to 10), and its \menu{Look}: \uikey{Broadcast}, \uikey{Minimal}, or \uikey{Both}, which makes one MP4 of each. The \menu{Look} row starts on your \menu{Saved look} and changes only this loop; the dropdown stays where you left it. It says how many frames that is and how long they run before you make them. The pick is the loop's alone: the hour window on the left, and what the background is building in it, do not move.\\
 \end{tabularx}
@@ -336,12 +352,12 @@ rendered.
 
 \begin{optbox}[Reading the hours]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-Timer bar & Drag the handle, or press anywhere on the bar, to move through the built hours; a drag pauses a running loop and resumes it on release. The bar reads \emph{Incomplete data set} while hours are still missing.\\
+Timer bar & Laid out over the whole hour window: built hours in blue, hours still to build dark, hours the model does not post hatched, and a line with the date where each UTC day starts. The pointer reads the hour under it, its valid time in Z and local time, and whether it is built. The handle stands at its hour's place in the window, so a half-built fan looks half built. Drag the handle, or press anywhere on the bar, to move through the built hours---a press over a gap lands on the nearest built one; a drag pauses a running loop and resumes it on release. While hours are still missing the bar reads \emph{Incomplete data set} and the missing stretch pulses.\\
 \uikey{|$\blacktriangleleft$} \; \uikey{$\blacktriangleright$|} & Step to the previous or next built hour, wrapping at the ends (\uikey{$\leftarrow$} \uikey{$\rightarrow$}). \uikey{Home} and \uikey{End} go to the first and last built hour.\\
 \uikey{$\blacktriangleright$} & Play or stop the loop (\uikey{Space}).\\
 \uikey{$\ll$} \; \uikey{$\gg$} & Slower and faster (\uikey{$-$} \uikey{+}).\\
-The chart & Always fitted to the pane: it does not zoom or pan, and the \menu{Sector} list is the way in closer. The charts on this page are drawn \emph{for} the pane---the same plate on fewer inches, so town names, contour labels and the header read at its size, with the empty matte trimmed away. The latitude and longitude under the cursor follow the pointer.\\
-Corner buttons & \menu{Region map} (\uikey{M}), \menu{Feature settings} (\uikey{O}), \menu{Keyboard shortcuts} (\uikey{?}), and \menu{Save this hour} (\uikey{D}), which renders the hour on screen again as the full-size product (about fifteen seconds; its data is already on disk) and files it in your output folder. What you save is the 3600-pixel chart \uikey{Generate} makes, in your \menu{Saved look}, off the same model run---not the smaller picture drawn for the pane.\\
+The chart & Always fitted to the pane: it does not zoom or pan, and the \menu{Sector} list is the way in closer. The charts on this page are drawn \emph{for} the pane---the same plate on fewer inches, so town names, contour labels and the header read at its size, with the empty matte trimmed away. The key stands down the right side of the map as a vertical bar, since the matte beside a chart fit by height would otherwise sit empty; a saved product keeps its key underneath. Each frame is fit at its own size, so an hour drawn again at another shape is never stretched into the old one's box. The latitude and longitude under the cursor follow the pointer.\\
+Corner buttons & They wear their names whenever the matte left of the chart has room for them, and are bare circles that open on hover on a narrow pane: \menu{Region map} (\uikey{M}), \menu{Feature settings} (\uikey{O}), \menu{Keyboard shortcuts} (\uikey{?}), and \menu{Save this hour} (\uikey{D}), which renders the hour on screen again as the full-size product (about fifteen seconds; its data is already on disk) and files it in your output folder. What you save is the 3600-pixel chart \uikey{Generate} makes, in your \menu{Saved look}, off the same model run---not the smaller picture drawn for the pane.\\
 \menu{Feature settings} & Loop rate, a dwell on the last frame, \menu{Auto-update} (the background pre-build, below), \menu{Fronts on the surface chart}, how many frames are kept decoded around the hour on screen, fading the corner buttons, and the hour window's start, end and step.\\
 \end{tabularx}
 \end{optbox}
@@ -385,8 +401,8 @@ the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropica
 
 \begin{optbox}[Product categories]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. In every region, at analysis and at every forecast hour, the thickness chart also carries the boxology's shaded boxes and \emph{Air-Mass Origin}: where each air mass was twelve hours ago, one Bergeron code per air mass set beside its high (a high that is off the chart is an H over an italic \emph{u}; an air mass with no high to hang on goes unlabeled, and the census in the corner still counts it), and hatching where the technique declines to say. Its isobars run every 2\,mb (4 on the whole-planet frame), and an H or an L is stamped only where an isobar closes around it; one the edge of the image cuts off still counts. The surface chart stamps its own centers by the same rule, on the isobars it draws. Neither stamps a center over ground too high for a sea-level pressure to mean much: nothing above 2,500\,m, and between 1,500 and 2,500\,m only a system whose closed isobars reach four degrees across, which keeps a Great Basin high and drops a ring the size of the range it sits on. It is transport, not a forecast: on a forecast hour it is read off the model's own isobars and thickness lines, so it diagnoses that forecast and adds none of its own, and the key under the map says so. CONUS also adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
-\menu{Upper Air}   & Temperature, wind, RH, vorticity, advection, and frontogenesis at 925/850/700/500/300/200\,mb (sorted into a level ladder). Under 500\,mb, \menu{500 mb Water Vapor \& Vorticity} has two twins that lay the same vorticity chart over the other water-vapor bands: \menu{500 mb Vorticity \& Upper-Level WV (6.2\,$\mu$m)} and \menu{500 mb Vorticity \& Low-Level WV (7.3\,$\mu$m)}, on every region, analysis and forecast. Each band wears its own clear-air enhancement---clear sky runs about 9\,\degC{} colder at 6.2 and about 9\,\degC{} warmer at 7.3, so the mid band's table would cost the lower band its dry slots. A frame no satellite made is simulated from the model's 300\,mb (upper band) or 700\,mb (lower band) RH, and its title says \emph{Simulated}.\\
+\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. In every region, at analysis and at every forecast hour, the thickness chart also carries the boxology's shaded boxes and \emph{Air-Mass Origin}: where each air mass was twelve hours ago, one Bergeron code per air mass set beside its high (a high that is off the chart is an H over an italic \emph{u}; an air mass with no high to hang on goes unlabeled, and the census in the corner still counts it), and hatching where the technique declines to say. Its isobars run every 2\,mb (4 on the whole-planet frame), and an H or an L is stamped only where an isobar closes around it; one the edge of the image cuts off still counts. The surface chart stamps its own centers by the same rule, on the isobars it draws, and carries twice the thickness chart's wind barbs---about 34 across the map at any width to the thickness chart's 24---so the isobars read between them. Neither stamps a center over ground too high for a sea-level pressure to mean much: nothing above 2,500\,m, and between 1,500 and 2,500\,m only a system whose closed isobars reach four degrees across, which keeps a Great Basin high and drops a ring the size of the range it sits on. It is transport, not a forecast: on a forecast hour it is read off the model's own isobars and thickness lines, so it diagnoses that forecast and adds none of its own, and the key under the map says so. CONUS also adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
+\menu{Upper Air}   & Temperature, wind, RH, vorticity, advection, and frontogenesis at 925/850/700/500/300/200\,mb (sorted into a level ladder). Under 500\,mb, \menu{500 mb Water Vapor \& Vorticity} has two twins that lay the same vorticity chart over the other water-vapor bands: \menu{500 mb Vorticity \& Upper-Level WV (6.2\,$\mu$m)} and \menu{500 mb Vorticity \& Low-Level WV (7.3\,$\mu$m)}, on every region, analysis and forecast. Each band wears its own clear-air enhancement---clear sky runs about 9\,\degC{} colder at 6.2 and about 9\,\degC{} warmer at 7.3, so the mid band's table would cost the lower band its dry slots. A frame no satellite made is simulated from the model's 300\,mb (upper band) or 700\,mb (lower band) RH, and its title says \emph{Simulated}. The 300 and 200\,mb wind charts trace each jet's axis along the crest of its wind maxima and name its class off the dynamic tropopause---the $\theta$ of the 2\,PVU surface: \emph{STJ} (red) where that surface is subtropical, 337.5\,K or warmer, \emph{PFJ} (gold) and \emph{AJ} (white) on the cold side. Magenta marks a \emph{superposed} jet only---the polar and tropical tropopause steps stacked into one wall beside the core; a PFJ running beside an STJ draws as the two. The tropopause is read across the flow, fold and all, so a jet whose 2\,PVU surface folds down under its cyclonic flank is still found. The Theory reference, Chapter~5, has the rules.\\
 \menu{Severe Wx}   & The CAPE family (SB/ML/MU, 0--3\,km, normalized, DCAPE), lifted index, the composite parameters (supercell, significant tornado), and---on CONUS---the bulk-shear suite.\\
 \menu{Radio Wx}    & Tropospheric ducting for VHF/UHF propagation.\\
 \menu{Outlooks}    & (CONUS) SPC convective/tornado/hail/wind and fire outlooks, WPC excessive-rain, and CPC 6--10 / 8--14 day temperature and precipitation.\\
@@ -450,6 +466,18 @@ charts unasked; past that, narrow the window or press \uikey{Build} for the next
 Picking a new product aims it there at once. The rota is on unless you turn off
 \menu{Auto-update} in \menu{Feature settings}.
 
+When the page has nothing to build for you, the rota spends the idle time in a fixed
+order: a fan left part-built, the \menu{FrostByte Blend}'s twin of what is on screen, then
+a \textbf{keep-warm list}---the last three products you looked at, each on the Blend, the
+GFS and the ECMWF, so flipping models on a product you read finds it built---then your
+recent fans, the Blend first throughout. The hourly models (\menu{HRRR}, \menu{NAM 3km})
+are left out of idle time; they go stale within the hour, so they are built while on
+screen. A satellite or radar loop loading on screen goes first: the background holds its
+next start until the loop lands, and a piece already running is paused for it---unless it
+is the fan you are looking at---with the page saying \emph{Paused \dots\ while the
+satellite loop loads}. The frames are kept on disk up to a tenth of the free space, never
+less than 8\,GB nor more than 16\,GB.
+
 The rota's frames are scratch in the minimal look, for browsing; none of them lands in
 your output folder. When you want a file, \uikey{Generate this hour}
 renders the hour on screen, and \uikey{Generate the loop + MP4} renders the frames you
@@ -503,6 +531,13 @@ on every other model.
 \end{optbox}
 
 \noindent
+The \menu{HREF} and \menu{SREF} groups show only while their model is picked, since their
+charts are NCEP's products for that ensemble alone. Picking \menu{HREF} or \menu{SREF}
+from any chart always works: it lands on that ensemble's nearest chart of its own
+(reflectivity goes to the PMM composite reflectivity, precipitation to the PMM QPF, 2\,m
+temperature to the mean 2\,m temperature), and picking another model from one of their
+charts goes back to the chart that was on screen before.
+
 ECMWF posts both of its ensembles as members only---no mean, no spread---so FrostByte
 works those out itself, streaming the members a few at a time and keeping only the
 result on disk; the members are never written anywhere. That is why the two draw the
