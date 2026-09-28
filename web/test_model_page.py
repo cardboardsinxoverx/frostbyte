@@ -1529,3 +1529,38 @@ def test_the_loop_maker_has_nothing_to_offer_before_a_fan_exists(page, tmp_path)
     """, tmp_path, next_state=st)
     assert got["off"] is True and "at least two frames" in got["hint"]
     assert [e for e in got["ev"] if e["kind"] == "generate"] == []
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-28: the model strip in its groups, and the four icons saying what
+# they are when the matte beside the chart has room
+# ---------------------------------------------------------------------------
+def test_the_models_stand_in_their_groups(page, tmp_path):
+    got = _run(page, """
+      const qm = r.el('quickmod');
+      const clusters = qm.children.map(c => ({
+        cls: c.className,
+        cap: c.children[0].textContent,
+        chips: c.children.slice(1).map(b => b.id)}));
+      console.log(JSON.stringify({clusters, hrrr: !!E('qm-HRRR')}));
+    """, tmp_path)
+    assert got["clusters"] == [
+        {"cls": "qmg", "cap": "Short Range", "chips": ["qm-HRRR"]},
+        {"cls": "qmg", "cap": "Long Range", "chips": ["qm-GFS"]}], got
+    assert got["hrrr"], "a chip lost the id the page and its tests find it by"
+
+
+def test_the_icons_say_what_they_are_where_there_is_room(page, tmp_path):
+    got = _run(page, """
+      flush(); r.settle();
+      const labeled = () => ['mapToggle', 'settingsToggle', 'helpToggle', 'saveToggle']
+          .map(id => r.el(id).classList.contains('labeled'));
+      const narrow = labeled();              // the chart fills the stub's pane
+      r.el('stage').box = {x: 0, y: 0, width: 1800, height: 500};
+      r.el('cv').box = {x: 0, y: 0, width: 1800, height: 500};
+      r.fire('resize', {}); r.settle();
+      const wide = labeled();                // a wide, short pane: matte to spare
+      console.log(JSON.stringify({narrow, wide}));
+    """, tmp_path)
+    assert got["narrow"] == [False] * 4, "words laid over the chart itself"
+    assert got["wide"] == [True] * 4, "the icons stayed bare circles beside empty matte"

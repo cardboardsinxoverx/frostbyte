@@ -162,8 +162,15 @@ button{font-family:inherit}
    the models are clicked on some space", "just no scroll bar". So: compact
    chips that take one row where they fit and a second where they do not,
    with room above and below -- the look he signed off on ("pretty"). */
-#quickmod{display:flex;flex-wrap:wrap;gap:6px 5px;justify-content:center;flex:0 0 auto;
+#quickmod{display:flex;flex-wrap:wrap;gap:6px 0;justify-content:center;flex:0 0 auto;
   padding:6px 8px 4px}
+/* IN THEIR GROUPS (2026-09-28): the rail's Select Model groups, each a
+   cluster with its name in small caps and a hairline between clusters. A
+   cluster never splits across rows, so a wrap falls between groups. */
+.qmg{display:inline-flex;flex-wrap:nowrap;align-items:center;gap:5px;padding:0 10px}
+.qmg + .qmg{border-left:1px solid var(--fb-border)}
+.qmcap{font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--fb-muted);
+  white-space:nowrap;margin-right:3px;user-select:none}
 #quickmod button{flex:0 0 auto;white-space:nowrap;height:22px;padding:0 7px;border:1px solid var(--fb-border);border-radius:11px;
   background:var(--fb-surface);color:var(--fb-muted);font-size:11px;cursor:pointer;transform:skew(-10deg)}
 #quickmod button span{display:inline-block;transform:skew(10deg)}
@@ -199,6 +206,13 @@ button{font-family:inherit}
 .featureToggles b{display:inline-block;width:21px;text-align:center;font-size:13px;flex:0 0 21px}
 .featureToggles:hover{width:auto;min-width:115px;padding-right:10px;background:rgba(62,55,179,.85);border-color:var(--fb-cyan-bright)}
 .featureToggles.fade{opacity:.15}
+/* ...SAYING WHAT THEY ARE when the matte beside the chart has room for the
+   words (2026-09-28): four bare circles were easy to miss. The chart is fit
+   by height into a wide pane, so there usually is; on a narrow one they are
+   COD's circles again and open on hover. */
+.featureToggles.labeled{width:auto;min-width:0;padding-right:10px;background:rgba(0,0,0,.45);
+  border-color:rgba(255,255,255,.55)}
+.featureToggles.labeled:hover{background:rgba(62,55,179,.85);border-color:var(--fb-cyan-bright)}
 #mapToggle{top:31px}#settingsToggle{top:76px}#helpToggle{top:121px}#saveToggle{top:166px}
 /* the control bar: COD's #controls — a 25px row, 75% bar, five 5% buttons */
 #controls{flex:0 0 25px;height:25px;display:flex;width:100%;user-select:none;font-size:12px}
@@ -663,7 +677,17 @@ function fit() {
   tx = (s.W - natW * scale) / 2;
   ty = (s.H - natH * scale) / 2;
   fitted = true;
+  labelIcons();
   draw();
+}
+/* The widest label ("Keyboard shortcuts") with its circle and a margin:
+   the matte left of the chart must hold that, or the words would sit on
+   the map. */
+var LABEL_ROOM = 185;
+var ICONS = ["mapToggle", "settingsToggle", "helpToggle", "saveToggle"];
+function labelIcons() {
+  var on = fitted && tx >= LABEL_ROOM;
+  ICONS.forEach(function (id) { $(id).classList.toggle("labeled", on); });
 }
 /* The pane changed size (⚙ Rows, a splitter drag, a maximize): fit again. */
 function refit() {
@@ -1131,13 +1155,21 @@ function buildModels() {
   $("curmod").textContent = S.model || "";
   var qm = $("quickmod");
   clear(qm);
+  var cluster = null, last = null;
   (S.models || []).forEach(function (m) {
+    var g = m.group || "";
+    if (!cluster || g !== last) {
+      cluster = mk("div", null, "qmg");
+      if (g) cluster.appendChild(mk("span", null, "qmcap", g));
+      qm.appendChild(cluster);
+      last = g;
+    }
     var b = mk("button", "qm-" + m.name, m.name === S.model ? "selected" : "");
     b.appendChild(mk("span", null, null, m.name));
     b.disabled = (m.off === true) || (S.model_enabled === false);
     b.title = m.tip || "";
     b.addEventListener("click", function () { emit({kind: "model", value: m.name}); });
-    qm.appendChild(b);
+    cluster.appendChild(b);
   });
   qm.style.display = (S.mode === "Forecast") ? "" : "none";
 }
@@ -1525,7 +1557,7 @@ function syncRateOpts() {
   RATES.forEach(function (ms, i) { var b = EL["rate-" + ms]; if (b) b.classList.toggle("on", i === rateIdx); });
 }
 function applyIcons() {
-  ["mapToggle", "settingsToggle", "helpToggle", "saveToggle"].forEach(function (id) {
+  ICONS.forEach(function (id) {
     $(id).classList.toggle("fade", hideIcons);
   });
 }
