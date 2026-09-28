@@ -109,6 +109,46 @@ def test_a_stale_slice_is_refetched(slice_da):
     assert C.read("atl", EXT) is None
 
 
+def _age(variant, seconds):
+    nc, _side = C.paths(variant, EXT)
+    old = time.time() - seconds
+    os.utime(nc, (old, old))
+
+
+def _psl_down(monkeypatch):
+    import fb_oisst
+
+    def _boom(*a, **k):
+        raise OSError("[Errno -70] NetCDF: DAP server error")
+    monkeypatch.setattr(fb_oisst.xr, "open_dataset", _boom)
+    return fb_oisst
+
+
+def test_a_slice_past_its_ttl_is_drawn_when_psl_is_down(slice_da, monkeypatch):
+    """2026-09-28 10:51: PSL answered "DAP server error", the Atlantic slice
+    was eight hours old, and all three anomaly charts died -- the 11:40 retry
+    then drew them from that same cache. A daily analysis stamped with its
+    own date is still that analysis."""
+    fb_oisst = _psl_down(monkeypatch)
+    C.store("atl_sst", EXT, slice_da, "2026-09-26")
+    _age("atl_sst", 8 * 3600)
+    da, when = fb_oisst.latest_analysis(EXT, "atl_sst")
+    assert when == "2026-09-26" and da is not None
+    # A dated slice the same way, but never another date's.
+    C.store("atl_ltm_2026-09-26", EXT, slice_da, "2026-09-26")
+    _age("atl_ltm_2026-09-26", 8 * 3600)
+    assert fb_oisst.normals(EXT, "2026-09-26", "atl_ltm_2026-09-26") is not None
+    assert fb_oisst.analysis_on(EXT, "2026-09-19", "atl_ltm_2026-09-26") \
+        == (None, None)
+
+
+def test_an_outage_past_three_days_is_still_a_failure(slice_da, monkeypatch):
+    fb_oisst = _psl_down(monkeypatch)
+    C.store("atl_sst", EXT, slice_da, "2026-09-20")
+    _age("atl_sst", fb_oisst.STALE_OK_S + 60)
+    assert fb_oisst.latest_analysis(EXT, "atl_sst") == (None, None)
+
+
 def test_a_corrupt_cache_is_ignored_not_raised(slice_da):
     """It runs inside a render subprocess. A half-written file is a reason to
     refetch, not to lose the SST layer."""
