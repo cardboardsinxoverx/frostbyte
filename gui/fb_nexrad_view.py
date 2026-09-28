@@ -984,24 +984,202 @@ def _paint_bar(p, bar, w, h, sprites):
     _stamp(p, sprites, item, w / 2.0, top + (bh + rule) / 2.0)
 
 
+def key_rect(ov, w, h):
+    """Where the key sits on a w x h pane -- pinned to its corner at its own
+    size, whatever the zoom -- or None when the frame carries none."""
+    if ov is None or ov.key is None:
+        return None
+    img, key = ov.key
+    x0, y0, x1, y1 = key["box"]
+    kw, kh = img.width() * ov.k, img.height() * ov.k
+    y = h - (ov.H - y1) * ov.k - kh
+    if key.get("side") == "left":
+        x = x0 * ov.k
+    else:
+        x = w - (ov.W - x1) * ov.k - kw
+    return QRectF(x, y, kw, kh)
+
+
 def _paint_chrome(p, ov, w, h, sprites):
     """What stays put on the pane at every zoom: pinned text, the scale
     inside its edge, the bar across its foot."""
     for it in ov.pins:
         fx, fy = it.get("at") or (0.5, 0.5)
         _stamp(p, sprites, it, fx * w, fy * h)
-    if ov.key is not None:
-        img, key = ov.key
-        x0, y0, x1, y1 = key["box"]
-        kw, kh = img.width() * ov.k, img.height() * ov.k
-        y = h - (ov.H - y1) * ov.k - kh
-        if key.get("side") == "left":
-            x = x0 * ov.k
-        else:
-            x = w - (ov.W - x1) * ov.k - kw
-        p.drawImage(QRectF(x, y, kw, kh), img)
+    r = key_rect(ov, w, h)
+    if r is not None:
+        p.drawImage(r, ov.key[0])
     if ov.bar:
         _paint_bar(p, ov.bar, w, h, sprites)
+
+
+# --------------------------------------------------------------------------
+# The scale's hover marker: a white rule edged in black standing on the rung
+# of the value under the cursor, the number on a tag beside it (Evan,
+# 2026-09-28: "a bar that scrolls up and down the colorbar ... that shows you
+# the value of whatever the mouse cursor is on top of").
+#
+# NOT PART OF paint(). paint() is also Save's painter (compose / render_plan)
+# and a saved loop must not carry wherever the mouse happened to rest; the
+# pane calls paint_key_marker after it, on screen only.
+# --------------------------------------------------------------------------
+def key_scale(ov):
+    """The ladder inside the frame's key: {"body": (x0, y0, x1, y1) in KEY
+    IMAGE pixels, "bounds", "extend", "unit"}, or None (the HHC class key,
+    or nothing to go on). Worked out once per overlay.
+
+    A frame drawn since the scale rode in its overlay says exactly where the
+    colorbar's body is and what bins it spans (nexrad_overlay.Collector.key).
+    An older one is measured: the body is the key's one tall opaque column,
+    its extent the longest run of rows that column fills, and the bins come
+    off the product dir's table.json (the same numbers, written by every
+    render) -- or, from a table older than that, the index layer's own even
+    span, which is the scale itself for every product whose bins are even."""
+    memo = getattr(ov, "_scale_memo", False)
+    if memo is not False:
+        return memo
+    out = None
+    try:
+        out = _key_scale(ov)
+    except Exception:                                      # noqa: BLE001
+        out = None
+    ov._scale_memo = out
+    return out
+
+
+def _key_scale(ov):
+    if ov is None or ov.key is None:
+        return None
+    img, key = ov.key
+    sc = key.get("scale")
+    if sc and sc.get("body") and sc.get("bounds"):
+        bx0, by0 = key["box"][0], key["box"][1]
+        x0, y0, x1, y1 = sc["body"]
+        return {"body": (x0 - bx0, y0 - by0, x1 - bx0, y1 - by0),
+                "bounds": [float(b) for b in sc["bounds"]],
+                "extend": sc.get("extend") or "neither",
+                "unit": sc.get("unit") or ""}
+    import nexrad_tools
+    table = nexrad_tools.frame_table(ov.frame) if ov.frame else None
+    if table is None:
+        return None                     # the HHC legend, or no scale at all
+    body = _measure_body(img)
+    if body is None:
+        return None
+    bounds = table.get("bounds")
+    if not bounds:
+        lo, step = float(table["lo"]), float(table["step"])
+        bounds = [lo, lo + 253.0 * step]
+    return {"body": body, "bounds": [float(b) for b in bounds],
+            "extend": table.get("extend") or "both",
+            "unit": table.get("unit") or ""}
+
+
+def _measure_body(img):
+    """(x0, y0, x1, y1) of a colorbar's body in its key image, or None: the
+    columns at least 60% opaque down the image, and the longest run of rows
+    those columns fill (the pointed ends narrow, the ticks and title are
+    columns of their own)."""
+    import numpy as np
+    a = img.convertToFormat(QImage.Format.Format_RGBA8888)
+    w, h = a.width(), a.height()
+    if w < 4 or h < 16:
+        return None
+    ptr = a.constBits()
+    ptr.setsize(a.sizeInBytes())
+    px = np.frombuffer(ptr, np.uint8).reshape(h, a.bytesPerLine())[:, :4 * w]
+    opaque = px.reshape(h, w, 4)[..., 3] > 200
+    col = opaque.sum(axis=0)
+    if not col.max():
+        return None
+    tall = np.where(col >= 0.6 * col.max())[0]
+    c0, c1 = int(tall.min()), int(tall.max())
+    full = opaque[:, c0:c1 + 1].mean(axis=1) >= 0.97
+    best, start = (0, 0, 0), None
+    for i, on in enumerate(list(full) + [False]):
+        if on and start is None:
+            start = i
+        elif not on and start is not None:
+            if i - start > best[0]:
+                best = (i - start, start, i)
+            start = None
+    if best[0] < 16:
+        return None
+    return (float(c0), float(best[1]), float(c1 + 1), float(best[2]))
+
+
+def key_frac(scale, value):
+    """How far up the body `value` sits: 0 at its foot, 1 at its head,
+    outside [0, 1] past either end. Uniform in BIN, not in value -- a
+    colorbar drawn with boundaries gives every bin the same height."""
+    b = scale["bounds"]
+    if len(b) < 2:
+        return 0.0
+    n = len(b) - 1
+    if value < b[0]:
+        return -1.0
+    if value > b[-1]:
+        return 2.0
+    import bisect
+    i = min(n - 1, max(0, bisect.bisect_right(b, value) - 1))
+    width = b[i + 1] - b[i]
+    return (i + (0.0 if width <= 0 else (value - b[i]) / width)) / n
+
+
+def paint_key_marker(p, ov, w, h, value, text):
+    """The marker on the pane's key at `value`, its tag reading `text`.
+    Returns the rule's y on the pane, or None when there is no ladder."""
+    r = key_rect(ov, w, h)
+    sc = key_scale(ov) if r is not None else None
+    if sc is None:
+        return None
+    s = r.width() / max(1.0, float(ov.key[0].width()))
+    x0 = r.left() + sc["body"][0] * s
+    x1 = r.left() + sc["body"][2] * s
+    top = r.top() + sc["body"][1] * s
+    foot = r.top() + sc["body"][3] * s
+    f = key_frac(sc, value)
+    # past an end: into its point (a twentieth of the body long, the
+    # colorbar's own extendfrac), not off the end of the key
+    reach = 0.025 * (foot - top)
+    if f > 1.0:
+        y = top - (reach if sc["extend"] in ("both", "max") else 0.0)
+    elif f < 0.0:
+        y = foot + (reach if sc["extend"] in ("both", "min") else 0.0)
+    else:
+        y = foot - f * (foot - top)
+    y = float(round(y))
+    over = 4.0
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    for color, width in ((QColor(0, 0, 0), 6.0), (QColor(255, 255, 255), 2.0)):
+        pen = QPen(color)
+        pen.setWidthF(width)
+        pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(x0 - over, y), QPointF(x1 + over, y))
+    if text:
+        font = QFont("DejaVu Sans Mono")
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setBold(True)
+        font.setPointSizeF(8.5)
+        fm = QFontMetricsF(font)
+        tw, th = fm.horizontalAdvance(text) + 10.0, fm.height() + 4.0
+        # beside the ladder, on the side the pane has room: over the tick
+        # labels a right-hand key carries on its left
+        right = ov.key[1].get("side") == "left"
+        tx = x1 + over + 3.0 if right else x0 - over - 3.0 - tw
+        tx = min(max(tx, 2.0), w - tw - 2.0)
+        ty = min(max(y - th / 2.0, 2.0), h - th - 2.0)
+        tag = QRectF(tx, ty, tw, th)
+        p.setPen(QPen(QColor(255, 255, 255), 1.0))
+        p.setBrush(QColor(0, 0, 0, 235))
+        p.drawRoundedRect(tag, 3.0, 3.0)
+        p.setFont(font)
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(tag, int(Qt.AlignmentFlag.AlignCenter), text)
+    p.restore()
+    return y
 
 
 _SCREEN_SPRITES = SpriteCache()

@@ -15337,6 +15337,17 @@ class ZoomPanImage(QWidget):
         self._glide_timer.setInterval(15)
         self._glide_timer.timeout.connect(self._glide_step)
         self.moving = False
+        # THE VALUE UNDER THE CURSOR, stood on the key as a white rule edged
+        # in black with the number beside it (Evan, 2026-09-28: "a bar that
+        # scrolls up and down the colorbar ... that shows you the value of
+        # whatever the mouse cursor is on top of"). Read off the frame's
+        # index layer (nexrad_tools.value_at), never its colors. The owner
+        # sets `value_floor` with each frame: a gate the reader's threshold
+        # took off the picture reads nothing, as it shows nothing.
+        self.value_floor = None
+        self._hover = None               # pane point under the cursor
+        self._hover_val = None           # (value, text) on the key, or None
+        self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
         self.setMinimumSize(200, 200)
@@ -15417,6 +15428,8 @@ class ZoomPanImage(QWidget):
             self.reset_view()
         else:
             self._clamp_center()
+        # a resting cursor over a playing loop: the marker follows the scan
+        self._hover_val = self._hover_value()
         self.update()
 
     def _aspect(self):
@@ -15430,6 +15443,7 @@ class ZoomPanImage(QWidget):
         self._glm = None
         self._places = None
         self._storms = None
+        self._hover_val = None
         self.update()
 
     def set_places(self, layers):
@@ -15638,6 +15652,11 @@ class ZoomPanImage(QWidget):
                 _nexrad_view().paint_storms(painter, self._storms, pl)
             if self._line is not None:
                 self._paint_line(painter)
+            if self._hover_val is not None and self._ov is not None:
+                # after paint(), which Save shares: on screen only
+                _nexrad_view().paint_key_marker(
+                    painter, self._ov, self.width(), self.height(),
+                    *self._hover_val)
         elif self._pix is None and self._placeholder:
             painter.setPen(QColor("#00BFFF"))
             f = painter.font()
@@ -15768,6 +15787,7 @@ class ZoomPanImage(QWidget):
             ev.accept()
 
     def mouseMoveEvent(self, ev):
+        self._set_hover(ev.position())
         if self._line_press is not None:
             at = self.image_at(ev.position())
             if at is not None:
@@ -15792,6 +15812,47 @@ class ZoomPanImage(QWidget):
         self.update()
         self._moved()
         ev.accept()
+
+    def leaveEvent(self, ev):
+        self._set_hover(None)
+        super().leaveEvent(ev)
+
+    def _set_hover(self, pos):
+        """The cursor is at pane point `pos` (None: it left the pane)."""
+        self._hover = None if pos is None else QPointF(pos)
+        val = self._hover_value()
+        if val != self._hover_val:
+            self._hover_val = val
+            self.update()
+
+    def hover_value(self):
+        """(value, text) the key's marker is showing, or None."""
+        return self._hover_val
+
+    def _hover_value(self):
+        """(value, text) of the gate under the cursor, or None: off the
+        frame, no echo there, a frame with no index layer or no scale, or a
+        gate under the reader's threshold."""
+        if (self._hover is None or self._ov is None or self._pix is None
+                or self._pix.isNull() or not getattr(self._ov, "frame", None)):
+            return None
+        at = self.image_at(self._hover)
+        if at is None:
+            return None
+        try:
+            if _nexrad_view().key_scale(self._ov) is None:
+                return None
+            import nexrad_tools
+            got = nexrad_tools.value_at(self._ov.frame, at[0], at[1],
+                                        self.value_floor)
+            if got is None:
+                return None
+            value, over = got
+            unit = _nexrad_view().key_scale(self._ov).get("unit")
+            return value, nexrad_tools.value_text(self._ov.frame, value, over,
+                                                  unit=unit or None)
+        except Exception:                                # noqa: BLE001
+            return None
 
     def mouseReleaseEvent(self, ev):
         if self._line_press is not None:
@@ -16084,6 +16145,7 @@ class _NexradLinkedPane:
             return
         first = self.shown is None and self.img._pix is None
         self.shown = path
+        self.img.value_floor = self.floor
         self.img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
         self.img.set_glm(self.owner.glm_for(path, valid))
         self.img.set_places(self.owner.places_for(path, valid))
@@ -17263,6 +17325,7 @@ class NexradSiteViewer(QWidget):
             # pane here would throw away the detail the zoom exists to reach.
             # Its overlay -- names, chips, polygons, scale, bar -- rides at its
             # own size over whatever the zoom does to the map.
+            self._img.value_floor = getattr(self, "_floor", None)
             self._img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
             self._img.set_glm(self.glm_for(path, valid))
             self._img.set_places(self.places_for(path, valid))

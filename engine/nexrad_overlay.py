@@ -434,6 +434,18 @@ class Collector:
                             "box": [x0, y0, x1, y1],
                             "side": "right" if (x0 + x1) / 2 > self.W / 2
                             else "left"}
+        # WHERE THE LADDER IS inside that picture, and what it spans -- so
+        # the pane can stand a marker on the rung of the value under the
+        # cursor. The colored body is the colorbar axes' own box (its
+        # extensions are drawn outside it); `_fb_scale` is what the scale
+        # was drawn from (radar_nexrad._inset_scale), bins and all, since a
+        # colorbar with boundaries gives every bin the same height.
+        scale = getattr(artist, "_fb_scale", None)
+        if scale:
+            body = artist.get_window_extent(fig.canvas.get_renderer())
+            bx0, by1 = self.px((body.x0, body.y0))
+            bx1, by0 = self.px((body.x1, body.y1))
+            self.spec["key"]["scale"] = dict(scale, body=[bx0, by0, bx1, by1])
         self.hidden.append(artist)
         return self.spec["key"]
 

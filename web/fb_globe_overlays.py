@@ -853,8 +853,116 @@ def _sheet(arr, extent, valid="", source="", quantize=False, gray=False,
     img = _png_b64(arr, quantize, gray, photo)
     if img is None:
         return None
-    return {"img": img, "extent": [round(float(v), 4) for v in extent],
-            "valid": str(valid or ""), "source": str(source or "")}
+    out = {"img": img, "extent": [round(float(v), 4) for v in extent],
+           "valid": str(valid or ""), "source": str(source or "")}
+    val = _val_b64(_sheet_values(arr))
+    if val is not None:
+        out["val"] = val
+    return out
+
+
+# THE NUMBERS BEHIND A SATELLITE SHEET, for the colorbar's hover marker.
+#
+# The imagery ships as lossy photographs, and the IR table repeats its
+# colors (white at -110 C and again at -15, black at -75 and +26), so the
+# page cannot read a temperature back out of a pixel. A sheet whose colors
+# stand for one measured number -- a thermal band, the Sandwich's tint --
+# therefore carries that number beside the picture as `val`: the
+# brightness temperature as a GVAR count (the 8 bits SLIDER itself ships,
+# _counts_from_bt) in grey, alpha where there is a number, as lossless
+# grey+alpha PNG.
+#
+# AT HALF RESOLUTION, every second pixel each way (Evan, 2026-09-28,
+# choosing between half and full: "do the half resolution one"). A
+# quarter of the pixels is about 40% of the photograph's bytes on the wire
+# where full resolution was the photograph's size again; the marker is a
+# reading, and a reading a pixel over at 2 km is still the top under the
+# cursor.
+#
+# The mosaic hands the numbers over beside the array it returns rather
+# than in its tuple (_sheet_values_note): every caller already passes that
+# array straight to _sheet, and the tuple is the shape a dozen callers and
+# test doubles unpack.
+SAT_VALUE_STEP = 2
+_SHEET_VALUES = {}
+
+
+def _sheet_values_note(sheet, bt_c):
+    """Remember `bt_c` (H, W float32 C, NaN where nothing was measured) as
+    the numbers behind the picture `sheet`, for as long as it lives."""
+    import weakref
+    key = id(sheet)
+
+    def _gone(_ref, key=key):
+        _SHEET_VALUES.pop(key, None)
+    _SHEET_VALUES[key] = (weakref.ref(sheet, _gone), bt_c)
+
+
+def _sheet_values(arr):
+    hit = _SHEET_VALUES.get(id(arr))
+    if hit is None or hit[0]() is not arr:
+        return None
+    return hit[1]
+
+
+def _val_b64(bt_c):
+    """The `val` layer for a sheet's numbers, or None when there are none."""
+    if bt_c is None:
+        return None
+    sub = np.asarray(bt_c, dtype="float32")[::SAT_VALUE_STEP,
+                                            ::SAT_VALUE_STEP]
+    ok = np.isfinite(sub)
+    if not ok.any():
+        return None
+    counts = np.round(_counts_from_bt(np.where(ok, sub, 0.0) + 273.15))
+    a = np.zeros(sub.shape + (4,), dtype="uint8")
+    a[..., 0] = a[..., 1] = a[..., 2] = counts.astype("uint8")
+    a[..., 3] = np.where(ok, 255, 0).astype("uint8")
+    return _png_b64(np.ascontiguousarray(a), gray=True)
+
+
+def _product_has_values(product):
+    """Do this imagery product's sheets carry `val` layers: the Sandwich
+    (its tint is the window channel's) and the thermal bands."""
+    if product == "fb_sandwich":
+        return True
+    try:
+        import sector_map as SM
+        return (SM._slider_product_for("goes-19", product)[0]
+                in SM._SLIDER_THERMAL)
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def _bird_values(SM, sat_id, pid, win, wpx, hpx, max_tiles, ts_try,
+                 ts_str):
+    """(brightness temperature C, measured) behind a SLIDER bird's picture
+    of a thermal band over this window, or None: the counts its palette
+    index carries, which is exactly what sector_map._thermal_lut drew the
+    picture from. Pinned to the slot the picture came from, so a scan
+    published between the two reads cannot put one moment's numbers under
+    another's colors."""
+    if pid not in getattr(SM, "_SLIDER_THERMAL", ()):
+        return None
+    if (sat_id, pid, "full_disk") in getattr(SM, "_slider_unpaletted", ()):
+        return None                     # CIRA's picture: no counts under it
+    try:
+        slot = ts_try
+        if slot is None and ts_str:
+            slot = SM._slider_nearest_ts(sat_id, pid, SM._slot_of(ts_str),
+                                         sector="full_disk")
+        got = SM._slider_warp_counts(sat_id, win, wpx, hpx,
+                                     max_tiles=max_tiles, product=pid,
+                                     ts_override=slot, sector="full_disk")
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("imagery: %s counts for the colorbar unavailable (%s)",
+                    sat_id, e)
+        return None
+    if got is None:
+        return None
+    counts, ok, _ts = got
+    return ((np.asarray(SM._ir_bt_from_counts(counts)) - 273.15
+             ).astype("float32"), np.asarray(ok, dtype=bool))
 
 
 # HOW SHARP THE PHOTOGRAPHIC SHEETS MAY BE, AND WHAT PAYS FOR IT.
@@ -1918,7 +2026,10 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
     ppd_y = H / float(ext[3] - ext[2])
     got, stamps, made, placed = [], [], {}, []
 
-    def _place(sat_id, rgba, ts, win, wpx, hpx):
+    def _place(sat_id, rgba, ts, win, wpx, hpx, vals=None):
+        """`vals`: (brightness temperature C, measured) on the window's
+        grid -- the numbers behind this bird's share of the picture, when
+        its colors have one (see _sheet_values)."""
         nadir = _nadir_score(win, wpx, hpx, SM._SLIDER_GEO[sat_id]["lon"])
         ok = rgba[..., 3] > 0
         # The same limb fade the cloud layer wears, for the same reason:
@@ -1927,7 +2038,7 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
         rgba = rgba.copy()
         rgba[..., 3] = (rgba[..., 3].astype("float32")
                         * _limb_taper(nadir)).astype("uint8")
-        placed.append((rgba, nadir.astype("float32"), win))
+        placed.append((rgba, nadir.astype("float32"), win, vals))
         _wrap_plane(cov, ext, np.ones(ok.shape, dtype="float32"), ok, win)
         got.append(sat_id)
         if ts:
@@ -2024,7 +2135,10 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                                         "fb_sandwich"))):
             rgba = _star_overlay(SM, sat_id, rgba, win, wpx, hpx,
                                  product, at, max_tiles)
-        _place(sat_id, rgba, ts, win, wpx, hpx)
+        vals = None
+        if bt_plane is None:
+            vals = _bird_values(SM, sat_id, slider_pid, win, wpx, hpx,
+                                max_tiles, ts_try, ts)
         if bt_plane is not None and sat_id in SM._SANDWICH_PARTS:
             # Keep what this bird MEASURED alongside what it drew: the
             # sandwich's own IR counts, refetched off the disk-cached
@@ -2042,9 +2156,13 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                             "plane (%s)", sat_id, e)
             if got3 is not None:
                 counts, cok, _cts = got3
-                _wrap_plane(bt_plane, ext,
-                            SM._ir_bt_from_counts(counts) - 273.15,
-                            np.asarray(cok, dtype=bool), win)
+                bt_c = SM._ir_bt_from_counts(counts) - 273.15
+                cok = np.asarray(cok, dtype=bool)
+                _wrap_plane(bt_plane, ext, bt_c, cok, win)
+                # ...and it is the very number the tint was drawn from:
+                # what the colorbar's marker reads back
+                vals = (np.asarray(bt_c, dtype="float32"), cok)
+        _place(sat_id, rgba, ts, win, wpx, hpx, vals=vals)
 
     # ---- the Meteosats: each bird's own full-color view ----------------
     for sat_id, cfg in SM._EUMETVIEW_LAYERS.items():
@@ -2087,11 +2205,13 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
             rgba = SM.resample_rgba_to_extent(rgba, lo, la, win, wpx, hpx)
             if rgba is None:
                 continue
+        met_vals = {}
         if sandwich:
             rgba = _met_sandwich(SM, sat_id, rgba, win, wpx, hpx,
-                                 bt_plane, ext, fits, made, at)
+                                 bt_plane, ext, fits, made, at,
+                                 vals_out=met_vals)
         _place(sat_id, rgba, when.strftime("%Y-%m-%d %H:%M UTC"),
-               win, wpx, hpx)
+               win, wpx, hpx, vals=met_vals.get(sat_id))
 
     # ---- the feathered merge -------------------------------------------
     # Two reductions over the placed windows: first the closest claimed
@@ -2100,12 +2220,16 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
     # reproduces the old winner-take-all to the pixel.
     if placed:
         best = np.full((H, W), 1e9, dtype="float32")
-        for rgba, nadir, win in placed:
+        for rgba, nadir, win, _v in placed:
             eff = np.where(rgba[..., 3] > 0, nadir, np.float32(1e9))
             _wrap_plane(best, ext, eff, None, win, op="min")
         rgb_sum = np.zeros((H, W, 3), dtype="float32")
         w_sum = np.zeros((H, W), dtype="float32")
-        for rgba, nadir, win in placed:
+        numbered = any(v is not None for _r, _n, _w, v in placed)
+        if numbered:
+            v_sum = np.zeros((H, W), dtype="float32")
+            v_w = np.zeros((H, W), dtype="float32")
+        for rgba, nadir, win, vals in placed:
             a = rgba[..., 3].astype("float32") / 255.0
             bw = _wrap_gather(best, ext, nadir.shape, win)
             u = np.clip((bw + FEATHER_DEG - nadir) / FEATHER_DEG,
@@ -2114,6 +2238,15 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                         rgba[..., :3].astype("float32") * u[..., None],
                         None, win, op="add")
             _wrap_plane(w_sum, ext, u, None, win, op="add")
+            if numbered and vals is not None \
+                    and vals[0].shape == u.shape:
+                # the SAME weight the color got, so through a seam the
+                # number crossfades exactly as the picture does
+                uv = u * vals[1]
+                _wrap_plane(v_sum, ext,
+                            np.where(vals[1], vals[0], 0.0) * uv,
+                            None, win, op="add")
+                _wrap_plane(v_w, ext, uv, None, win, op="add")
         live = w_sum > 1e-4
         sheet[..., :3] = np.where(
             live[..., None],
@@ -2122,12 +2255,22 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
         sheet[..., 3] = np.where(
             live, np.clip(w_sum, 0.0, 1.0) * 255.0 + 0.5, 0.0
         ).astype("uint8")
+        if numbered:
+            # A pixel reads a number only where MOST of its color came
+            # from birds with numbers behind them: where a picture-only
+            # bird (a Meteosat's own rendering of a band) carries the
+            # blend, the colorbar says nothing rather than quote the
+            # other bird's temperature for somebody else's pixel.
+            measured = live & (v_w >= 0.5 * w_sum) & (v_w > 1e-4)
+            _sheet_values_note(sheet, np.where(
+                measured, v_sum / np.maximum(v_w, 1e-6),
+                np.nan).astype("float32"))
 
     return sheet, got, stamps, made, cov
 
 
 def _met_sandwich(SM, sat_id, rgba, win, wpx, hpx, bt_plane, ext, fits,
-                  made, at):
+                  made, at, vals_out=None):
     """One Meteosat's color view, sandwiched -- or returned untouched when
     the tint cannot be honestly made.
 
@@ -2170,7 +2313,14 @@ def _met_sandwich(SM, sat_id, rgba, win, wpx, hpx, bt_plane, ext, fits,
             return rgba
     a, c = fit
     bt_k = a * luma.astype("float64") + c + 273.15
-    blended = SM._sandwich_blend(rgba, _counts_from_bt(bt_k), ok)
+    counts = _counts_from_bt(bt_k)
+    blended = SM._sandwich_blend(rgba, counts, ok)
+    if blended is not None and vals_out is not None:
+        # the fitted temperature the tint was drawn from, back through the
+        # same GVAR curve the tint read it with -- what the marker says
+        vals_out[sat_id] = (
+            (np.asarray(SM._ir_bt_from_counts(counts)) - 273.15
+             ).astype("float32"), np.asarray(ok, dtype=bool))
     return rgba if blended is None else blended
 
 
@@ -3443,6 +3593,10 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
             key = _flat_colorbar_key(product, label)
             if key:
                 out["key"] = key
+        if out.get("key") and _product_has_values(product):
+            # the sheets' `val` layers are GVAR counts: how the page turns
+            # one back into the temperature the bar is marked in
+            out["key"]["decode"] = "gvar"
         if frames and int(frames) > 1 and not focus_cached_only:
             # ...but NEVER ON THE CACHE-ONLY PASS. That stage's whole job is
             # to be on screen in well under a second out of tiles already on

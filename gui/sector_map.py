@@ -2437,6 +2437,11 @@ class SectorMapView(QGraphicsView):
         cb = getattr(self.owner, "_hover_boxes_update", None)
         if cb is not None:
             cb(scene_pos)
+        # the same cursor, read for the legend's marker (see
+        # _MapImageryMixin._hover_value_update)
+        cb = getattr(self.owner, "_hover_value_update", None)
+        if cb is not None:
+            cb(scene_pos)
 
     def contextMenuEvent(self, ev):
         """Right-click: pick a box out of a stack of them, or ask the point
@@ -3042,21 +3047,56 @@ class _ColorbarStrip(QWidget):
         self._mode = None            # "bar" | "chips"
         self._cmap = None
         self._norm = None
+        self._extend = "both"
         self._ticks = ()
         self._ticklabels = ()
         self._chips = ()
         self._title = ""
+        self._marker = None          # (value, text) under the cursor, or None
         self.setVisible(False)
 
-    def set_scale(self, cmap, norm, ticks, ticklabels, title):
+    def set_scale(self, cmap, norm, ticks, ticklabels, title, extend="both"):
+        """A ladder. `norm` may be a BoundaryNorm, and then the bar is drawn
+        as its bins, each the same height (matplotlib's uniform spacing), the
+        way a binned table reads -- the radar's 5 dBZ steps. `extend` says
+        which ends point ("both", "max", "min" or "neither"): an end that
+        points says the scale runs on past it."""
         self._mode = "bar"
         self._cmap = cmap
         self._norm = norm
+        self._extend = extend or "neither"
         self._ticks = list(ticks)
         self._ticklabels = [str(t) for t in ticklabels]
         self._title = title or ""
+        self._marker = None
         self.setFixedWidth(self._WIDTH)
         self.update()
+
+    # -- the hover marker ------------------------------------------------
+    # A white rule edged in black that rides the ladder to whatever the
+    # cursor is over on the map, with the number on a tag beside it (Evan,
+    # 2026-09-28: "a bar that scrolls up and down the colorbar ... that
+    # shows you the value of whatever the mouse cursor is on top of").
+    #
+    # ON SCREEN ONLY. It is painted in paintEvent after paint_into, never
+    # inside it: paint_into is also what stamps this legend into a saved
+    # frame (_stamp_legend), and a saved picture must not carry wherever the
+    # mouse happened to be resting when Save was pressed.
+    def set_marker(self, value, text=""):
+        """Put the marker at `value` (on the scale's own units); None clears
+        it. A value past either end sits in that end's point."""
+        want = None if value is None else (float(value), str(text or ""))
+        if want == self._marker:
+            return
+        self._marker = want
+        self.update()
+
+    def clear_marker(self):
+        self.set_marker(None)
+
+    def marker(self):
+        """(value, text) the marker is showing, or None."""
+        return self._marker
 
     def set_chips(self, entries, title):
         """`entries` is sat.py's own legend shape: (text, color), where color
@@ -3065,6 +3105,7 @@ class _ColorbarStrip(QWidget):
         self._mode = "chips"
         self._chips = list(entries)
         self._title = title or ""
+        self._marker = None
         self.setFixedWidth(self._CHIP_WIDTH)
         self.update()
 
@@ -3074,11 +3115,17 @@ class _ColorbarStrip(QWidget):
         a save from a tab the reader has since switched away from must not
         stamp the last product's legend (see _stamp_legend)."""
         self._mode = None
+        self._marker = None
         self.setVisible(False)
         self.update()
 
     def has_key(self):
         return self._mode is not None
+
+    def has_bar(self):
+        """A ladder with numbers on it -- the only kind a marker can ride."""
+        return (self._mode == "bar" and self._cmap is not None
+                and self._norm is not None)
 
     @staticmethod
     def _qcolor(rgb):
@@ -3107,7 +3154,10 @@ class _ColorbarStrip(QWidget):
     def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        self.paint_into(p, QRectF(0, 0, self.width(), self.height()))
+        rect = QRectF(0, 0, self.width(), self.height())
+        self.paint_into(p, rect)
+        if self._marker is not None and self.has_bar():
+            self._paint_marker(p, rect)
 
     def paint_into(self, p, rect, scale=1.0):
         """Draw the legend into `rect` of any painter.
@@ -3143,50 +3193,207 @@ class _ColorbarStrip(QWidget):
 
         The gradient is laid over the BODY only and Qt pads past its end
         stops, so each point comes out the flat over/under color, which is
-        what matplotlib's extension triangles show too."""
+        what matplotlib's extension triangles show too.
+
+        A BINNED scale (a BoundaryNorm) is drawn as its bins instead, one
+        equal-height band per bin: the radar's table is fourteen flat colors,
+        and a gradient through them would show shades the map never paints.
+        Its points take the table's own over/under colors."""
         if self._cmap is None or self._norm is None:
             return
-        x0 = rect.left() + 10.0 * scale
-        x1 = x0 + self._BAR_W * scale
+        x0, x1, top, bottom, body_top, body_bottom = self._bar_geom(rect, scale)
         cx = (x0 + x1) / 2.0
-        top = rect.top() + self._MARGIN_TOP * scale
-        bottom = rect.bottom() - self._MARGIN_BOTTOM * scale
-        cap = self._CAP * scale
-        body_top = top + cap
-        body_bottom = max(body_top + 1.0, bottom - cap)
         body_h = body_bottom - body_top
-
-        vmin, vmax = self._norm.vmin, self._norm.vmax
-        grad = QLinearGradient(0, body_top, 0, body_bottom)
-        for i in range(self._GRAD_STEPS + 1):
-            frac = i / self._GRAD_STEPS
-            value = vmax - frac * (vmax - vmin)   # top of the bar = highest value
-            r, g, b, _a = self._cmap(self._norm(value))
-            grad.setColorAt(frac, QColor(int(r * 255), int(g * 255), int(b * 255)))
+        bounds = self._bins()
 
         shape = QPainterPath()
-        shape.moveTo(cx, top)                 # over-range point
-        shape.lineTo(x1, body_top)
+        if self._points_up():
+            shape.moveTo(cx, top)             # over-range point
+            shape.lineTo(x1, body_top)
+        else:
+            shape.moveTo(x0, body_top)
+            shape.lineTo(x1, body_top)
         shape.lineTo(x1, body_bottom)
-        shape.lineTo(cx, bottom)              # under-range point
+        if self._points_down():
+            shape.lineTo(cx, bottom)          # under-range point
         shape.lineTo(x0, body_bottom)
-        shape.lineTo(x0, body_top)
         shape.closeSubpath()
-        p.fillPath(shape, grad)
+
+        if bounds is None:
+            vmin, vmax = self._norm.vmin, self._norm.vmax
+            grad = QLinearGradient(0, body_top, 0, body_bottom)
+            for i in range(self._GRAD_STEPS + 1):
+                frac = i / self._GRAD_STEPS
+                value = vmax - frac * (vmax - vmin)   # top of the bar = highest value
+                r, g, b, _a = self._cmap(self._norm(value))
+                grad.setColorAt(frac, QColor(int(r * 255), int(g * 255), int(b * 255)))
+            p.fillPath(shape, grad)
+        else:
+            n = len(bounds) - 1
+            step = body_h / n
+            p.save()
+            p.setClipPath(shape)
+            for i in range(n):
+                mid = 0.5 * (bounds[i] + bounds[i + 1])
+                y1 = body_bottom - i * step
+                p.fillRect(QRectF(x0, y1 - step, x1 - x0, step + 0.5),
+                           self._qcolor(self._cmap(self._norm(mid))))
+            over, under = self._end_colors()
+            if self._points_up():
+                p.fillRect(QRectF(x0, top, x1 - x0, body_top - top + 0.5),
+                           self._qcolor(over))
+            if self._points_down():
+                p.fillRect(QRectF(x0, body_bottom - 0.5, x1 - x0,
+                                  bottom - body_bottom + 0.5),
+                           self._qcolor(under))
+            p.restore()
         pen = QPen(QColor(PAL["border"]))
         pen.setWidthF(max(1.0, scale))
         p.strokePath(shape, pen)
 
         p.setPen(QColor(PAL["text"]))
         for tick, label in zip(self._ticks, self._ticklabels):
-            frac = 0.0 if vmax == vmin else (tick - vmin) / (vmax - vmin)
-            frac = min(1.0, max(0.0, frac))
+            frac = min(1.0, max(0.0, self._frac_of(tick)))
             y = body_bottom - frac * body_h
             p.drawLine(QPointF(x1, y), QPointF(x1 + 4 * scale, y))
             p.drawText(QRectF(x1 + 6 * scale, y - 7 * scale,
                               rect.right() - x1 - 8 * scale, 14 * scale),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                        label)
+
+    def _points_up(self):
+        return self._extend in ("both", "max")
+
+    def _points_down(self):
+        return self._extend in ("both", "min")
+
+    def _bins(self):
+        """The bin edges of a binned scale, ascending, or None."""
+        b = getattr(self._norm, "boundaries", None)
+        if b is None or len(b) < 2:
+            return None
+        return [float(v) for v in b]
+
+    def _end_colors(self):
+        """(over, under) RGBA for a binned table's points: the colormap's
+        own where it names them (the radar's black past 75 dBZ), else the
+        end bins stretched."""
+        b = self._bins()
+        top = self._cmap(self._norm(0.5 * (b[-2] + b[-1])))
+        low = self._cmap(self._norm(0.5 * (b[0] + b[1])))
+        try:
+            over = self._cmap.get_over()
+        except Exception:                                      # noqa: BLE001
+            over = top
+        try:
+            under = self._cmap.get_under()
+        except Exception:                                      # noqa: BLE001
+            under = low
+        # an unset over/under is the end color already; a transparent one
+        # (nothing drawn below the floor) would paint a hole, so take the bin
+        over = over if len(over) < 4 or over[3] > 0 else top
+        under = under if len(under) < 4 or under[3] > 0 else low
+        return over, under
+
+    def _bar_geom(self, rect, scale=1.0):
+        """(x0, x1, top, bottom, body_top, body_bottom): the ladder's column,
+        the points' tips, and the BODY between them that the scale spans.
+        One answer for the painter, the ticks and the marker, so the marker
+        lands on the rung the ladder drew."""
+        x0 = rect.left() + 10.0 * scale
+        x1 = x0 + self._BAR_W * scale
+        top = rect.top() + self._MARGIN_TOP * scale
+        bottom = rect.bottom() - self._MARGIN_BOTTOM * scale
+        cap = self._CAP * scale
+        body_top = top + (cap if self._points_up() else 0.0)
+        body_bottom = max(body_top + 1.0,
+                          bottom - (cap if self._points_down() else 0.0))
+        return x0, x1, top, bottom, body_top, body_bottom
+
+    def _frac_of(self, value):
+        """How far up the body `value` sits: 0 at its bottom edge, 1 at its
+        top, outside [0, 1] past either end. A binned scale is uniform in
+        BIN, not in value, the way it is drawn."""
+        value = float(value)
+        b = self._bins()
+        if b is None:
+            vmin, vmax = float(self._norm.vmin), float(self._norm.vmax)
+            return 0.0 if vmax == vmin else (value - vmin) / (vmax - vmin)
+        n = len(b) - 1
+        if value < b[0]:
+            return -1.0
+        if value > b[-1]:
+            return 2.0
+        import bisect
+        i = min(n - 1, max(0, bisect.bisect_right(b, value) - 1))
+        width = b[i + 1] - b[i]
+        within = 0.0 if width <= 0 else (value - b[i]) / width
+        return (i + within) / n
+
+    def marker_y(self, rect=None):
+        """The marker's y in `rect` (the widget by default), or None."""
+        if self._marker is None or not self.has_bar():
+            return None
+        if rect is None:
+            rect = QRectF(0, 0, self.width(), self.height())
+        _x0, _x1, top, bottom, body_top, body_bottom = self._bar_geom(rect)
+        f = self._frac_of(self._marker[0])
+        if f > 1.0:
+            # into the over point, not off the end of the ladder
+            return (top + body_top) / 2.0 if self._points_up() else body_top
+        if f < 0.0:
+            return ((body_bottom + bottom) / 2.0 if self._points_down()
+                    else body_bottom)
+        return body_bottom - f * (body_bottom - body_top)
+
+    def _paint_marker(self, p, rect):
+        """The white rule across the ladder, edged in black so it reads over
+        the white and the black rungs alike, and the number on a black tag
+        beside it -- over the tick labels, which it is standing in for."""
+        y = self.marker_y(rect)
+        if y is None:
+            return
+        # on a whole pixel, so the two-pixel white core and its black edges
+        # come out as crisp rows instead of a smear of partial ones
+        y = float(round(y))
+        x0, x1 = self._bar_geom(rect)[:2]
+        over = 4.0
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        edge = QPen(QColor(0, 0, 0))
+        edge.setWidthF(6.0)
+        edge.setCapStyle(Qt.PenCapStyle.SquareCap)
+        p.setPen(edge)
+        p.drawLine(QPointF(x0 - over, y), QPointF(x1 + over, y))
+        rule = QPen(QColor(255, 255, 255))
+        rule.setWidthF(2.0)
+        rule.setCapStyle(Qt.PenCapStyle.SquareCap)
+        p.setPen(rule)
+        p.drawLine(QPointF(x0 - over, y), QPointF(x1 + over, y))
+        text = self._marker[1]
+        if text:
+            f = QFont(p.font())
+            f.setBold(True)
+            pt = 8.5
+            f.setPointSizeF(pt)
+            fm = QFontMetricsF(f)
+            left = x1 + over + 2.0
+            room = rect.right() - left - 1.0
+            while fm.horizontalAdvance(text) + 8.0 > room and pt > 6.0:
+                pt -= 0.5
+                f.setPointSizeF(pt)
+                fm = QFontMetricsF(f)
+            w = min(room, fm.horizontalAdvance(text) + 8.0)
+            h = fm.height() + 3.0
+            ty = min(max(y - h / 2.0, rect.top() + 1.0), rect.bottom() - h - 1.0)
+            tag = QRectF(left, ty, w, h)
+            p.setPen(QPen(QColor(255, 255, 255), 1.0))
+            p.setBrush(QColor(0, 0, 0, 235))
+            p.drawRoundedRect(tag, 3.0, 3.0)
+            p.setFont(f)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(tag, Qt.AlignmentFlag.AlignCenter, text)
+        p.restore()
 
     def _paint_chips(self, p, rect, scale=1.0):
         f = p.font()
@@ -4785,8 +4992,18 @@ def _flat_colorbar_spec(pid, label):
     # past it would be describing pixels it does not color (the same span
     # the globe's own key uses).
     if pid == _SLIDER_SANDWICH or "sandwich" in lbl:
-        cmap, norm = _sat._goes_ir_wv_cmap('ch 14')[:2]
+        # The tint's OWN colors over that span, cut out of the IR table on
+        # the IR table's own norm. Handing the whole table over with a
+        # -110..cold norm squeezed all of it (-110 to +56) into the span,
+        # so the legend showed the IR table's warm greys and blacks at
+        # -40 C where the map paints green and blue -- which the hover
+        # marker, standing on the rung for the pixel under the cursor, made
+        # plain.
+        import numpy as _np
+        from matplotlib.colors import ListedColormap
+        full, full_norm = _sat._goes_ir_wv_cmap('ch 14')[:2]
         cold = float(_sat.SANDWICH_COLD_START_C)
+        cmap = ListedColormap(full(full_norm(_np.linspace(-110.0, cold, 256))))
         ticks = list(range(-100, int(cold) + 1, 20))
         return ("bar", cmap, Normalize(vmin=-110.0, vmax=cold), ticks,
                 [str(t) for t in ticks], "IR tint (°C)")
@@ -5039,7 +5256,8 @@ def _slider_sample(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
 
 def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                  product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
-                 sector="full_disk", cache_only=False, keep_going=None):
+                 sector="full_disk", cache_only=False, keep_going=None,
+                 values=False):
     """One sector's imagery for `extent`, WARPED out of the geostationary plane
     onto the plate-carrée grid a MapPanel draws on — this is what lets the
     embedded panels use the imagery as the map itself instead of showing it
@@ -5051,7 +5269,17 @@ def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
     wide sector map.
 
     The thermal bands (_SLIDER_THERMAL) are not CIRA's picture: their counts
-    are read and drawn through FrostByte's own scale (_thermal_lut)."""
+    are read and drawn through FrostByte's own scale (_thermal_lut).
+
+    `values` asks for the NUMBERS behind the picture instead, in the picture's
+    own container (see _value_rgba), so fetch_slider_map's sector pick and
+    gap fill and the composites' blend carry them without knowing."""
+    if values:
+        return _slider_warp_values(sat_id, extent, out_w, out_h,
+                                   max_tiles=max_tiles, product=product,
+                                   ts_override=ts_override, sector=sector,
+                                   cache_only=cache_only,
+                                   keep_going=keep_going)
     if product == _SLIDER_SANDWICH:
         return _sandwich_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                               ts_override=ts_override, sector=sector,
@@ -5170,6 +5398,62 @@ def _slider_warp_counts(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TI
         return out, ok.copy(), ts_str
     except Exception:
         return None
+
+
+# THE NUMBERS BEHIND A FRAME, for the legend's hover marker.
+#
+# The picture cannot be read back into a temperature. The IR table is not
+# one-to-one (white at -110 C and again at -15, black at -75, +26 and +56,
+# three grey ramps between them), and the Sandwich multiplies its tint into
+# GeoColor's luminance -- a pale grey can be an overshooting top or a warm
+# low deck. So the marker asks for the COUNTS instead: the same tiles, the
+# same slot, the same warp index, the same sector pick and gap fill, the same
+# composite blend and parallax pull -- only carrying the channel's count in
+# place of its color. Everything that builds a picture already works on RGBA,
+# so the count rides in it: R = G = B = count, alpha = where it was measured.
+# Blends and the parallax resample then act on counts the way they act on
+# color, and the GVAR curve turns whatever comes out back into kelvin.
+def _value_product(sat_id, product):
+    """The band whose counts stand behind `product`'s colors on `sat_id`
+    (a SLIDER product id, as fetch_slider_map takes it), or None when the
+    colors are not a scale of one measured number -- GeoColor, the RGB
+    recipes, the reflective bands (whose grey IS the value, read off the
+    picture), and a thermal band CIRA served without its counts."""
+    if product == _SLIDER_SANDWICH:
+        parts = _SANDWICH_PARTS.get(sat_id)
+        return parts[1] if parts else None
+    if product in _SLIDER_THERMAL:
+        return product
+    return None
+
+
+def _value_rgba(counts, ok):
+    """(h, w) counts + valid mask -> the RGBA container they ride in."""
+    import numpy as _np
+    out = _np.zeros(counts.shape + (4,), _np.uint8)
+    out[..., 0] = out[..., 1] = out[..., 2] = counts
+    out[..., 3] = _np.where(ok, 255, 0).astype(_np.uint8)
+    return out
+
+
+def _slider_warp_values(sat_id, extent, out_w, out_h,
+                        max_tiles=_SLIDER_BLOCK_TILES,
+                        product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
+                        sector="full_disk", cache_only=False, keep_going=None):
+    """_slider_warp(values=True): ((out_h, out_w, 4) count RGBA, ts_str) or
+    None. `product` may be the picture's own id -- the Sandwich answers with
+    its window channel -- or already the band."""
+    pid = _value_product(sat_id, product)
+    if pid is None or (sat_id, pid, sector) in _slider_unpaletted:
+        return None
+    got = _slider_warp_counts(sat_id, extent, out_w, out_h,
+                              max_tiles=max_tiles, product=pid,
+                              ts_override=ts_override, sector=sector,
+                              cache_only=cache_only, keep_going=keep_going)
+    if got is None:
+        return None
+    counts, ok, ts_str = got
+    return _value_rgba(counts, ok), ts_str
 
 
 # --- NOAA STAR: the nice-resolution half of the mix --------------------------
@@ -5714,7 +5998,7 @@ def _loop_raster(out_w, out_h, n_frames):
 def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                      product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
                      sector=None, near_ts=None, cache_only=False,
-                     keep_going=None):
+                     keep_going=None, values=False):
     """Live imagery for `extent` in SLIDER's `product` (GeoColor, a single band,
     an RGB composite…), on the plate-carrée grid a MapPanel draws on.
 
@@ -5739,10 +6023,18 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
 
     `keep_going` (see _slider_fetch_tiles) makes a superseded fetch come back
     None -- never a CONUS frame missing the fill it was abandoned in.
-    Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None."""
+    Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None.
+
+    `values` returns the counts behind the picture instead (see _value_rgba),
+    through this same sector pick and fill; asked of the BAND, since that is
+    what the Sandwich's slots and cached tiles are filed under."""
     if sat_id not in _SLIDER_GEO or extent is None:
         return None
     out_w, out_h = _fit_raster(out_w, out_h, _MAP_MAX_PX)
+    if values:
+        product = _value_product(sat_id, product)
+        if product is None:
+            return None
 
     if sector is not None:
         if ts_override is None and near_ts is not None:
@@ -5752,7 +6044,7 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
         return _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                             product=product, ts_override=ts_override,
                             sector=sector, cache_only=cache_only,
-                            keep_going=keep_going)
+                            keep_going=keep_going, values=values)
 
     picked, cover = _slider_pick_sector(sat_id, extent, product,
                                         cache_only=cache_only)
@@ -5765,7 +6057,7 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
         got = _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                            product=product, ts_override=ts_override,
                            sector="conus", cache_only=cache_only,
-                           keep_going=keep_going)
+                           keep_going=keep_going, values=values)
         if got is not None:
             rgba, ts_str = got
             if cover < 0.985:
@@ -5779,7 +6071,8 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
                 filled = _slider_fill_gap(rgba, sat_id, extent, out_w, out_h,
                                           max_tiles, product, ts_override,
                                           cache_only=cache_only,
-                                          keep_going=keep_going)
+                                          keep_going=keep_going,
+                                          values=values)
                 if cache_only and not filled:
                     return None
             if _cancelled(keep_going):
@@ -5793,11 +6086,12 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
     return _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                         product=product, ts_override=ts_override,
                         sector="full_disk", cache_only=cache_only,
-                        keep_going=keep_going)
+                        keep_going=keep_going, values=values)
 
 
 def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
-                     conus_ts, cache_only=False, keep_going=None):
+                     conus_ts, cache_only=False, keep_going=None,
+                     values=False):
     """Paint the full disk into whatever the CONUS scan left transparent, in
     place. Best effort: if the fill doesn't come back the map just keeps the
     basemap there, which is what it would have had anyway. Returns whether
@@ -5807,7 +6101,8 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
              if conus_ts is not None else None)
     got = _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                        product=product, ts_override=fd_ts, sector="full_disk",
-                       cache_only=cache_only, keep_going=keep_going)
+                       cache_only=cache_only, keep_going=keep_going,
+                       values=values)
     if got is None:
         return False
     fill = got[0]
@@ -6688,6 +6983,88 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                  level=not _one_scale((ids[0], sat_id), product))
         best = _merge_rad(best, rad)
     return base
+
+
+def fetch_map_values(ids, extent, out_w, out_h, product, ts_str,
+                     keep_going=None):
+    """The numbers behind a frame already on screen: ((h, w) uint8 counts,
+    (h, w) bool measured) on the frame's own grid, or None when its colors
+    are not a scale of one number (see _value_product) or the tiles are not
+    on disk. Cache only -- the frame was drawn from these very tiles, so
+    this never reaches the network.
+
+    `ts_str` is the frame's stamp; every bird is pinned to it the way the
+    loop pins them (fetch_map_imagery_loop_multi), and a composite is built
+    the way the loop builds it: the SLIDER mates are pulled back onto the
+    ground and blended on the same view geometry, with no exposure match
+    (counts are already one scale). A bird whose share of the picture has no
+    numbers behind it -- a Meteosat off EUMETView, a mate that fell back to
+    GeoColor -- reads NOTHING over the ground it painted, rather than the
+    lead bird's number for somebody else's pixel."""
+    slot = _slot_of(ts_str)
+    if not ids or slot is None:
+        return None
+    lead = ids[0]
+    if lead in _EUMETVIEW_LAYERS or lead not in _SLIDER_GEO:
+        return None
+    pid, _label, missing = _slider_product_for(lead, product)
+    if missing:
+        return None                     # GeoColor is up in the product's place
+    got = fetch_slider_map(lead, extent, out_w, out_h, product=pid,
+                           near_ts=slot, cache_only=True,
+                           keep_going=keep_going, values=True)
+    if got is None or _cancelled(keep_going):
+        return None
+    base, base_ts = got
+    h, w = base.shape[:2]
+    probe = _view_radius(lead, extent, *_VIEW_PROBE)
+    per_frame, pictures = [], []
+    for sat_id in ids[1:]:
+        coarse = _view_radius(sat_id, extent, *_VIEW_PROBE)
+        if not _view_helps(probe, coarse):
+            continue
+        (pictures if sat_id in _EUMETVIEW_LAYERS else per_frame).append(sat_id)
+        probe = _merge_rad(probe, coarse)
+    mates = []
+    for sat_id in per_frame:
+        if _cancelled(keep_going):
+            return None
+        mpid, _l, mmiss = _slider_product_for(sat_id, product)
+        mate = None if mmiss else fetch_slider_map(
+            sat_id, extent, out_w, out_h, product=mpid,
+            near_ts=_slot_of(base_ts), cache_only=True,
+            keep_going=keep_going, values=True)
+        if mate is not None and mate[0].shape[:2] == (h, w):
+            mates.append((sat_id, mate[0]))
+        else:
+            pictures.insert(0, sat_id)
+    if mates:
+        _deparallax_set([(lead, base)] + mates, extent, base_ts,
+                        cache_only=True, keep_going=keep_going)
+    best = _view_radius(lead, extent, w, h)
+    for sat_id, rgba in mates:
+        rad = _view_radius(sat_id, extent, w, h)
+        _blend_view_pair(base, best, rgba, rad, level=False)
+        best = _merge_rad(best, rad)
+    for sat_id in pictures:
+        rad = _view_radius(sat_id, extent, w, h)
+        _unmeasure_share(base, best, rad)
+        best = _merge_rad(best, rad)
+    if _cancelled(keep_going):
+        return None
+    return base[..., 0].copy(), base[..., 3] > 0
+
+
+def _unmeasure_share(base, base_rad, rad):
+    """Clear the count RGBA `base` wherever _blend_view_pair would have let a
+    picture-only bird with view geometry `rad` into the color at all. With no
+    geometry the blend only fills gaps, which the counts have none of."""
+    if base_rad is None or rad is None or rad.shape != base.shape[:2]:
+        return
+    import numpy as _np
+    on = (base[..., 3] > 0) & (rad <= 1.0)
+    w = _np.clip(0.5 + (base_rad - rad) / (2.0 * _VIEW_FEATHER), 0.0, 1.0)
+    base[on & (w > 0.0), 3] = 0
 
 
 # ---------------------------------------------------------------------------
@@ -8212,6 +8589,12 @@ class _ImagerySignals(QObject):
     note = pyqtSignal(str, int)
 
 
+class _ValueSignals(QObject):
+    """Carries the numbers behind one frame (see _MapImageryMixin._value_plane)
+    back to the GUI thread: (key, (counts, measured) or None)."""
+    ready = pyqtSignal(object, object)
+
+
 class _MapImageryMixin:
     """Draws the live imagery AS the map instead of beside it.
 
@@ -8280,6 +8663,205 @@ class _MapImageryMixin:
         strip = getattr(self, "colorbar_strip", None)
         if strip is not None:
             strip.clear()
+
+    # -- the legend's hover marker --------------------------------------------
+    # Whatever the cursor rests on, the legend's marker stands at its value
+    # (_ColorbarStrip.set_marker). What that value IS belongs to the drape --
+    # a temperature out of the counts behind a thermal frame, a relative
+    # brightness off a visible one, a dBZ bin off a radar one -- so each
+    # dialog answers _hover_value_at; the cursor, the pixel under it and the
+    # numbers behind a frame are shared here.
+    #
+    # The counts are FETCHED FOR THE FRAME ON SCREEN, the first time the
+    # cursor asks, off the same cached tiles the frame was drawn from
+    # (fetch_map_values); a paused frame answers within a moment of the first
+    # hover. While the cursor stays on the map the rest of the loop is filled
+    # in behind it, nearest frames first, so the marker keeps up with the
+    # animation too. Held in BYTES, like the frame cache: the planes are the
+    # size of the raster.
+    _VALUE_PLANES_BYTES = 128 << 20
+    _VALUE_MISS_RETRY_S = 30.0
+
+    def _hover_value_update(self, scene_pos):
+        """The cursor is at `scene_pos` on the map (None: it left)."""
+        self._hover_at = scene_pos
+        self._hover_value_show()
+
+    def _hover_value_show(self):
+        """Set the legend's marker for wherever the cursor last was. Never
+        fatal -- it runs on every mouse move."""
+        strip = getattr(self, "colorbar_strip", None)
+        if strip is None:
+            return
+        got = None
+        pos = getattr(self, "_hover_at", None)
+        try:
+            if pos is not None and strip.has_bar():
+                got = self._hover_value_at(pos)
+        except RuntimeError:
+            got = None                  # a panel went with a scene.clear()
+        except Exception as e:                                 # noqa: BLE001
+            print(f"[sector_map] hover value unavailable "
+                  f"({type(e).__name__}: {e})", file=sys.stderr)
+            got = None
+        try:
+            if got is None:
+                strip.clear_marker()
+            else:
+                strip.set_marker(*got)
+        except RuntimeError:
+            pass                        # the strip went with the dialog
+
+    def _hover_value_at(self, scene_pos):
+        """(value, text) for the legend's marker at `scene_pos`, or None.
+        No drape of this dialog's has a scale unless it says so."""
+        return None
+
+    def _hover_pixel(self, scene_pos):
+        """(panel, qimg, ix, iy): the drape pixel under `scene_pos`, off the
+        frame itself rather than the smoothed pixmap on screen, or None."""
+        for panel in reversed(list(getattr(self, "_live_map_panels", ()))):
+            if getattr(panel, "_cancelled", False):
+                continue
+            qimg = getattr(panel, "_img_qimg", None)
+            if qimg is None or qimg.isNull():
+                continue
+            if not panel.scene_rect().contains(scene_pos):
+                continue
+            w, h = qimg.width(), qimg.height()
+            fx = (scene_pos.x() - panel.x0) / float(panel.width)
+            fy = (scene_pos.y() - panel.y0) / float(panel.height)
+            ix = min(w - 1, max(0, int(fx * w)))
+            iy = min(h - 1, max(0, int(fy * h)))
+            return panel, qimg, ix, iy
+        return None
+
+    def _shown_frame_ts(self):
+        """The slot stamp of the frame on screen, or ""."""
+        frames = getattr(self, "_anim_frames", None) or []
+        idx = getattr(self, "_anim_idx", 0)
+        if not (0 <= idx < len(frames)):
+            return ""
+        return _anim_frame_ts(frames[idx])
+
+    def _value_plane(self, panel, qimg, ts):
+        """(counts, measured) behind the frame `qimg` stamped `ts`, or None
+        while it is being fetched (the marker waits) or when there are none.
+        Asking is what starts the fetch."""
+        want = getattr(self, "_img_want", None)
+        if not want or not ts:
+            return None
+        key = (want, ts, qimg.width(), qimg.height())
+        planes = self.__dict__.setdefault("_vplanes", OrderedDict())
+        hit = planes.get(key)
+        if hit is not None:
+            planes.move_to_end(key)
+            if hit[0] is None:          # a miss: ask again only once it is old
+                if time.monotonic() - hit[1] < self._VALUE_MISS_RETRY_S:
+                    return None
+                planes.pop(key, None)
+            else:
+                return hit
+        self._value_request(key, list(panel.extent))
+        return None
+
+    def _value_request(self, key, extent):
+        """Queue the counts for `key`; one worker, the newest ask first."""
+        if not hasattr(self, "_vsig"):
+            self._vsig = _ValueSignals()
+            self._vsig.ready.connect(self._on_value_plane)
+            self._vlock = threading.Lock()
+            self._vnext = None
+            self._vbusy = None
+        with self._vlock:
+            if self._vbusy == key:
+                return                  # already on its way
+            self._vnext = (key, extent)
+            if self._vbusy is not None:
+                return                  # the running worker takes it next
+            self._vbusy = key
+        threading.Thread(target=self._value_worker, daemon=True).start()
+
+    def _value_worker(self):
+        while True:
+            with self._vlock:
+                job, self._vnext = self._vnext, None
+                self._vbusy = job[0] if job is not None else None
+            if job is None:
+                return
+            key, extent = job
+            want, ts, w, h = key
+
+            def _wanted(want=want):
+                return (getattr(self, "_alive", True)
+                        and getattr(self, "_img_want", None) == want)
+
+            plane = None
+            if _wanted():
+                try:
+                    plane = fetch_map_values(list(want[0]), extent, w, h,
+                                             want[2], ts, keep_going=_wanted)
+                except Exception as e:                         # noqa: BLE001
+                    if sys.is_finalizing():
+                        return
+                    print(f"[sector_map] values for the hover marker "
+                          f"unavailable ({type(e).__name__}: {e})",
+                          file=sys.stderr)
+            try:
+                self._vsig.ready.emit(key, plane)
+            except Exception:                                  # noqa: BLE001
+                return                  # the dialog went away
+
+    def _on_value_plane(self, key, plane):
+        planes = self.__dict__.setdefault("_vplanes", OrderedDict())
+        want = getattr(self, "_img_want", None)
+        for k in [k for k in planes if k[0] != want]:
+            planes.pop(k, None)         # another product's numbers: done with
+        if key[0] != want:
+            return
+        planes[key] = ((None, time.monotonic()) if plane is None
+                       else (plane[0], plane[1]))
+        planes.move_to_end(key)
+        total = sum(v[0].nbytes + v[1].nbytes for v in planes.values()
+                    if v[0] is not None)
+        while total > self._VALUE_PLANES_BYTES and len(planes) > 1:
+            _k, v = planes.popitem(last=False)
+            if v[0] is not None:
+                total -= v[0].nbytes + v[1].nbytes
+        self._hover_value_show()
+        if plane is not None:
+            self._value_warm_next()
+
+    def _value_warm_next(self):
+        """While the cursor is on the map, fetch the next frame of the loop
+        that has no numbers yet -- nearest the one on screen first -- as long
+        as the budget holds them."""
+        if getattr(self, "_hover_at", None) is None:
+            return
+        panel = getattr(self, "_geo_panel", None)
+        want = getattr(self, "_img_want", None)
+        frames = getattr(self, "_anim_frames", None) or []
+        planes = getattr(self, "_vplanes", {})
+        if panel is None or not want or len(frames) < 2:
+            return
+        held = sum(v[0].nbytes + v[1].nbytes for v in planes.values()
+                   if v[0] is not None)
+        idx = getattr(self, "_anim_idx", 0)
+        for i in sorted(range(len(frames)), key=lambda i: abs(i - idx)):
+            fr = frames[i]
+            ts = _anim_frame_ts(fr)
+            qimg = next((q for p, q in (fr[0] if isinstance(fr, tuple)
+                                        and fr else []) or []
+                         if p is panel and q is not None), None)
+            if not ts or qimg is None:
+                continue
+            key = (want, ts, qimg.width(), qimg.height())
+            if key in planes:
+                continue
+            if held + 2 * qimg.width() * qimg.height() > self._VALUE_PLANES_BYTES:
+                return
+            self._value_request(key, list(panel.extent))
+            return
 
     def _imagery_init(self):
         """Idempotent, and called lazily: the dialog __init__ this mixin rides
@@ -9124,6 +9706,8 @@ class _MapImageryMixin:
                     ts = next((p.strip() for p in parts[1:]
                                if re.search(r"\d{2}:\d{2}", p)), "")
                 bar.update_state(idx, len(frames), ts_str=ts)
+            # a still cursor over a moving loop: the marker follows the frame
+            self._hover_value_show()
 
     def _fetch_soon(self, worker, loading, debounce_ms=0):
         """_start_imagery, optionally after `debounce_ms` of quiet. Only the
@@ -10862,6 +11446,48 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         else:
             strip.set_scale(*spec[1:])
         strip.setVisible(True)
+        self._hover_value_show()        # a new ladder: put the marker back on it
+
+    def _hover_value_at(self, scene_pos):
+        """The number the legend's marker stands at, under the cursor.
+
+        A thermal band or the Sandwich reads the COUNTS behind the frame on
+        screen (fetch_map_values) -- never the color, which the IR table
+        repeats and the Sandwich multiplies into GeoColor. A reflective band
+        reads its own grey, which is exactly what its ladder ("relative
+        brightness") claims. A Meteosat off EUMETView is EUMETSAT's picture
+        on EUMETSAT's palette, with nothing behind it to read, and a product
+        that fell back to GeoColor has no ladder of its own: both say
+        nothing rather than something wrong."""
+        panel = getattr(self, "_geo_panel", None)
+        want = getattr(self, "_img_want", None)
+        hit = self._hover_pixel(scene_pos)
+        if panel is None or not want or hit is None or hit[0] is not panel:
+            return None
+        _p, qimg, ix, iy = hit
+        sat_id, product = want[0][0], want[2]
+        if sat_id in _EUMETVIEW_LAYERS:
+            return None
+        pid, _label, missing = _slider_product_for(sat_id, product)
+        if missing:
+            return None
+        if _value_product(sat_id, pid) is not None:
+            plane = self._value_plane(panel, qimg, self._shown_frame_ts())
+            if plane is None:
+                return None
+            counts, ok = plane
+            if counts.shape != (qimg.height(), qimg.width()) or not ok[iy, ix]:
+                return None
+            t = float(_ir_bt_from_counts(counts[iy, ix])) - 273.15
+            return t, f"{t:.1f}\u00b0C"
+        c = qimg.pixelColor(ix, iy)
+        if c.alpha() == 0:
+            return None
+        r, g, b = c.red(), c.green(), c.blue()
+        if max(r, g, b) - min(r, g, b) > 6:
+            return None                 # an echo or a flash over it, not the band
+        v = (r + g + b) / 765.0
+        return v, f"{v:.2f}"
 
     def set_product(self, code, refresh=True):
         """Drape the map in `code` (a satellite-card product code). Returns
@@ -12164,6 +12790,65 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._rv_extra = []
         self._rv_lock = threading.Lock()
         self._refresh_imagery()
+
+    # -- the legend -------------------------------------------------------
+    # The mosaics had none: every frame, MRMS or RainViewer, is painted in
+    # the NWS 5 dBZ bins (radar_mrms._DBZ_COLORS, frozen here as
+    # _NWS_DBZ_RGB), black past 75, nothing under 5 -- one table, so one
+    # ladder describes the whole map, insets included. Binned, pointed at
+    # the top only: under 5 dBZ nothing is drawn at all, so the low end IS
+    # the end, the way the rendered products' colorbars say it.
+    def _update_colorbar(self):
+        strip = getattr(self, "colorbar_strip", None)
+        if strip is None:
+            return
+        drawn = False
+        for p in getattr(self, "_live_map_panels", ()):
+            try:
+                q = getattr(p, "_img_qimg", None)
+                drawn = drawn or (not p._cancelled and q is not None
+                                  and not q.isNull())
+            except RuntimeError:
+                continue
+        if not drawn:
+            strip.clear()
+            return
+        try:
+            from matplotlib.colors import BoundaryNorm, ListedColormap
+            cmap = ListedColormap([tuple(c / 255.0 for c in rgb)
+                                   for rgb in _NWS_DBZ_RGB[:-1]])
+            cmap.set_over(tuple(c / 255.0 for c in _NWS_DBZ_RGB[-1]))
+            bounds = list(range(5, 80, 5))
+            ticks = bounds[::2]
+            strip.set_scale(cmap, BoundaryNorm(bounds, cmap.N), ticks,
+                            [str(t) for t in ticks], "Reflectivity (dBZ)",
+                            extend="max")
+        except Exception:                                      # noqa: BLE001
+            strip.clear()
+            return
+        strip.setVisible(True)
+        self._hover_value_show()
+
+    def _hover_value_at(self, scene_pos):
+        """The 5 dBZ bin under the cursor, read off the frame's own color: the
+        frames hold nothing else, and the table is one color per bin, so the
+        color IS the bin exactly. The marker stands mid-bin and the tag names
+        the bin's span; black is past the top of the table."""
+        hit = self._hover_pixel(scene_pos)
+        if hit is None:
+            return None
+        _p, qimg, ix, iy = hit
+        c = qimg.pixelColor(ix, iy)
+        if c.alpha() == 0:
+            return None                 # under 5 dBZ, or no radar there
+        try:
+            i = _NWS_DBZ_RGB.index((c.red(), c.green(), c.blue()))
+        except ValueError:
+            return None
+        if i == len(_NWS_DBZ_RGB) - 1:
+            return 80.0, "75+"
+        lo = 5 + 5 * i
+        return lo + 2.5, f"{lo}–{lo + 5}"
 
     def _refresh_imagery(self, force=False, debounce_ms=0):
         main = getattr(self, "_main", None)

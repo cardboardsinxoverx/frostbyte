@@ -1528,6 +1528,9 @@ def write_table(icao, code):
     path = os.path.join(panel_dir(icao, code), "table.json")
     body = {"key": pstyle['key'], "lo": lo, "step": step,
             "symmetric": pstyle['key'] == "vel"}
+    # the scale the frames' keys draw, for the pane's hover marker on a
+    # frame whose overlay predates the scale riding in it
+    body.update(_scale_note(pstyle))
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(body, f)
@@ -1574,7 +1577,18 @@ def _inset_scale(ax, pstyle, floor=0.0):
         cax.set_title(pstyle['unit'], color='white', fontsize=6.0, pad=2.5,
                       path_effects=[pe.withStroke(linewidth=1.2,
                                                   foreground='black')])
+    # What the ladder spans, for the overlay's key (nexrad_overlay.
+    # Collector.key): the pane's hover marker stands on it.
+    cax._fb_scale = _scale_note(pstyle)
     return cb
+
+
+def _scale_note(pstyle):
+    """The numbers a drawn scale stands for: its bin edges (the bar gives
+    every bin the same height), which ends point, and the unit."""
+    return {"bounds": [float(b) for b in pstyle['bounds']],
+            "extend": pstyle.get('extend') or "neither",
+            "unit": pstyle.get('unit') or ""}
 
 
 # --------------------------------------------------------------------------

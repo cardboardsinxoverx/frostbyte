@@ -167,6 +167,15 @@ tr.pick:hover td{background:rgba(255,255,255,.06)}
   #hud  { position:absolute; left:0; right:0; bottom:0; padding:5px 12px;
           font-size:12px; background:rgba(8,19,31,.86);
           border-top:1px solid rgba(0,191,255,.25); white-space:pre; }
+  /* the colorbars' hover marker (keyMarkSync): a white rule edged in
+     black standing on the bar, and the number on a tag under it */
+  .kmrule { position:absolute; display:none; width:2px; background:#fff;
+            border:2px solid #000; box-sizing:content-box;
+            pointer-events:none; z-index:7; }
+  .kmtag  { position:absolute; display:none; padding:1px 5px;
+            background:rgba(0,0,0,.92); color:#fff; border:1px solid #fff;
+            border-radius:3px; font:bold 11px 'DejaVu Sans Mono',monospace;
+            white-space:nowrap; pointer-events:none; z-index:7; }
   /* The animation bar -- NEXLAB's bottom strip, worn on the imagery
      globe: product/valid line over a scrub track with ▶ and steppers.
      The track wears the suite's cyan where COD's wears green. */
@@ -9183,6 +9192,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
         drawOvKeys();
         drawRadarBar();
         drawSatBar();
+        keyMarkSync();
         drawWatermark();
         animBarSync();
         trDayStrip();
@@ -9199,6 +9209,7 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     drawOvKeys();
     drawRadarBar();
     drawSatBar();
+    keyMarkSync();
     drawWatermark();
     animBarSync();
     trDayStrip();
@@ -10784,6 +10795,270 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     ctx.restore();
   }
 
+  /* ---- the colorbars' hover marker ------------------------------------
+     Evan, 2026-09-28: "a bar that scrolls up and down the colorbar (white
+     highlighted in black) that shows you the value of whatever the mouse
+     cursor is on top of". A white rule edged in black stands on the bar at
+     the value under the cursor, with the number on a tag over the tick row
+     it stands in for.
+
+     DOM, NOT CANVAS. It follows the mouse without redrawing the planet (a
+     draw() that is not a loop step throws the loop's ink away), and an
+     export of the canvas never carries wherever the mouse was resting.
+
+     ONLY WHERE THE COLOUR IS THE NUMBER. The radar's table is one colour
+     per 5 dBZ bin, so a sheet pixel names its bin exactly -- read back
+     against the key's own strip, which the builder painted from that very
+     table. A grey ladder (the reflective bands' relative brightness) reads
+     its grey. The thermal ramps and the Sandwich CANNOT be read that way:
+     the IR table repeats its colours (white at -110 C and again at -15,
+     black at -75 and at +26) and the sheets are lossy photographs. So their
+     sheets carry the number itself beside the picture -- `val`, the
+     brightness temperature as a GVAR count at half the picture's
+     resolution (fb_globe_overlays._val_b64) -- and a key that says
+     decode: "gvar" is read off that instead. A sheet without one (built
+     before it existed, or a Meteosat's own picture of a band) leaves the
+     bar bare rather than say something wrong. */
+  var KM_ON = false;                /* the cursor is on the canvas */
+  var KM_EL = {};                   /* layer -> {rule, tag} */
+  function keyStrip(key) {
+    /* the key strip's rows as [r, g, b], row 0 first; read once */
+    if (key._fbRows) return key._fbRows;
+    var im = ovKeyImage(key);
+    if (!im || !im.width || !im.height) return null;
+    try {
+      var c = document.createElement("canvas");
+      c.width = im.width; c.height = im.height;
+      var g = c.getContext("2d", {willReadFrequently: true});
+      g.drawImage(im, 0, 0);
+      var d = g.getImageData(0, 0, c.width, c.height).data;
+      var x = c.width >> 1, rows = [];
+      for (var y = 0; y < c.height; y++) {
+        var o = (y * c.width + x) * 4;
+        rows.push([d[o], d[o + 1], d[o + 2]]);
+      }
+      key._fbRows = rows;
+    } catch (e) { return null; }
+    return key._fbRows;
+  }
+  function keyFit(key) {
+    /* value = a + b * frac along the strip (frac 0 = row 0), off the key's
+       own numbered ticks -- every strip the builder bakes is linear */
+    if (key._fbFit !== undefined) return key._fbFit;
+    var t = key.ticks || [], p = [];
+    for (var i = 0; i < t.length; i++) {
+      var v = parseFloat(String(t[i][1]).replace("−", "-"));
+      if (v === v) p.push([+t[i][0], v]);
+    }
+    var fit = null;
+    if (p.length >= 2 && p[p.length - 1][0] !== p[0][0]) {
+      var b = (p[p.length - 1][1] - p[0][1]) / (p[p.length - 1][0] - p[0][0]);
+      fit = {a: p[0][1] - b * p[0][0], b: b};
+    }
+    key._fbFit = fit;
+    return fit;
+  }
+  function keyFmt(v, span) {
+    return Math.abs(span) <= 2 ? v.toFixed(2) : String(Math.round(v));
+  }
+  /* What the key reads at (lon, lat) for layer k: {frac} along the strip,
+     or {over: true}, and the tag's text -- or null. */
+  function keyReading(k, key, lon, lat) {
+    var rows = keyStrip(key), fit = keyFit(key);
+    if (!rows || rows.length < 2 || !fit) return null;
+    if (key.decode === "gvar") {
+      var cnt = ovValAt(k, lon, lat);
+      if (cnt === null) return null;
+      /* the GVAR curve, sector_map._ir_bt_from_counts: half a kelvin a
+         count down to 242 K, a whole one below it */
+      var tc = (cnt > 176 ? 418 - cnt : 330 - cnt / 2) - 273.15;
+      return {frac: (tc - fit.a) / fit.b, text: tc.toFixed(1) + "\u00b0C"};
+    }
+    ovSheet();
+    var fine = OV_FINE;
+    OV_FINE = false;                /* the pixel itself, never a blend */
+    var px = ovAt(k, lon, lat);
+    OV_FINE = fine;
+    if (!px || px[3] < 0.5) return null;
+    var n = rows.length, span = fit.b, lo = -1, hi = -1, i;
+    var grey = true;
+    for (i = 0; i < n && grey; i++)
+      grey = Math.abs(rows[i][0] - rows[i][1]) <= 2
+             && Math.abs(rows[i][1] - rows[i][2]) <= 2;
+    if (grey) {
+      if (Math.max(px[0], px[1], px[2]) - Math.min(px[0], px[1], px[2]) > 12)
+        return null;                /* something else drawn over it */
+      var gv = (px[0] + px[1] + px[2]) / 3, best = 1e9;
+      for (i = 0; i < n; i++) {
+        var dg = Math.abs(rows[i][0] - gv);
+        if (dg < best) { best = dg; lo = hi = i; }
+      }
+      if (best > 8) return null;
+      var fg = (lo + 0.5) / n;
+      return {frac: fg, text: keyFmt(fit.a + fit.b * fg, span)};
+    }
+    if (k !== "radar") return null;
+    for (i = 0; i < n; i++) {
+      var q = rows[i];
+      if (Math.abs(q[0] - px[0]) + Math.abs(q[1] - px[1])
+          + Math.abs(q[2] - px[2]) <= 9) {
+        if (lo < 0) lo = i;
+        hi = i;
+      }
+    }
+    if (lo < 0) {
+      /* the key's over colour: past the top of the table (black past
+         75 dBZ), the colour its point wears */
+      var ov = key.over ? hexRGB(key.over) : null;
+      if (ov && Math.abs(ov[0] - px[0]) + Math.abs(ov[1] - px[1])
+          + Math.abs(ov[2] - px[2]) <= 9)
+        return {over: true, text: "≥" + keyFmt(fit.a, span)};
+      return null;
+    }
+    var va = fit.a + fit.b * (lo / (n - 1)), vb = fit.a + fit.b * (hi / (n - 1));
+    return {frac: (lo + hi + 1) / 2 / n,
+            text: keyFmt(Math.min(va, vb), span) + "–"
+                  + keyFmt(Math.max(va, vb) + Math.abs(fit.b) / (n - 1), span)};
+  }
+  /* The number under (lon, lat) off layer k's `val` layers, as the 0-255
+     count, or null. Asked of the SAME sheet the picture there comes from
+     -- the smallest drawn one covering the point, ovAt's rule -- so the
+     reading is of the scan on screen, never a coarser sheet's older one.
+     The val images decode lazily, the first time the cursor asks: nothing
+     on the map waits for them, and the marker appears when one lands. */
+  var OVVAL = {};                   /* val id -> {w, h, d}, or 1: decoding */
+  function ovValAt(k, lon, lat) {
+    var sheets = ovSheets(k), best = null, bestA = Infinity;
+    for (var i = 0; i < sheets.length; i++) {
+      var sh = sheets[i], e = sh && sh.extent;
+      if (!e || !(sh._fbId && OVIMG[sh._fbId])) continue;  /* not drawn yet */
+      var fx = (lon - e[0]) / (e[1] - e[0]);
+      if (Math.abs(e[1] - e[0]) >= 359.0) {
+        fx = fx - Math.floor(fx);
+      } else if (fx < 0 || fx > 1) {
+        fx += (fx < 0) ? 360 / (e[1] - e[0]) : -360 / (e[1] - e[0]);
+        if (fx < 0 || fx > 1) continue;
+      }
+      var fy = (e[3] - lat) / (e[3] - e[2]);
+      if (fy < 0 || fy > 1) continue;
+      var area = Math.abs((e[1] - e[0]) * (e[3] - e[2]));
+      if (area < bestA) { bestA = area; best = [sh, fx, fy]; }
+    }
+    if (!best) return null;
+    var V = ovValPx(best[0]);
+    if (!V) return null;
+    var x = best[1] * V.w | 0, y = best[2] * V.h | 0;
+    if (x >= V.w) x = V.w - 1;
+    if (y >= V.h) y = V.h - 1;
+    var o = (y * V.w + x) * 4;
+    return V.d[o + 3] ? V.d[o] : null;
+  }
+  function ovValPx(sh) {
+    if (!sh || !sh.val) return null;
+    var id = (sh._fbId || "") + "#v" + sh.val.length;
+    var hit = OVVAL[id];
+    if (hit) return hit === 1 ? null : hit;
+    OVVAL[id] = 1;
+    var im = new Image();
+    im.onload = function () {
+      try {
+        var c = document.createElement("canvas");
+        c.width = im.width; c.height = im.height;
+        var g = c.getContext("2d", {willReadFrequently: true});
+        g.drawImage(im, 0, 0);
+        var px = g.getImageData(0, 0, c.width, c.height);
+        OVVAL[id] = {w: px.width, h: px.height, d: px.data};
+      } catch (e) { delete OVVAL[id]; return; }
+      /* a few dozen at most: a loop under a resting cursor, and the
+         tiles around it. Insertion order is age. */
+      var ids = Object.keys(OVVAL);
+      for (var q = 0; q < ids.length - 48; q++) delete OVVAL[ids[q]];
+      keyMarkSync();              /* the number the cursor was waiting on */
+    };
+    im.onerror = function () { delete OVVAL[id]; };
+    im.src = "data:image/png;base64," + sh.val;
+    return null;
+  }
+  function hexRGB(hex) {
+    var h = String(hex).replace("#", "");
+    if (h.length < 6) return null;
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16),
+            parseInt(h.slice(4, 6), 16)];
+  }
+  function kmEl(k) {
+    if (KM_EL[k]) return KM_EL[k];
+    var host = document.getElementById("wrap") || document.body;
+    var rule = document.createElement("div"),
+        tag = document.createElement("div");
+    rule.className = "kmrule";
+    tag.className = "kmtag";
+    host.appendChild(rule);
+    host.appendChild(tag);
+    KM_EL[k] = {rule: rule, tag: tag};
+    return KM_EL[k];
+  }
+  function kmHide(k) {
+    var el = KM_EL[k];
+    if (el) el.rule.style.display = el.tag.style.display = "none";
+  }
+  /* Stand the marker at canvas x on bar R: CSS pixels off the canvas's
+     own box, so it holds at any device ratio. */
+  function kmPlace(k, R, x, text) {
+    var el = kmEl(k), r0 = cv.getBoundingClientRect();
+    var sx = r0.width ? r0.width / cv.width : 1;
+    var sy = r0.height ? r0.height / cv.height : 1;
+    var ox = cv.offsetLeft || 0, oy = cv.offsetTop || 0;
+    var top = oy + R.by * sy, h = R.bh * sy;
+    el.rule.style.left = Math.round(ox + x * sx - 3) + "px";
+    el.rule.style.top = Math.round(top - 4) + "px";
+    el.rule.style.height = Math.round(h + 8 - 4) + "px";
+    el.rule.style.display = "block";
+    el.tag.textContent = text;
+    el.tag.style.display = "block";
+    var tw = el.tag.offsetWidth || 0;
+    var lo = ox + R.px * sx, hi = ox + (R.px + R.pw) * sx - tw;
+    el.tag.style.left = Math.round(Math.max(lo, Math.min(ox + x * sx - tw / 2,
+                                                         hi))) + "px";
+    el.tag.style.top = Math.round(top + h + 3) + "px";
+  }
+  /* Where the cursor is, what is under it, and every bar's marker moved to
+     match. Asked on every mouse move and at the end of every draw, so a
+     spin, a zoom or a loop step under a resting cursor keeps it honest. */
+  function keyMarkSync() {
+    var ll = null, bars = [];
+    try {
+      bars = [["radar", radarBarRect(), OV && OV.radar && OV.radar.key, false],
+              ["sat", satBarRect(), OV && OV.sat && OV.sat.key, true]];
+      if (KM_ON && _rpPtr) {
+        var X = _rpPtr[0], Y = _rpPtr[1];
+        /* pointing AT a legend is not pointing at the ground under it */
+        var onBar = bars.some(function (b) {
+          var R = b[1];
+          return R && X >= R.px && X <= R.px + R.pw
+                 && Y >= R.py && Y <= R.py + R.ph;
+        });
+        if (!onBar) ll = invPT(X, Y);
+      }
+    } catch (e) { ll = null; }
+    for (var i = 0; i < bars.length; i++) {
+      var k = bars[i][0], R = bars[i][1], key = bars[i][2];
+      var got = null;
+      try {
+        got = (ll && R && key) ? keyReading(k, key, ll[0], ll[1]) : null;
+      } catch (e2) { got = null; }
+      if (!got) { kmHide(k); continue; }
+      var tri = Math.round(R.bh * 0.9), x1 = R.bx + R.bw - tri;
+      var x0 = R.bx + (bars[i][3] ? tri : 0);
+      /* past either end: into that end's point. The strip's row 0 is at
+         the right (the radar's 75 dBZ, the IR's -110 C) */
+      var x = (got.over || got.frac < 0) ? x1 + tri / 2
+              : got.frac > 1 ? (bars[i][3] ? x0 - tri / 2 : x0)
+              : x1 - got.frac * (x1 - x0);
+      /* never fatal: this runs at the end of every draw() */
+      try { kmPlace(k, R, x, got.text); } catch (e3) { kmHide(k); }
+    }
+  }
+
   /* The charts' own legend, from the base tile's ladder: one band per
      contourf interval (equal width, like a discrete colorbar), ticks at
      the ladder values thinned to stay readable, the label beneath. Wind
@@ -11743,6 +12018,8 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
     _rpPtr = [px, py];     /* where rpRehover asks, after a spin or a zoom */
+    KM_ON = true;
+    keyMarkSync();         /* the colorbars' marker, before anything returns */
     if (sketchMove(e, px, py)) return;   /* a live stroke owns the pointer */
     if (drag) {
       if (mode === "npolar" || mode === "spolar") {
@@ -11869,6 +12146,12 @@ var ROADS2 = [[[-133.33,-133.32],[62.22,62.16]],[[-100.51,-100.56,-100.49,-100.5
          not the same claim, and the map must not hide which one it is. */
       (s.name ? "        " + s.name : "") +
       (s.source ? "  ·  " + s.source : "") + tail;
+  });
+
+  /* off the canvas: nothing under the cursor, nothing on the bars */
+  cv.addEventListener("mouseleave", function () {
+    KM_ON = false;
+    keyMarkSync();
   });
 
   var drag = null;

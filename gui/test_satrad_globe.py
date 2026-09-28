@@ -2678,3 +2678,35 @@ def test_a_tile_needs_only_the_birds_the_merge_would_draw(sm):
     assert sorted(GO._birds_needed(GO._focus_tile_box(z, 2, 1), both)) == both
     assert GO._birds_needed(GO._focus_tile_box(z, 5, 1), both) == []
     assert GO._birds_needed(GO._focus_tile_box(z, 2, 1), []) == []
+
+
+def test_a_sandwich_sheet_carries_its_numbers_at_half_resolution(sm):
+    """The colorbar's hover marker reads the temperature under the cursor
+    off a `val` layer riding each satellite sheet, never off the picture:
+    the IR table repeats its colours and the sheet is a lossy photograph.
+    Evan, 2026-09-28, choosing the cost: "do the half resolution one" --
+    every second pixel each way, as GVAR counts, the ones the tint was
+    drawn from. GeoColor has no single number behind it and carries none."""
+    import base64
+    import io
+    from PIL import Image
+    ext = [-150.0, 0.0, -40.0, 40.0]
+    sheet, got, _st, _f, _cov = GO._imagery_mosaic(
+        ext, 2.0, birds=["goes-19"], product="fb_sandwich")
+    assert got == ["goes-19"]
+    sh = GO._sheet(sheet, ext, "12:00 UTC", "s", photo=True)
+    assert sh.get("val"), "the Sandwich sheet shipped no numbers"
+    val = np.asarray(Image.open(io.BytesIO(base64.b64decode(sh["val"])))
+                     .convert("LA"))
+    h, w = sheet.shape[:2]
+    assert val.shape[:2] == ((h + 1) // 2, (w + 1) // 2)
+    # the fake's counts are a west-to-east ramp: read one back at -120 E
+    x = int((-120.0 - ext[0]) * 2.0) // 2
+    y = int((ext[3] - 0.0) * 2.0) // 2
+    want = 60.0 + (-120.0 + 180.0) / 360.0 * 116.0
+    assert val[y, x, 1] == 255
+    assert abs(int(val[y, x, 0]) - want) <= 1.0, (val[y, x], want)
+    # the page is told how to read them
+    assert GO._product_has_values("fb_sandwich")
+    geo, _g, _s, _f2, _c2 = GO._imagery_mosaic(ext, 2.0, birds=["goes-19"])
+    assert "val" not in GO._sheet(geo, ext, "12:00 UTC", "s", photo=True)
