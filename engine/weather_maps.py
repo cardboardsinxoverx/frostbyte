@@ -2941,6 +2941,162 @@ def glassify_colorbar(fig, cb, pad=0.010, bottom_pad=0.024):
         logging.warning(f"glassify_colorbar failed: {e}")
 
 
+# ---- The pane look's key stands down the RIGHT side --------------------------
+# Evan, 2026-09-28: the Charts page's pane is wide and short, so its frames are
+# fit by HEIGHT -- and the key under the map, with its title, spent ~0.6 in of
+# that height while the matte beside the chart sat empty. In the pane look
+# (fb_pane.ON: the Charts page's lanes and nothing else) a figure's house key
+# is redrawn as a vertical bar beside the map just before it is saved, and
+# _pane_trim closes the band it leaves. ONE hook on Figure.savefig rather than
+# a change at each of the dozen places a key is drawn, so a new product gets
+# it without knowing. The PRODUCT (no FB_PANE) keeps its key under the map.
+PANE_KEY_GAP_IN = 0.14      # clear air between the map frame and the bar
+PANE_KEY_W_IN = 0.17        # the bar's width
+PANE_KEY_MARGIN_IN = 0.14   # past the key's outermost text, before the edge
+
+
+def _pane_map_axes(fig):
+    """The map: the largest axes on the figure that is not a colorbar."""
+    cands = [a for a in fig.axes if getattr(a, "_colorbar", None) is None]
+    if not cands:
+        return None
+    return max(cands, key=lambda a: a.get_position().width * a.get_position().height)
+
+
+def _pane_widen(fig, extra_in):
+    """Make the canvas `extra_in` wider on the RIGHT with every piece kept at
+    its inches: the axes, the figure's texts, its legends' anchors, its lines
+    and patches, and the stashed georeference -- every figure-fraction x scaled
+    by W / (W + extra). What a frame carries was read off real renders (the
+    header's texts and rule, the key band's legend); anything else at figure
+    level is said in the log rather than silently left behind."""
+    global _PENDING_GEO
+    from matplotlib.transforms import Bbox
+    w, h = fig.get_size_inches()
+    f = w / (w + extra_in)
+    fig_tr = (fig.transFigure, fig.transSubfigure)
+    inv = fig.transFigure.inverted()
+    # Read every anchor in the OLD figure's fractions before the size moves.
+    anchors = []
+    for lg in fig.legends:
+        try:
+            (x0, y0), (x1, y1) = inv.transform(lg.get_bbox_to_anchor().get_points())
+            anchors.append((lg, x0, y0, x1, y1))
+        except Exception:                                # noqa: BLE001
+            logging.info("pane key: a legend kept its anchor")
+    boxes = [(ax, ax.get_position(original=True)) for ax in fig.axes]
+    fig.set_size_inches(w + extra_in, h, forward=False)
+    for ax, p in boxes:
+        ax.set_position([p.x0 * f, p.y0, p.width * f, p.height])
+    for t in fig.texts:
+        if t.get_transform() in fig_tr:
+            t.set_x(t.get_position()[0] * f)
+    for lg, x0, y0, x1, y1 in anchors:
+        lg.set_bbox_to_anchor(Bbox.from_extents(x0 * f, y0, x1 * f, y1),
+                              transform=fig.transFigure)
+    for a in list(fig.lines) + list(fig.artists) + list(fig.patches):
+        if a.get_transform() not in fig_tr:
+            continue
+        if hasattr(a, "get_xdata"):
+            a.set_xdata([x * f for x in a.get_xdata()])
+        elif hasattr(a, "get_x") and hasattr(a, "get_width"):
+            a.set_x(a.get_x() * f)
+            a.set_width(a.get_width() * f)
+        else:
+            logging.info(f"pane key: a {type(a).__name__} kept its place")
+    if _PENDING_GEO and _PENDING_GEO.get("frac"):
+        x0, y0, x1, y1 = _PENDING_GEO["frac"]
+        _PENDING_GEO["frac"] = [x0 * f, y0, x1 * f, y1]
+
+
+def _pane_key_right(fig):
+    """In the pane look, the one horizontal key under the map becomes a
+    vertical one beside it, in the same dress. Anything else -- two keys, a
+    key that is not under the map -- is left exactly as drawn. Idempotent:
+    a figure saved twice finds no horizontal key the second time."""
+    if not fb_pane.ON:
+        return False
+    keys = [a for a in fig.axes
+            if getattr(getattr(a, "_colorbar", None), "orientation", None) == "horizontal"]
+    if len(keys) != 1:
+        return False
+    cax = keys[0]
+    old = cax._colorbar
+    ax = _pane_map_axes(fig)
+    if ax is None:
+        return False
+    try:
+        ax.apply_aspect()
+    except Exception:                                    # noqa: BLE001
+        pass
+    mp, cp = ax.get_position(), cax.get_position()
+    if cp.y1 > mp.y0 + 1e-6 or cp.width < 0.5 * mp.width:
+        return False
+    # What the key said, and how it said it.
+    lab = cax.xaxis.label
+    text = lab.get_text()
+    lab_style = dict(fontsize=lab.get_fontsize(), fontweight=lab.get_fontweight(),
+                     color=lab.get_color())
+    lab_pe = lab.get_path_effects()
+    tls = cax.xaxis.get_ticklabels()
+    tick_fs = tls[0].get_fontsize() if tls else 11
+    tick_fw = tls[0].get_fontweight() if tls else "bold"
+    tick_col = tls[0].get_color() if tls else "white"
+    tick_pe = tls[0].get_path_effects() if tls else []
+    ticks = list(old.get_ticks())
+    fmt = cax.xaxis.get_major_formatter()
+    rim_col, rim_lw = old.outline.get_edgecolor(), old.outline.get_linewidth()
+    kw = dict(orientation="vertical", extend=old.extend, spacing=old.spacing,
+              drawedges=old.drawedges)
+    if old.boundaries is not None:
+        kw["boundaries"] = old.boundaries
+    if old.values is not None:
+        kw["values"] = old.values
+    mappable = old.mappable
+    fig.delaxes(cax)
+
+    w_in, h_in = fig.get_size_inches()
+    rect = [mp.x1 + PANE_KEY_GAP_IN / w_in, mp.y0 + 0.06 * mp.height,
+            PANE_KEY_W_IN / w_in, 0.88 * mp.height]
+    new = fig.colorbar(mappable, cax=fig.add_axes(rect), **kw)
+    new.set_ticks(ticks)
+    new.ax.yaxis.set_major_formatter(fmt)
+    new.ax.tick_params(axis="y", length=0, labelsize=tick_fs, labelcolor=tick_col)
+    for t in new.ax.get_yticklabels():
+        t.set_fontweight(tick_fw)
+        t.set_path_effects(tick_pe)
+    if text:
+        new.set_label(text, labelpad=10, **lab_style)
+        new.ax.yaxis.label.set_path_effects(lab_pe)
+    new.outline.set_edgecolor(rim_col)
+    new.outline.set_linewidth(rim_lw)
+
+    # Room for the key's own words: widen the canvas by whatever is short.
+    try:
+        bb = new.ax.get_tightbbox(fig.canvas.get_renderer())
+        short = bb.x1 / fig.dpi + PANE_KEY_MARGIN_IN - w_in
+        if short > 0:
+            _pane_widen(fig, short)
+    except Exception as e:                               # noqa: BLE001
+        logging.info(f"pane key: not measured ({e})")
+    return True
+
+
+if fb_pane.ON:
+    from matplotlib.figure import Figure as _PaneFigure
+    if not getattr(_PaneFigure.savefig, "_fb_pane_key", False):
+        _figure_savefig = _PaneFigure.savefig
+
+        def _pane_savefig(self, *args, **kwargs):
+            try:
+                _pane_key_right(self)
+            except Exception as e:                       # noqa: BLE001
+                logging.warning(f"pane key: left under the map ({e})")
+            return _figure_savefig(self, *args, **kwargs)
+        _pane_savefig._fb_pane_key = True
+        _PaneFigure.savefig = _pane_savefig
+
+
 def style_axes_blue_border(ax, accent=GLASS_ACCENT, lw=2.2):
     """Recolor the map's own frame to the FrostByte cyan 'blue-theme' line,
     replacing the old frosted-glass tray. Works for plain Matplotlib axes and for

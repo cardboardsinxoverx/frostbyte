@@ -219,7 +219,10 @@ SCRIPT_EPOCH = {"weather_maps.py": "2026-09-19-rrfs",
 #
 #   2026-09-19 the forecast hour reads once, in the blue row (FHxxx), and no
 #              longer in the title beside it
-EPOCH_ALL = "2026-09-19"
+#   2026-09-28 the key stands down the right side of the map in the pane look
+#              (weather_maps._pane_key_right), and the band under the map it
+#              left is trimmed away -- every chart with a color key
+EPOCH_ALL = "2026-09-28"
 
 
 def refresh_s(region_key):
