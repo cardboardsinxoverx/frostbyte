@@ -424,6 +424,88 @@ def _finish_on_failed_start(proc, program):
         logging.debug("fb_limits: no start-failure hook on this lane", exc_info=True)
 
 
+# How many stderr lines one lane may put into the app's log (relay_stderr). A
+# warm through an outage warns once for every tile it cannot build, and a
+# planet swept to level 4 is hundreds of tiles.
+RELAY_CAP = 400
+
+# An INFO or DEBUG record, with or without a timestamp in front of it: what a
+# quiet relay leaves out.
+_ROUTINE = None
+
+
+def relay_stderr(proc, tag, quiet=False, cap=RELAY_CAP):
+    """Echo a background lane's stderr into the app's log, a line at a time,
+    as ``[tag +12s] line`` -- the seconds since the relay was attached, which
+    is the lane's start.
+
+    A QProcess keeps its stderr to itself unless someone reads it. The globe's
+    imagery builders log every tile they could not make there (one that
+    failed, came in short, or lacked a bird the world has), and nothing read
+    it, so a launch that sat out the whole world-base leash left no word of
+    why: 2026-09-29, 0.6.2 on the Windows-on-ARM runner.
+
+    The app's log is its own printed output -- nothing below WARNING reaches
+    it through logging (see frostbyte_gui._trop_auto_log) -- so this prints,
+    flushed. `quiet` leaves out the child's INFO and DEBUG records and keeps
+    its warnings, errors and tracebacks, for lanes that run every few minutes
+    and would otherwise bury the log in their routine. Past `cap` lines the
+    rest are counted, and the count is said when the lane ends.
+
+    Duck-typed, like start_lane: a stand-in with no stderr signal is left
+    alone."""
+    global _ROUTINE
+    import re
+    import time
+    import weakref
+    if _ROUTINE is None:
+        _ROUTINE = re.compile(r"^[\d\-:,. T]*(?:INFO|DEBUG)\b")
+    try:
+        ref = weakref.ref(proc)
+        ready, done = proc.readyReadStandardError, proc.finished
+    except Exception:
+        return
+    st = {"buf": b"", "n": 0, "dropped": 0, "t0": time.monotonic()}
+
+    def _say(raw):
+        line = raw.decode("utf-8", "replace").rstrip()
+        if not line or (quiet and _ROUTINE.match(line)):
+            return
+        if st["n"] >= cap:
+            st["dropped"] += 1
+            return
+        st["n"] += 1
+        print("[%s +%.0fs] %s" % (tag, time.monotonic() - st["t0"], line),
+              flush=True)
+
+    def _read():
+        p = ref()
+        if p is None:
+            return
+        try:
+            data = st["buf"] + bytes(p.readAllStandardError())
+        except RuntimeError:
+            return                       # the process object is already gone
+        *lines, st["buf"] = data.split(b"\n")
+        for raw in lines:
+            _say(raw)
+
+    def _end(*_args):
+        _read()
+        rest, st["buf"] = st["buf"], b""
+        _say(rest)
+        if st["dropped"]:
+            print("[%s] ... and %d more line(s) not shown"
+                  % (tag, st["dropped"]), flush=True)
+            st["dropped"] = 0
+
+    try:
+        ready.connect(_read)
+        done.connect(_end)
+    except Exception:
+        logging.debug("fb_limits: no stderr relay on this lane", exc_info=True)
+
+
 # ---------------------------------------------------------------------------
 # How many background renders may be in flight AT ONCE, across all lanes.
 #

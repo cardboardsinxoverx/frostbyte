@@ -147,6 +147,9 @@ try:
     # The cross-lane budget: a dozen lanes each allowing themselves one
     # child is a dozen renders. Only rotas ask -- see may_start_lane.
     from fb_limits import may_start_lane as _may_start_lane
+    # A lane's stderr into the app's log (the globe's imagery builders say
+    # there why a tile was not made; nothing used to read it).
+    from fb_limits import relay_stderr as _relay_stderr
 except Exception:
     def _wrap_command(cmd, **_kw):
         return list(cmd)
@@ -172,6 +175,9 @@ except Exception:
 
     def _may_start_lane(*_a, **_kw):
         return True
+
+    def _relay_stderr(*_a, **_kw):
+        pass
 from datetime import datetime, timedelta, timezone
 
 # The Products view's model page (NEXLAB's shape). Guarded like every other
@@ -10679,6 +10685,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
             lambda code, _st, w=want, b=box, fr=frames,
                    pr=self.product_wanted(), sd=self.stride_wanted():
                 self._fetch_done(w, code, b, fr, pr, sd))
+        _relay_stderr(proc, "sat-globe sky", quiet=True)
         self._proc = proc
         if frames > 1:
             # THE PAGE HAS TO KNOW WHAT IS COMING BEFORE THE FIRST BUNDLE
@@ -10826,6 +10833,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
             __import__("fb_globe_overlays").__file__)
         proc = QProcess(self)
         proc.finished.connect(self._prewarm_done)
+        _relay_stderr(proc, "sat-globe warm", quiet=True)
         proc.readyReadStandardOutput.connect(
             lambda p=proc: self._prewarm_said(p))
         self._prewarm = proc
@@ -24646,6 +24654,7 @@ class WeatherLauncherApp(QMainWindow):
         proc.finished.connect(
             lambda code, _st, w=want, b=box: self._globe_overlay_done(
                 w, code, b))
+        _relay_stderr(proc, "globe overlays", quiet=True)
         self._globe_overlay_proc = proc
         _start_lane(proc, sys.executable, argv)
         logging.info("globe overlay: fetching %s (%s)%s", ",".join(want),
@@ -40209,9 +40218,13 @@ class WeatherLauncherApp(QMainWindow):
             proc = QProcess(self)
             proc.finished.connect(self._satrad_warm_done)
             proc.readyReadStandardOutput.connect(self._satrad_warm_said)
+            # All of it, into the log: the splash waits on this lane, and a
+            # tile it could not make is logged only there (relay_stderr).
+            _relay_stderr(proc, "sat-globe warm")
             self._satrad_boot_warm = proc
             self._satrad_base_ready = False
             self._satrad_warm_line = ""
+            self._satrad_warm_t0 = time.monotonic()
             _start_lane(proc, sys.executable,
                         [script, os.path.join(gdir, "_prewarm.json"),
                          "--sat-mode", "imagery",
@@ -40263,6 +40276,18 @@ class WeatherLauncherApp(QMainWindow):
                     # ahead of it would run the bar to the end early.
                     if z == GO.WORLD_BASE_LEVEL and total > 0:
                         self._satrad_warm_frac = done / float(total)
+                        # ...and into the log, once a tile: how far the base
+                        # had got when the splash's leash ran out is the
+                        # first question about a slow launch.
+                        if done != getattr(self, "_satrad_base_said", None):
+                            self._satrad_base_said = done
+                            print("[sat-globe warm +%.0fs] world base %d of "
+                                  "%d tiles through, %d built"
+                                  % (time.monotonic()
+                                     - getattr(self, "_satrad_warm_t0",
+                                               time.monotonic()),
+                                     done, total, int(bits[4])),
+                                  flush=True)
                 else:
                     self._satrad_warm_line = (
                         "sharpening level %d — %d of %d" % (z, done, total))

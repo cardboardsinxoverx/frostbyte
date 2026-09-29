@@ -477,3 +477,131 @@ def test_the_globe_rota_and_its_idle_frames_ask_the_budget(qapp, monkeypatch,
     answer[0] = True
     app_._globe_auto_frames(app_._meso)
     assert app_.frames == [("wind300", "2026091509")]
+
+
+# --- a lane's stderr reaches the app's log ---------------------------------
+
+class _Sig:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, fn):
+        self.slots.append(fn)
+
+    def emit(self, *args):
+        for fn in list(self.slots):
+            fn(*args)
+
+
+class _ErrProc:
+    """What relay_stderr touches of a QProcess, and nothing else."""
+
+    def __init__(self):
+        self.readyReadStandardError = _Sig()
+        self.finished = _Sig()
+        self._err = b""
+
+    def say(self, data):
+        self._err += data
+        self.readyReadStandardError.emit()
+
+    def readAllStandardError(self):
+        data, self._err = self._err, b""
+        return data
+
+
+def _relayed(capsys):
+    return [ln for ln in capsys.readouterr().out.splitlines() if ln]
+
+
+def test_a_lanes_stderr_reaches_the_log_line_by_line(capsys):
+    """The globe's imagery builders say on stderr why a tile was not made,
+    and nothing read it: 0.6.2's first launch on the Windows-on-ARM runner sat
+    out the whole world-base leash with no word of why. A read can land
+    mid-line and Windows ends lines with CRLF; the last line may have no
+    newline at all."""
+    p = _ErrProc()
+    fb_limits.relay_stderr(p, "sat-globe warm")
+    p.say(b"INFO prewarm: level 0 (6 px/deg) \xe2\x80\x94 0 ne")
+    p.say(b"w tiles\r\nWARNING focus tile tile_imgsw_1_3_0 is missing meteo")
+    p.say(b"sat-9, which the world has\r\nlast line, no newline")
+    assert _relayed(capsys) == [
+        "[sat-globe warm +0s] INFO prewarm: level 0 (6 px/deg) — 0 new tiles",
+        "[sat-globe warm +0s] WARNING focus tile tile_imgsw_1_3_0 is missing "
+        "meteosat-9, which the world has"]
+    p.finished.emit(0, 0)
+    assert _relayed(capsys) == ["[sat-globe warm +0s] last line, no newline"]
+
+
+def test_a_quiet_relay_keeps_the_warnings_and_drops_the_routine(capsys):
+    """The sky fetch runs every few minutes; its INFO narration would bury
+    the log, its warnings and tracebacks are the point."""
+    p = _ErrProc()
+    fb_limits.relay_stderr(p, "sat-globe sky", quiet=True)
+    p.say(b"INFO world pass: 5 birds\n"
+          b"2026-09-29 10:19:49,912 INFO fb_meteogram_web written\n"
+          b"DEBUG nothing\n"
+          b"WARNING EUMETView did not answer inside the budget\n"
+          b"Traceback (most recent call last):\n"
+          b'  File "x.py", line 1, in <module>\n'
+          b"ValueError: boom\n"
+          b"ERROR the pass failed\n")
+    got = [ln.split("] ", 1)[1] for ln in _relayed(capsys)]
+    assert got == ["WARNING EUMETView did not answer inside the budget",
+                   "Traceback (most recent call last):",
+                   '  File "x.py", line 1, in <module>',
+                   "ValueError: boom",
+                   "ERROR the pass failed"]
+
+
+def test_a_relay_stops_at_its_cap_and_says_how_much_it_left_out(capsys):
+    p = _ErrProc()
+    fb_limits.relay_stderr(p, "t", cap=3)
+    p.say(b"".join(b"WARNING %d\n" % i for i in range(10)))
+    assert len(_relayed(capsys)) == 3
+    p.finished.emit(0, 0)
+    assert _relayed(capsys) == ["[t] ... and 7 more line(s) not shown"]
+
+
+def test_a_stand_in_with_no_stderr_is_left_alone():
+    fb_limits.relay_stderr(object(), "t")          # no signals: no error
+
+
+def test_a_real_lanes_stderr_is_relayed(qapp, capsys):
+    """The Qt signatures: readyReadStandardError carries nothing, finished
+    carries (code, status). waitForFinished delivers both."""
+    from PyQt6.QtCore import QProcess
+    proc = QProcess()
+    fb_limits.relay_stderr(proc, "lane", quiet=True)
+    proc.start(sys.executable, ["-c", "import sys; sys.stderr.write("
+                                "'INFO skip me\\nWARNING keep me\\nno newline')"])
+    assert proc.waitForFinished(30000)
+    qapp.processEvents()
+    got = [ln.split("] ", 1)[1] for ln in _relayed(capsys)]
+    assert got == ["WARNING keep me", "no newline"]
+
+
+def test_every_globe_builder_launch_relays_its_stderr():
+    """Reads the launcher's source, against this file's habit, because each
+    launch site needs a whole launcher to reach and the rule is about the
+    SITES: any function in frostbyte_gui that starts fb_globe_overlays as a
+    lane relays that lane's stderr, so a new one cannot quietly drop it."""
+    import ast
+    src = open(os.path.join(_fb_root, "frostbyte_gui.py"), encoding="utf-8").read()
+    sites = []
+    for node in ast.walk(ast.parse(src)):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body = ast.get_source_segment(src, node) or ""
+        if '__import__("fb_globe_overlays").__file__' not in body \
+                or "_start_lane(" not in body:
+            continue
+        inner = [n for n in ast.walk(node)
+                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and n is not node]
+        if any('__import__("fb_globe_overlays")' in (ast.get_source_segment(src, n) or "")
+               for n in inner):
+            continue                    # the launch is in a nested function
+        sites.append((node.name, "_relay_stderr(" in body))
+    assert len(sites) >= 4, sites
+    assert all(ok for _name, ok in sites), [n for n, ok in sites if not ok]
