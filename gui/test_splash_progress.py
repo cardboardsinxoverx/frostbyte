@@ -91,9 +91,11 @@ def test_rewording_a_stage_is_not_a_new_stage(tmp_path):
 def test_a_counted_wait_follows_its_count(tmp_path):
     """The world base counts its tiles; the bar tracks the count, not the
     clock, and stops short of the end of the stage's share until it lands."""
+    # The sky's waiting cost is spelled out: a waiting world base plans the
+    # sky at it (COLD_TOGETHER), and the default would move the share.
     stages = {"startup": {"mean": 0.0}, "world_base": {"mean": 5.0,
                                                        "active": 100.0},
-              "sky": {"mean": 5.0}}
+              "sky": {"mean": 5.0, "active": 5.0}}
     boot = _boot(tmp_path, stages=stages)
     state = {"n": 0}
 
@@ -114,6 +116,82 @@ def test_a_counted_wait_follows_its_count(tmp_path):
     assert abs((held - lo) / (hi - lo) - 0.5) < 0.02, (held, lo, hi)
     assert boot._runs[-1][0] == "world_base" and boot._runs[-1][2] is True
     boot.win.close()
+
+
+_BEFORE_THE_WAITS = ("viewer", "maps", "setup", "tab:state", "tab:meso",
+                     "tab:regional", "tab:satrad", "tab:specialty", "tab:rest",
+                     "session", "layout", "globes")
+
+
+def _through_the_quick_stages(boot):
+    """Every stage before the network waits, and those waits satisfied on
+    arrival -- the shape of a boot up to the world base."""
+    for key in _BEFORE_THE_WAITS:
+        boot.step(key, key=key)
+    for key in ("sat", "nexrad", "meso_globe", "charts", "storm_globe"):
+        boot.wait(lambda: True, 5.0, text=key, key=key)
+
+
+def test_a_first_boot_gives_the_network_waits_the_bar(tmp_path):
+    """A machine's first boot has a cold cache by definition, and on it the
+    world base and the sky are ~3 of its 3.5 minutes. Planned at their usual
+    cost (5 s and 8 s) they got the last third of the bar between them and
+    the sky's minute sat at 99% -- 0.6.1 on a Windows-on-ARM runner,
+    2026-09-29."""
+    boot = _boot(tmp_path)                      # no file: the first boot
+    _through_the_quick_stages(boot)
+    boot.wait(lambda: False, 0.1, text="Fetching the globe's world imagery…",
+              key="world_base")
+    assert boot._runs[-1][0] == "world_base"
+    at_sky = _frac(boot)                # the end of the base's share
+    boot.wait(lambda: False, 0.1, text="Draping the live sky…", key="sky")
+    sky_lo, sky_hi = boot._lo, boot._hi
+    # The quick stages take seconds, so they get a small part of the bar...
+    assert at_sky < 0.8, at_sky
+    # ...and the sky keeps a real share of it rather than a sliver at 99%.
+    assert sky_hi - sky_lo > 0.2, (sky_lo, sky_hi)
+    boot.win.close()
+
+
+def test_a_first_boot_is_planned_cold_from_the_start(tmp_path):
+    led = _ledger(tmp_path)
+    assert not led.measured
+    cold = led.after("globes", {"globes"})
+    warm = sum(led.mean.get(k, 0.0)
+               for k in led.order[led.order.index("globes") + 1:])
+    assert cold - warm > 150, (cold, warm)
+
+
+def test_a_boot_that_waits_for_the_base_saves_room_for_the_sky(tmp_path):
+    """On a measured machine that usually relaunches warm, both long waits
+    have a typical cost near zero. A boot that has to fetch the base will
+    fetch the sky too (one two-hour horizon), so the sky is planned at its
+    waiting cost the moment the base is found waiting."""
+    stages = {"startup": {"mean": 0.0},
+              "sat": {"mean": 3.0, "active": 3.0},
+              "world_base": {"mean": 2.0, "active": 130.0},
+              "sky": {"mean": 1.0, "active": 50.0}}
+    boot = _boot(tmp_path, stages=stages)
+    boot.wait(lambda: False, 0.1, text="Fetching the globe's world imagery…",
+              key="world_base")
+    base_hi = _frac(boot)               # the end of the base's share
+    boot.wait(lambda: False, 0.1, text="Draping the live sky…", key="sky")
+    assert boot._hi - boot._lo > 0.2, (boot._lo, boot._hi)
+    assert base_hi < 0.8, base_hi
+    boot.win.close()
+
+
+def test_a_warm_relaunch_plans_the_long_waits_at_their_usual_cost(tmp_path):
+    """The satellite first frame waits a few seconds on EVERY boot, warm or
+    cold, so it says nothing about the cache: while it waits, the base and
+    the sky stay planned at their typical cost."""
+    stages = {"startup": {"mean": 0.0},
+              "sat": {"mean": 3.0, "active": 3.0},
+              "world_base": {"mean": 2.0, "active": 130.0},
+              "sky": {"mean": 1.0, "active": 50.0}}
+    led = _ledger(tmp_path, stages=stages)
+    assert led.measured
+    assert led.after("sat", {"startup", "sat"}, waiting=True) == 3.0
 
 
 def test_a_clock_driven_wait_moves_but_never_arrives(tmp_path):

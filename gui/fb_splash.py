@@ -183,9 +183,19 @@ DEFAULT_SECONDS = (
     ("meso_globe", 0.5, 2.0),
     ("charts", 0.5, 2.0),
     ("storm_globe", 1.0, 3.0),
-    ("world_base", 5.0, 120.0),
-    ("sky", 8.0, 30.0),
+    # Measured cold on Evan's box: the world base 135-137 s, the sky 42-75 s
+    # (its leash). The old 120 and 30 left the sky a sliver at 99%.
+    ("world_base", 5.0, 135.0),
+    ("sky", 8.0, 60.0),
 )
+
+# Waits that are cold TOGETHER. A relaunch opens on the world base and on the
+# last sky from disk under one two-hour horizon (fb_globe_overlays.
+# PREWARM_BOOT_FRESH_S, frostbyte_gui.GLOBE_OVERLAY_ADOPT_S), so a boot that
+# has to wait for the base is a boot that will wait for the sky -- planning the
+# sky at its usual near-zero while the base fetches gave the base the whole
+# bar and parked the sky's minute at 99%.
+COLD_TOGETHER = {"world_base": ("sky",)}
 
 _LEDGER_NAME = "boot_timings.json"
 _EMA = 0.5          # weight of the newest boot: follows a changed machine fast
@@ -239,12 +249,23 @@ class _Ledger:
             return self.active[key]
         return self.mean.get(key, 1.0)
 
-    def after(self, key, seen):
-        """Seconds still expected past `key`, for stages not yet run."""
+    def after(self, key, seen, waiting=False):
+        """Seconds still expected past `key`, for stages not yet run.
+
+        A wait still to come is planned at its typical cost -- zero, mostly,
+        on a machine whose cache is warm -- except where this boot is known to
+        be cold: on a machine's first boot every wait really waits, and a
+        `key` that is `waiting` brings its COLD_TOGETHER partners with it."""
         order = self.order
         if key in order:
             order = order[order.index(key) + 1:]
-        return sum(self.mean.get(k, 0.0) for k in order if k not in seen)
+        if not self.measured:
+            cold = set(self.active)
+        else:
+            cold = set(COLD_TOGETHER.get(key, ())) if waiting else set()
+        return sum(self.active[k] if (k in cold and self.active.get(k))
+                   else self.mean.get(k, 0.0)
+                   for k in order if k not in seen)
 
     def record(self, runs):
         """Fold one boot's (key, seconds, waited) runs in and write the file.
@@ -653,7 +674,7 @@ class Boot:
         self._seen.add(key)
         lo = self._frac()
         own = self.ledger.expected(key, waiting)
-        rest = self.ledger.after(key, self._seen)
+        rest = self.ledger.after(key, self._seen, waiting)
         share = own / (own + rest) if own + rest > 0 else 1.0
         # Never the whole of what is left while more is to come: finish()
         # is the only thing that fills the bar.
