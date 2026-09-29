@@ -56,6 +56,28 @@ def test_the_whole_family_is_here():
         assert len(files) == 24, files
 
 
+def test_the_gui_launches_the_family_it_tests():
+    """Every check here reads state_maps/; the launcher has to run those files.
+    The 09-22 tree move pointed ga_ndfd_fcst at products/ga_wx_fcst.py, a
+    stray CRTM test script of the same name: it exited 0 and drew no forecast
+    map, and a registration check that only asks "does the path exist" passed."""
+    with open(os.path.join(HERE, "frostbyte_gui.py"), encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    files = next(ast.literal_eval(n.value) for n in ast.walk(tree)
+                 if isinstance(n, ast.Assign)
+                 and getattr(n.targets[0], "id", "") == "SCRIPT_FILES")
+    wrong = []
+    for key_kind, kind, fnames in (("wwa", "wwa", WWA), ("spc", "spc", SPC),
+                                   ("wx", "wx", WX), ("ndfd_fcst", "wx_fcst", FCST)):
+        for fname in fnames:
+            code = fname[:2]
+            want = "state_maps/" + fname
+            got = files.get(f"{code}_{key_kind}")
+            if got != want:
+                wrong.append(f"{code}_{key_kind} -> {got} (want {want})")
+    assert not wrong, wrong
+
+
 # ---------------------------------------------------------------------------
 # A map that dies says so in its exit status                       (165145ac)
 # ---------------------------------------------------------------------------

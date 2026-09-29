@@ -2700,7 +2700,7 @@ SCRIPT_FILES = {
     "il_wpc": "state_maps/il_wpc.py",
     "oh_md": "state_maps/oh_md.py",
     "oh_wpc": "state_maps/oh_wpc.py",
-    "ga_ndfd_fcst": "products/ga_wx_fcst.py",
+    "ga_ndfd_fcst": "state_maps/ga_wx_fcst.py",
     "atl_maps": "engine/atl_weather_maps.py",
     "conus_maps": "engine/weather_maps.py",
     "eu_maps": "engine/eu_weather_maps.py",
