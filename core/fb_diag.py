@@ -24,6 +24,13 @@ private business:
   * recipes.json     — presets and batches, so a batch that misbehaves is visible
   * batch.log        — the scheduled-run log, if there is one
   * jobs/*.log       — the job logs the caller passed in
+  * app-log/         — the app's own log (fb_watchdog), this launch and the
+                      five before it: what it printed, Qt's and the web
+                      engine's messages, and the faulthandler dump a crash
+                      below Python leaves. The only record of a launch that
+                      died on the loading screen.
+  * crash-reports/   — fb_lastrun's reports on launches that died while
+                      starting or ended without closing
 
 WHAT NEVER GOES IN. Credentials. settings.json holds an EUMETSAT consumer
 key/secret and an Anthropic API key in plain text; those are redacted to
@@ -70,6 +77,17 @@ try:
     import fb_errlog
 except ImportError:                                    # noqa: BLE001
     fb_errlog = None
+
+try:
+    import fb_lastrun
+except ImportError:                                    # noqa: BLE001
+    fb_lastrun = None
+
+# How much of each app log goes in. A crash is at the end; a whole 50 MB log
+# is not something anyone mails.
+APP_LOG_TAIL_BYTES = 2 * 1024 * 1024
+APP_LOG_GENERATIONS = 5
+CRASH_REPORTS = 5
 
 
 # Anything whose key matches is replaced with a length note. Broad on purpose:
@@ -126,9 +144,21 @@ def _qt_version():
         return "not importable"
 
 
-def _module_versions():
+def _module_versions(import_modules=True):
+    """One line per library. import_modules=False reads the installed
+    package's metadata instead of importing it: the loading screen's report
+    button uses that, because the import that crashed the last launch would
+    crash this one too."""
     out = []
     for name in _VERSION_PROBES:
+        if not import_modules and name not in sys.modules:
+            try:
+                from importlib import metadata
+                ver = metadata.version(name.split(".")[0]) + " (not imported)"
+            except Exception as e:                     # noqa: BLE001
+                ver = f"NOT FOUND ({type(e).__name__})"
+            out.append(f"  {name:<16} {ver}")
+            continue
         try:
             mod = __import__(name, fromlist=["__version__"])
             ver = getattr(mod, "__version__", None) or \
@@ -137,6 +167,32 @@ def _module_versions():
             ver = f"NOT AVAILABLE ({type(e).__name__})"
         out.append(f"  {name:<16} {ver}")
     return "\n".join(out)
+
+
+def _machine():
+    """fb_lastrun's facts: the processor (and whether an x64 build is being
+    emulated on it), memory, graphics, Smart App Control."""
+    if fb_lastrun is None:
+        return "  fb_lastrun not importable"
+    try:
+        return "\n".join(f"  {k:<14} {v}" for k, v in fb_lastrun.facts())
+    except Exception as e:                             # noqa: BLE001
+        return f"  could not read: {e}"
+
+
+def _tail(path, max_bytes=APP_LOG_TAIL_BYTES):
+    """The end of a text file, scrubbed of anything credential-shaped: the
+    app log is everything the process printed, which the journal's
+    scrub-on-the-way-in never saw."""
+    with open(path, "rb") as fh:
+        fh.seek(0, 2)
+        size = fh.tell()
+        fh.seek(max(0, size - max_bytes))
+        text = fh.read().decode("utf-8", "replace")
+    if size > max_bytes:
+        text = f"[... the first {size - max_bytes} bytes are left out ...]\n" \
+            + text.split("\n", 1)[-1]
+    return fb_errlog.scrub(text) if fb_errlog is not None else text
 
 
 def _read_settings():
@@ -149,7 +205,7 @@ def _read_settings():
         return {}
 
 
-def build_report(extra=None):
+def build_report(extra=None, import_modules=True):
     """The human-readable half of the bundle."""
     settings = _read_settings()
     configured = "\n".join(
@@ -171,13 +227,17 @@ def build_report(extra=None):
         f"  capabilities   {fb_platform.summary() if fb_platform else 'fb_platform not importable'}",
         f"  config dir     {fb_recipes.config_dir()}",
         "",
+        "This computer",
+        "-" * 60,
+        _machine(),
+        "",
         "Optional features configured  (presence only — no values)",
         "-" * 60,
         configured,
         "",
         "Library versions",
         "-" * 60,
-        _module_versions(),
+        _module_versions(import_modules),
         "",
         "What has gone wrong  (the full journal is errors.log)",
         "-" * 60,
@@ -192,18 +252,21 @@ def build_report(extra=None):
               "  recipes.json   saved presets and scheduled batches",
               "  batch.log      scheduled-run log, if any",
               "  jobs/          logs of the jobs open in the app when this was made",
+              "  app-log/       the app's own log, this launch and the ones before",
+              "  crash-reports/ launches that died while starting, or ended",
+              "                 without closing",
               "",
               "Nothing here was uploaded anywhere. Check it over before sending it on.",
               ""]
     return "\n".join(lines)
 
 
-def write_bundle(dest_zip, job_logs=None, extra=None):
+def write_bundle(dest_zip, job_logs=None, extra=None, import_modules=True):
     """Write the diagnostics zip to `dest_zip`. Returns the path.
 
     `job_logs` is [(title, text)] straight from the job cards -- the app has
     them in memory, and they are the part of a bug report that actually says
-    what went wrong.
+    what went wrong. `import_modules` is build_report's.
 
     Individual pieces are best-effort: a missing recipes.json or an unreadable
     settings.json costs that one entry, never the bundle. A report that
@@ -213,7 +276,8 @@ def write_bundle(dest_zip, job_logs=None, extra=None):
     cfg = fb_recipes.config_dir()
 
     with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("report.txt", build_report(extra=extra))
+        zf.writestr("report.txt", build_report(
+            extra=extra, import_modules=import_modules))
 
         # THE JOURNAL, and it goes in FIRST after the report because it is
         # what the bundle is for now. Both shapes: the readable one for
@@ -256,6 +320,31 @@ def write_bundle(dest_zip, job_logs=None, extra=None):
                     zf.write(src, name)
         except Exception as e:                            # noqa: BLE001
             zf.writestr("llama-server.log.error.txt", f"could not read: {e}")
+
+        # The app's own log and the launch reports: a crash below Python, and
+        # a launch that never got its window up, are only ever in these.
+        log = os.path.join(cfg, "logs", "frostbyte.log")
+        for n in range(APP_LOG_GENERATIONS + 1):
+            src = log if n == 0 else f"{log}.{n}"
+            name = "app-log/" + os.path.basename(src)
+            try:
+                if os.path.exists(src):
+                    zf.writestr(name, _tail(src))
+            except Exception as e:                     # noqa: BLE001
+                zf.writestr(f"{name}.error.txt", f"could not read: {e}")
+        if fb_lastrun is not None:
+            try:
+                for src in fb_lastrun.reports()[:CRASH_REPORTS]:
+                    zf.write(src, "crash-reports/" + os.path.basename(src))
+            except Exception as e:                     # noqa: BLE001
+                zf.writestr("crash-reports.error.txt", f"could not read: {e}")
+        for name in ("launch_state.json", "gpu_probe.json"):
+            path = os.path.join(cfg, name)
+            try:
+                if os.path.exists(path):
+                    zf.write(path, name)
+            except OSError as e:
+                zf.writestr(f"{name}.error.txt", f"could not read: {e}")
 
         seen = {}
         for title, text in job_logs:

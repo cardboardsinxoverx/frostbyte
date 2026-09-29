@@ -592,6 +592,17 @@ class BootWindow(QWidget):
         return self._bar.value() / float(self._BAR_MAX)
 
 
+def _lastrun(name, *args):
+    """Tell fb_lastrun (the record the NEXT launch reads to learn how far this
+    one got). Looked up, not imported: this module stays import-light."""
+    mod = sys.modules.get("fb_lastrun")
+    if mod is not None:
+        try:
+            getattr(mod, name)(*args)
+        except Exception:
+            pass
+
+
 class Boot:
     """The boot sequence's handle: a window, a bar, and a budget.
 
@@ -619,7 +630,7 @@ class Boot:
         self._waited = False
         self._lo = self._hi = 0.0    # its share of the bar
         self._progress = None        # a counted stage's own 0..1, if pushed
-        self._open("startup", waiting=False)
+        self._open("startup", waiting=False, text="Starting")
 
     # -- the plan -------------------------------------------------------------
     def _close(self):
@@ -632,9 +643,11 @@ class Boot:
             self._key = None
             self._set(self._hi)
 
-    def _open(self, key, waiting):
+    def _open(self, key, waiting, text=None):
         """Start stage `key` and give it its share of what is left of the bar:
-        its own expected seconds against those of every stage still to come."""
+        its own expected seconds against those of every stage still to come.
+        Also where a launch that dies from here on says how far it got."""
+        _lastrun("stage", key, text)
         self._close()
         self._key, self._t, self._waited = key, time.monotonic(), waiting
         self._seen.add(key)
@@ -673,7 +686,7 @@ class Boot:
         key = key or text
         try:
             if key != self._key:
-                self._open(key, waiting=False)
+                self._open(key, waiting=False, text=text)
             self.win.set_stage(text, detail)
             self._pump()
         except Exception:
@@ -724,7 +737,7 @@ class Boot:
             return False
 
         self._progress = None
-        self._open(key, waiting=True)
+        self._open(key, waiting=True, text=text)
         try:
             self.win.set_stage(text, detail)
             self._pump()
@@ -820,6 +833,7 @@ class Boot:
             except Exception:
                 pass
         if getattr(self.win, "cancelled", False) or signalled:
+            _lastrun("closed", "cancelled")
             # SystemExit unwinds cleanly from wherever the boot happens to be,
             # including out of a module-level import in frostbyte_gui.
             sys.exit(0)

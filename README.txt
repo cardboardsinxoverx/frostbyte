@@ -286,6 +286,16 @@ docs/userguide/frostbyte_userguide.pdf.
 7. TROUBLESHOOTING
 -------------------------------------------------------------------------------
 
+  FrostByte closes while the loading screen is up
+      - Start it again. The next launch notices, says where the last one
+        stopped, and offers "Save a Diagnostics File..." before it gets that
+        far itself. Send that zip with your report: it holds how far the
+        launch got, this computer's processor, memory and graphics, what
+        Windows recorded about the crash, and the app's own log.
+      - The same files are on disk if the box never appears:
+            Windows : %APPDATA%\frostbyte\logs and ...\frostbyte\crash-reports
+            Linux   : ~/.config/frostbyte/logs and .../frostbyte/crash-reports
+
   A render fails or times out
       - Confirm you are online. Try the product again in a few minutes; the
         upstream data server may have been busy or briefly offline.

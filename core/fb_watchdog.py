@@ -173,15 +173,20 @@ def log_path():
     return _LOG_PATH
 
 
+def log_file():
+    """Where open_log() writes -- and so where the LAST launch wrote, until
+    open_log() rotates it to .1."""
+    return os.path.join(_config_dir(), "logs", "frostbyte.log")
+
+
 def open_log():
     """Open (and rotate) this run's log. Idempotent; returns the path or ""."""
     global _LOG_FP, _LOG_PATH
     if _LOG_FP is not None:
         return _LOG_PATH
     try:
-        d = os.path.join(_config_dir(), "logs")
-        os.makedirs(d, exist_ok=True)
-        path = os.path.join(d, "frostbyte.log")
+        path = log_file()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         if _header_only(path):
             # Nothing but a previous launch's header: reuse the file rather
             # than spend a generation on it.
@@ -409,6 +414,12 @@ def _die(why):
     children, so a forced exit never strands the QtWebEngine renderers or a
     half-finished fb_globe_overlays run."""
     _note("%s — dumping stacks and exiting now" % why)
+    lastrun = sys.modules.get("fb_lastrun")
+    if lastrun is not None:
+        try:
+            lastrun.forced(why)
+        except Exception:
+            pass
     dump_stacks("forced exit: %s" % why)
     try:
         if _LOG_FP is not None:
@@ -648,11 +659,25 @@ def install_signals(app, grace=8.0):
 
 
 def install_early():
-    """stdio + faulthandler, before anything else has printed a word."""
+    """stdio + faulthandler, before anything else has printed a word.
+
+    First of all, fb_lastrun reads the LAST launch's record: a launch that
+    died on the loading screen gets its report written from this log while
+    the log is still frostbyte.log, before open_log() rotates it away."""
+    try:
+        import fb_lastrun
+        fb_lastrun.begin(log_file())
+    except Exception:
+        fb_lastrun = None
     open_log()
     if capture_stdio():
         # Only a captured log is where the output goes; a terminal run's log
         # holds a header and the odd note.
         _start_log_cap()
     install_faulthandler()
+    if fb_lastrun is not None:
+        try:
+            fb_lastrun.announce()           # this machine, atop the log
+        except Exception:
+            pass
     return _LOG_PATH

@@ -97,9 +97,15 @@ run it sleeps through is skipped, not deferred.
 ## Reporting a problem
 
 **Settings → System → Export diagnostics** collects your version, this machine's
-setup, and the logs of the jobs open in the app into one zip. API keys are
-replaced with a note that a key was present. Nothing is uploaded — you choose
-where the file goes and who sees it.
+setup, the app's own log, and the logs of the jobs open in the app into one
+zip. API keys are replaced with a note that a key was present. Nothing is
+uploaded — you choose where the file goes and who sees it.
+
+If FrostByte closes while its loading screen is up, start it again: the next
+launch says where the last one stopped and offers **Save a Diagnostics File…**
+before it gets that far. The same files are in `%APPDATA%\frostbyte\logs` and
+`%APPDATA%\frostbyte\crash-reports` (Linux: `~/.config/frostbyte/…`) if the
+box never appears.
 
 ## Known issues (beta)
 

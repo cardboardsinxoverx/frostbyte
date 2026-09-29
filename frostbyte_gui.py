@@ -31,13 +31,6 @@ import fb_sources as _fb_sources
 _fb_sources.install()
 import fb_paths
 
-# The header module, for MIN_SUFFIX / twin_path (see look_path). Importing it
-# also installs its dual save, which belongs in the ENGINE children and not
-# here: the launcher's own figures are views, and 💾 Save re-renders at full
-# size in a lane whose child picks the setting up from the environment.
-import fb_banner
-fb_banner.set_both_looks(False)
-
 # Crash log, on-demand stack dumps, and a Ctrl-C that ends the app. FIRST,
 # ahead of every other import: a relaunched instance has no terminal to print
 # to (fb_relaunch detaches it), so until this runs every warning and traceback
@@ -81,6 +74,15 @@ if __name__ == "__main__":
         _fb_memwatch.pin_mmap_threshold()
     except Exception as _mm_err:
         print(f"[FrostByte] malloc tuning skipped: {_mm_err}", file=_sys.stderr)
+
+# The header module, for MIN_SUFFIX / twin_path (see look_path). Importing it
+# also installs its dual save, which belongs in the ENGINE children and not
+# here: the launcher's own figures are views, and 💾 Save re-renders at full
+# size in a lane whose child picks the setting up from the environment.
+# Below the crash log on purpose: it is the first import of numpy and
+# matplotlib, and a DLL that dies loading must leave a trace in the log.
+import fb_banner
+fb_banner.set_both_looks(False)
 
 # Data-only NWS CLI site catalog (state -> climate-report stations). Guarded:
 # a missing catalog only degrades the climate-report pickers, never the GUI.
@@ -498,6 +500,15 @@ if __name__ == "__main__":
         _BOOT = fb_splash.begin(sys.argv)
     except Exception as _boot_err:
         print(f"[FrostByte] boot window unavailable: {_boot_err}", file=sys.stderr)
+    # The last launch died on this screen? Say so now, before this one gets
+    # as far, and let the person save the report (fb_lastrun).
+    if _BOOT is not None:
+        try:
+            import fb_lastrun
+            fb_lastrun.offer(_BOOT.win)
+        except Exception as _lr_err:                          # noqa: BLE001
+            print(f"[FrostByte] last-launch report skipped: {_lr_err}",
+                  file=sys.stderr)
 
 
 def _boot_step(key, text, detail=None):
@@ -47124,6 +47135,17 @@ def _queue_restart(cmd):
     _PENDING_RESTART = list(cmd) if cmd else None
 
 
+def _lastrun_mark(what):
+    """fb_lastrun.up() / .closed(): how far this launch got, for the next one
+    to read. Never allowed to matter to this one."""
+    mod = sys.modules.get("fb_lastrun")
+    if mod is not None:
+        try:
+            getattr(mod, what)()
+        except Exception:                                 # noqa: BLE001
+            pass
+
+
 def _run_queued_restart():
     """Start the queued relaunch, if the user asked for one. Called once, from
     the bottom of __main__, and deliberately last: anything that raises here
@@ -47228,8 +47250,10 @@ if __name__ == "__main__":
         win.hide()
         win.show()
         _BOOT.finish()
+        _lastrun_mark("up")
     else:
         win.show()
+        _lastrun_mark("up")
         # The cold start with no boot window never runs prewarm_imagery, which
         # is where the tropical auto-build and the Tropical tab's globe are
         # normally kicked off. Start both here too, so a broken fb_splash
@@ -47321,4 +47345,6 @@ if __name__ == "__main__":
     # killed by closeEvent — the one safe moment to hand the machine to the
     # next FrostByte. No-op unless the Restart button queued one.
     _run_queued_restart()
+    # Last: a crash anywhere in the teardown above still reads as one.
+    _lastrun_mark("closed")
     sys.exit(_rc)
