@@ -140,17 +140,27 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #                          "mslp" too and did not change, so it keeps its mark
 #              2026-09-27b the surface chart doubles that: twice the
 #                          thickness chart's barbs (surface_barb_skip)
+#              2026-09-29  the key under every surface plate names every
+#                          layer on it -- H/L, isotherms, barbs -- not the
+#                          isobars alone (weather_maps.surface_layer_keys).
+#                          The round polar discs, ecmwf_od and deepmind_fgn
+#                          answer to "mslp" and were not touched, so they are
+#                          held at the mark they had
 #
 # A "script:subcommand" entry is ONE engine's chart and wins over the bare
 # subcommand for that engine. The bare word is every engine that answers to
 # it -- twelve of them answer to "mslp" -- and bumping it for a change to one
 # retires the other eleven's frames, which are already right, at up to an
 # hour and a half of rendering a fan.
-CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-27b",
+CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-29",
                "anomaly_maps.py:mslp": "2026-09-24m",
+               "arctic_polar.py:mslp": "2026-09-27b",
+               "antarctica_polar.py:mslp": "2026-09-27b",
+               "ecmwf_od.py:mslp": "2026-09-27b",
+               "deepmind_fgn.py:mslp": "2026-09-27b",
                "tempgrad": "2026-09-24m", "surfrh": "2026-09-24m",
                "surfdew": "2026-09-24m", "apptemp": "2026-09-24m",
-               "forecast_maps.py:mslp": "2026-09-27b",
+               "forecast_maps.py:mslp": "2026-09-29",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19",
                "wind300": "2026-09-27b", "wind200": "2026-09-27b",

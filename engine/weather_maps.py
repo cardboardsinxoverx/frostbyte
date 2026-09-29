@@ -3172,6 +3172,124 @@ def load_front_icons(icon_dir=ICON_DIR):
             logging.warning(f"Front legend icon not found ({path}): {e}")
             icons[key] = None
     return icons
+
+
+# --- The surface plate's layer keys ---------------------------------------
+# Every surface MSLP plate draws the same four layers -- isobars, the H/L
+# stamps, the isotherms hued off the fill's own ramp, and the 10 m barbs --
+# and the key under the map named one of them (Evan, 2026-09-29, at a GFS
+# F267 frame whose key read "MSLP (mb)" and nothing else: "figured we could
+# add more to the legend"). A barb, a hued isotherm and a pair of letters are
+# not swatches a Line2D handle can draw, so each is a KeyGlyph: a label on a
+# Line2D whose swatch HandlerKeyGlyph draws the way the map draws the layer.
+#
+# The handler is registered by CLASS in matplotlib's default map (below), so
+# any legend handed one draws it: draw_key_band needs no handler_map, and a
+# caller passing its own (the analysis plate's front icons) loses nothing.
+import matplotlib.lines as _key_lines
+from matplotlib.collections import LineCollection as _KeyLineCollection
+from matplotlib.legend import Legend as _KeyLegend
+from matplotlib.quiver import Barbs as _KeyBarbs
+from matplotlib.text import Text as _KeyText
+
+ISOBAR_KEY_LW, ISOBAR_KEY_CASING = 2.4, 4.5     # the key's isobar swatch
+ISOTHERM_KEY_LW, ISOTHERM_KEY_HALO = 3.2, 5.0   # ...and its isotherm
+KEY_BARB_KT = 25        # the key's sample barb: two feathers and a half
+
+
+class KeyGlyph(_key_lines.Line2D):
+    """A legend handle whose swatch HandlerKeyGlyph draws. `kind` is
+    'centers' (a blue H beside a red L), 'isotherm' (a line hued along a
+    fill's own ramp, in the white halo the map's isotherms wear) or 'barb'
+    (a real barb, hemisphere-flipped with `flip`)."""
+
+    def __init__(self, kind, label, cmap=None, norm=None, flip=False):
+        super().__init__([], [], label=label)
+        self.kind, self.cmap, self.norm, self.flip = kind, cmap, norm, flip
+
+
+class HandlerKeyGlyph(HandlerBase):
+    """Draws a KeyGlyph's swatch in its handle box."""
+
+    def create_artists(self, legend, orig_handle, xdescent, ydescent, width,
+                       height, fontsize, trans):
+        x0, ym = -xdescent, -ydescent + height / 2.0
+        kind = orig_handle.kind
+        if kind == 'centers':
+            # The stamps' own colors and black rim (fb_pressure_centers).
+            return [_KeyText(x0 + f * width, ym, k, color=_fb_hl.HL_COLORS[k],
+                             fontsize=1.2 * fontsize, fontweight='bold',
+                             ha='center', va='center', transform=trans,
+                             path_effects=[pe.withStroke(linewidth=2.4,
+                                                         foreground='black'),
+                                           pe.Normal()])
+                    for f, k in ((0.27, 'H'), (0.73, 'L'))]
+        if kind == 'isotherm':
+            # One line walking the fill's ramp end to end, over one white
+            # halo: an isotherm wears its own value's color, so the swatch
+            # says "read the line against the colorbar", not one hue of it.
+            cmap = orig_handle.cmap or get_ga_temp_cmap()
+            norm = orig_handle.norm or mcolors.Normalize(vmin=-40.0, vmax=120.0)
+            n = 24
+            xs = np.linspace(x0, x0 + width, n + 1)
+            lo, hi = float(norm.vmin), float(norm.vmax)
+            vals = lo + (hi - lo) * np.linspace(0.12, 0.92, n)
+            halo = _key_lines.Line2D([x0, x0 + width], [ym, ym], color='white',
+                                     linewidth=ISOTHERM_KEY_HALO,
+                                     solid_capstyle='butt', transform=trans)
+            ramp = _KeyLineCollection(
+                [[(xs[i], ym), (xs[i + 1], ym)] for i in range(n)],
+                colors=cmap(norm(vals)), linewidths=ISOTHERM_KEY_LW,
+                capstyle='butt', transform=trans)
+            return [halo, ramp]
+        if kind == 'barb':
+            # A matplotlib barb in the box, staff running upwind from its
+            # station at the right: the map's length, weight and rim. Barbs
+            # reads ax.transData for a default transform even when handed
+            # one, so it gets a stand-in that only carries that.
+            class _Ax:
+                transData = trans
+            b = _KeyBarbs(_Ax, [x0 + 0.96 * width], [ym], [KEY_BARB_KT], [0.0],
+                          transform=trans, pivot='tip', length=BARB_LEN * 1.25,
+                          linewidth=BARB_LW, color='black',
+                          flip_barb=bool(orig_handle.flip))
+            barb_style(b, 'black')
+            return [b]
+        return []
+
+
+_KeyLegend.update_default_handler_map({KeyGlyph: HandlerKeyGlyph()})
+
+
+def isobar_key(step=None):
+    """The house isobar swatch (black on a white casing, as draw_isobars),
+    labelled with the interval the chart contours at when it is given."""
+    return _key_lines.Line2D(
+        [], [], color='black', linewidth=ISOBAR_KEY_LW,
+        label=f'MSLP Isobars ({step:g} mb)' if step else 'MSLP (mb)',
+        path_effects=[pe.Stroke(linewidth=ISOBAR_KEY_CASING, foreground='white'),
+                      pe.Normal()])
+
+
+def surface_layer_keys(fill=None, *, centers=True, isotherms=True, barbs=True,
+                       flip_barb=False):
+    """Key entries for the layers a surface MSLP plate draws besides its
+    isobars: the H/L stamps, the isotherms and the 10 m barbs, in that order
+    (pressure, temperature, wind). `fill` is the temperature contourf the
+    isotherms were hued from: its cmap and norm are read off it, so the swatch
+    walks the same ramp as the colorbar on every domain (the polar plates run
+    -90..70 F, the rest -40..120). Pass False for a layer the chart did not
+    draw; `flip_barb` for a Southern Hemisphere plate."""
+    keys = []
+    if centers:
+        keys.append(KeyGlyph('centers', 'H / L Centers (mb)'))
+    if isotherms:
+        keys.append(KeyGlyph('isotherm', 'Isotherms (5 °F)',
+                             cmap=getattr(fill, 'cmap', None),
+                             norm=getattr(fill, 'norm', None)))
+    if barbs:
+        keys.append(KeyGlyph('barb', '10 m Wind (kt)', flip=flip_barb))
+    return keys
 # ====================================================================
 
 # Physics Constants
@@ -15451,7 +15569,9 @@ def generate_mslp_temp_map():
 
     # Room under the map for the surface key (see key_plate): a band between the
     # longitude labels and the colorbar. Bought from the canvas, not from the map.
-    _fig_size, _map_rect = key_plate(EXTENT)
+    # Two rows of key: the four layers and four fronts are eight entries
+    # before a single class of obs is listed (see surface_layer_keys).
+    _fig_size, _map_rect = key_plate(EXTENT, rows=2)
     fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
     ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
@@ -15565,9 +15685,6 @@ def generate_mslp_temp_map():
         stamp_temperatures(ax, grid_x, grid_y, g_temp, **_ink)
 
     # --- CUSTOM LEGEND ---
-    isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
-                                path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
-
     # Black line casing + normal colored symbols for the legend keys (the map's
     # multi-pass symbol halo can't be reproduced in a single legend line).
     cold_front_line = mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[pe.Stroke(linewidth=5.0, foreground='black'), ColdFront(size=6, spacing=1.0)])
@@ -15593,7 +15710,11 @@ def generate_mslp_temp_map():
         else:
             front_handles.append(fallback)
 
-    legend_elements = [isobar_line] + front_handles
+    legend_elements = ([isobar_key(2)] if g_p is not None else []) \
+        + surface_layer_keys(cf_temp, centers=g_p is not None,
+                             isotherms=g_temp is not None,
+                             barbs=g_u is not None and g_v is not None) \
+        + front_handles
     if n_buoys:
         legend_elements.append(
             mlines.Line2D([], [], linestyle='none', marker='o', markersize=6,
@@ -15618,7 +15739,7 @@ def generate_mslp_temp_map():
     # The key goes in the band under the map — after the header, which is the
     # last thing that can move the map's bottom edge.
     draw_key_band(fig, ax, legend_elements, "Surface Analysis",
-                  handler_map=front_handler_map)
+                  handler_map=front_handler_map, rows=2)
 
     add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (°F)')
     

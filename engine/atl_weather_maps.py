@@ -1293,11 +1293,14 @@ def run_mslp():
         except Exception as _me:
             logging.error(f"METAR station models skipped: {_me}")
     # --- Legend (isobars + tropical wave) ---
-    isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
-                                path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
+    # The house isobar swatch at this chart's interval, then every other
+    # layer the map carries (wm.surface_layer_keys).
+    isobar_line = wm.isobar_key(4)
     tw_line = mlines.Line2D([], [], color='#FFC400', linewidth=3.0, label='Tropical Wave',
                             path_effects=[pe.Stroke(linewidth=5.0, foreground='black'), pe.Normal()])
-    surf_handles = [isobar_line, tw_line]
+    surf_handles = [isobar_line, tw_line] + wm.surface_layer_keys(
+        cf_temp, centers=g_p is not None, isotherms=g_temp is not None,
+        barbs=g_u is not None and g_v is not None)
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
 

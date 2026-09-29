@@ -1099,8 +1099,10 @@ def run_mslp():
 
     # Band under the map for the surface key (wm.key_plate) -- the strip the
     # CONUS plate reserves, so every basin reads the same way.
+    # Two rows of key: the layers, the plateau surface P, the SYNOP count
+    # and the ITCZ are seven entries on a busy day.
     _fig_size, _map_rect = wm.key_plate(ANT_EXTENT, rect=(0.085, 0.16, 0.855, 0.75),
-                                        figsize=(18.0, 11.0))
+                                        figsize=(18.0, 11.0), rows=2)
     fig = plt.figure(figsize=_fig_size, facecolor=wm.FIG_BG_COLOR)
     ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(ANT_EXTENT, crs=ccrs.PlateCarree())
@@ -1282,7 +1284,9 @@ def run_mslp():
     isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8,
                                 label=('MSLP (mb, obs-nudged)' if nudged else 'MSLP (mb)'),
                                 path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    surf_handles = [isobar_line]
+    surf_handles = [isobar_line] + wm.surface_layer_keys(
+        cf_temp, centers=g_p is not None, isotherms=g_temp is not None,
+        barbs=g_u is not None and g_v is not None, flip_barb=True)
     if drew_sp:
         surf_handles.insert(1, mlines.Line2D([], [], color='#8fb8e8', lw=1.2,
                                              label='surface P (plateau, hPa)'))
@@ -1323,7 +1327,8 @@ def run_mslp():
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
     # The key goes in the band under the map -- after the header, which is
     # the last thing that can move the map's bottom edge.
-    wm.draw_key_band(fig, ax, surf_handles, "Surface Analysis", fontsize=10)
+    wm.draw_key_band(fig, ax, surf_handles, "Surface Analysis", fontsize=10,
+                     rows=2)
 
     wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (\u00b0F)')
 

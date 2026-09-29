@@ -3733,8 +3733,11 @@ def run_mslp():
     run_date = VALID_DT or datetime.now(timezone.utc)
 
     # Room under the map for the surface key, same band the analysis plate
-    # reserves (wm.key_plate) — the two products are read side by side.
-    fig_size, map_rect = wm.key_plate(extent, rect=(0.085, 0.16, 0.855, 0.75))
+    # reserves (wm.key_plate) — the two products are read side by side. Four
+    # layer entries fill one row; the synthetic fronts' four more take a second.
+    _key_rows = 2 if DRAW_FRONTS else 1
+    fig_size, map_rect = wm.key_plate(extent, rect=(0.085, 0.16, 0.855, 0.75),
+                                      rows=_key_rows)
     fig = plt.figure(figsize=fig_size, facecolor=wm.FIG_BG_COLOR)
     ax = fig.add_axes(map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(extent, crs=ccrs.PlateCarree())
@@ -3819,9 +3822,10 @@ def run_mslp():
                          f"stamped instead.")
         wm.stamp_temperatures(ax, grid_x, grid_y, g_temp, extent=extent, **_ink)
 
-    isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
-                                path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
-    handles = [isobar_line] if g_p is not None else []
+    # Every layer on the map gets its entry, not only the isobars: the H/L
+    # stamps, the isotherms hued off this fill, the barbs (wm.KeyGlyph).
+    handles = ([wm.isobar_key(4)] if g_p is not None else []) \
+        + wm.surface_layer_keys(cf_temp, centers=g_p is not None)
     if fronts:
         FRONT_LEGEND = {'cold': ('blue', 'Cold Front (synth)'),
                         'warm': ('red', 'Warm Front (synth)'),
@@ -3850,7 +3854,8 @@ def run_mslp():
 
     # The key goes in the band under the map \u2014 after the header, which is the
     # last thing that can move the map's bottom edge.
-    wm.draw_key_band(fig, ax, handles, "Surface Forecast", fontsize=10)
+    wm.draw_key_band(fig, ax, handles, "Surface Forecast", fontsize=10,
+                     rows=_key_rows)
 
     wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (\u00b0F)')
 

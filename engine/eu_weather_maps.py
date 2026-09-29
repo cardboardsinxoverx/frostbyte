@@ -1057,9 +1057,12 @@ def run_mslp():
         except Exception as _me:
             logging.error(f"METAR station models skipped: {_me}")
     # --- Legend (isobars; no US fronts) ---
-    isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
-                                path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
-    surf_handles = [isobar_line]
+    # The house isobar swatch at this chart's interval, then every other
+    # layer the map carries (wm.surface_layer_keys).
+    isobar_line = wm.isobar_key(4)
+    surf_handles = [isobar_line] + wm.surface_layer_keys(
+        cf_temp, centers=g_p is not None, isotherms=g_temp is not None,
+        barbs=g_u is not None and g_v is not None)
 
     # Gridded temperature values over the fill, opt-in (--temp-stamps / the
     # GUI's Temps switch). LAST of the in-map furniture, and that is the whole
