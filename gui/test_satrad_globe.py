@@ -46,7 +46,7 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest import mock
 
 # Qt first, at module scope, exactly as test_globe_overlays does it: the
@@ -134,9 +134,11 @@ class _FakeSM:
     _STAR_DIRS = {"goes-19": "GOES19"}
     _STAR_DOMAIN = [-110.0, -70.0, 20.0, 50.0]
 
-    # the published full-disk slots, newest first -- what the loop pins to
-    _SLOTS = [20260906120000, 20260906115000, 20260906114000,
-              20260906113000]
+    # the published full-disk slots, newest first -- what the loop pins to:
+    # a day of ten-minute scans back from noon, with ONE hole at 11:20, the
+    # way CIRA's lists really run (a bucket the loop has to step past)
+    _SLOTS = [int((datetime(2026, 9, 6, 12, 0) - timedelta(minutes=10 * i))
+                  .strftime("%Y%m%d%H%M%S")) for i in range(144) if i != 4]
 
     def __init__(self):
         self.slider_calls = []
@@ -403,21 +405,154 @@ def test_a_long_loop_builds_in_installments(sm, anchored, tmp_path):
 def test_the_frame_interval_spaces_the_buckets(sm, anchored, tmp_path):
     """NEXLAB's 2n: every second scan. The pinned slots step by two
     buckets, and the bucket files keep their TRUE stamps, so an All loop
-    and a 2n loop share every frame they have in common."""
-    GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=3,
-                 frame_cache=str(tmp_path), frame_stride=2)
-    # the SLIDER bird pins 11:40; the 11:20 bucket has no published slot
-    # in the fake's list, so the Meteosat alone carries that frame --
-    # exactly the absent-half rule the docstring promises
-    pinned = [c[3] for c in sm.slider_calls if c[3] is not None]
-    assert pinned == [20260906114000], \
-        f"the stride did not space the buckets: {pinned}"
-    assert sorted(t.minute for t in sm.frame_asks) == [20, 40], \
+    and a 2n loop share every frame they have in common.
+
+    ...and a bucket a painting bird has no scan in is STEPPED PAST, never
+    built half-empty. 11:20 is the fake list's hole: that frame used to be
+    built with the Meteosat alone carrying it, which on the page was
+    GOES-19's share holding still while Europe moved (Evan, 2026-09-29,
+    choosing between this and a dimmed share: drop the bucket). The loop
+    keeps its length by reaching one step further back, to 11:00."""
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=3,
+                       frame_cache=str(tmp_path), frame_stride=2)
+    pinned = sorted(c[3] for c in sm.slider_calls if c[3] is not None)
+    assert pinned == [20260906110000, 20260906114000], \
+        f"the stride did not space the buckets past the hole: {pinned}"
+    assert sorted(t.minute for t in sm.frame_asks) == [0, 40], \
         "the Meteosat frames were not floored to the strided buckets"
     names = sorted(f for f in os.listdir(str(tmp_path))
                    if f.startswith("sat_img_"))
-    assert names == ["sat_img_202609061120.json",
+    assert names == ["sat_img_202609061100.json",
                      "sat_img_202609061140.json"], names
+    assert out["loop"]["buckets"] == ["202609061100", "202609061140"]
+
+
+def test_a_fifteen_minute_bird_in_view_steps_the_loop_by_thirty(
+        sm, anchored, tmp_path, monkeypatch):
+    """ONE CLOCK PER LOOP (Evan, 2026-09-29: "some clouds move smoother
+    than others"). Meteosat-9 scans every 15 minutes; on the ten-minute
+    clock its share held one bucket in three while every other share
+    moved. With such a bird painting the view the loop steps on 30 -- a
+    tick every painting bird has a scan of its own on -- and a view that
+    bird does not paint keeps the ten-minute loop."""
+    monkeypatch.setattr(sm, "_EUMETVIEW_LAYERS", {
+        "meteosat-0deg": ("msg:rgb", "", "MSG", "", 15)})
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=4,
+                       frame_cache=str(tmp_path))
+    assert out["loop"]["clock"] == 30
+    assert out["loop"]["buckets"] == ["202609061030", "202609061100",
+                                      "202609061130"]
+    assert {t.minute for t in sm.frame_asks} <= {0, 30}, \
+        "the Meteosat was asked for a minute it never scans"
+    # GOES-19's ground alone: the Meteosat paints none of it
+    usa = [-106.0, -66.0, 23.0, 39.0]
+    out2 = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=4,
+                        focus=usa, frame_cache=str(tmp_path))
+    assert out2["loop"]["clock"] == 10
+    assert out2["loop"]["buckets"] == ["202609061130", "202609061140",
+                                       "202609061150"]
+
+
+def test_a_scan_the_feed_has_not_ingested_holds_its_bucket(
+        sm, anchored, tmp_path, monkeypatch):
+    """The rota builds a bucket minutes after it opens, before most birds
+    have published it, and used to keep whatever was newest -- the share
+    standing still for as long as the frame lived. EUMETView's own
+    capabilities say what it has ingested (sector_map._eumetview_newest):
+    a bucket past that is not built at all, and the loop plays up to it.
+    A frame drawn off the feed's NEWEST scan plays but is provisional --
+    it may have been ingesting -- and is built again once the feed moves
+    on."""
+    newest = {"t": datetime(2026, 9, 6, 11, 30)}
+    monkeypatch.setattr(sm, "_eumetview_newest",
+                        lambda layer, cache_only=False: newest["t"],
+                        raising=False)
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=4,
+                       frame_cache=str(tmp_path))
+    # 11:40 and 11:50 wait on the Meteosat; 11:20 is GOES-19's hole
+    assert out["loop"]["buckets"] == ["202609061100", "202609061110",
+                                      "202609061130"]
+    assert not [t for t in sm.frame_asks if t > newest["t"]], \
+        "a scan the feed does not have was asked for"
+    rec = json.load(open(os.path.join(str(tmp_path),
+                                      "sat_img_202609061130.json")))
+    assert rec["frame"]["scan"]["fresh"] == ["meteosat-0deg"]
+    newest["t"] = datetime(2026, 9, 6, 12, 0)
+    del sm.frame_asks[:]
+    out2 = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=4,
+                        frame_cache=str(tmp_path))
+    assert out2["loop"]["buckets"] == ["202609061130", "202609061140",
+                                       "202609061150"]
+    assert sorted(t.minute for t in sm.frame_asks
+                  if t.hour == 11) == [30, 40, 50], \
+        "the provisional 11:30 was not rebuilt once the feed moved past it"
+
+
+def test_a_share_a_scan_behind_is_held_and_rebuilt(sm, anchored, tmp_path,
+                                                   monkeypatch):
+    """A torn slot walks back a scan (_torn_frame), and the bucket used to
+    keep that bird's previous scan -- its share frozen for a frame. Now
+    the frame records which scan each bird painted, a painting bird short
+    of its own holds the bucket out of the loop, and the next pass builds
+    it again once the slot has healed."""
+    real = sm._slider_warp
+    torn = {"on": True}
+
+    def _warp(sat_id, extent, w, h, max_tiles=12, product="geocolor",
+              ts_override=None, sector="full_disk"):
+        rgba, ts = real(sat_id, extent, w, h, max_tiles=max_tiles,
+                        product=product, ts_override=ts_override,
+                        sector=sector)
+        if torn["on"] and ts_override == 20260906115000:
+            return rgba, "2026-09-06 11:40 UTC"     # the scan before
+        return rgba, ts
+
+    monkeypatch.setattr(sm, "_slider_warp", _warp)
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=3,
+                       frame_cache=str(tmp_path))
+    assert "202609061150" not in out["loop"]["buckets"]
+    assert out["loop"]["buckets"] == ["202609061130", "202609061140"]
+    torn["on"] = False
+    out2 = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=3,
+                        frame_cache=str(tmp_path))
+    assert out2["loop"]["buckets"] == ["202609061140", "202609061150"], \
+        "the healed bucket was not built again"
+
+
+def test_a_frame_built_for_one_view_is_rebuilt_for_the_next(
+        sm, anchored, tmp_path, monkeypatch):
+    """A bucket is built once the birds painting THE VIEW have their scans
+    out; the others ride along with whatever they had, and Meteosat-9 runs
+    over an hour behind the clock. Turn the globe to where that bird paints
+    and those frames are short of its own scan -- however old they are --
+    so each is built again, now that the scan is out, rather than dropped:
+    a loop built over America must not come up empty over the Indian
+    Ocean."""
+    newest = {"t": datetime(2026, 9, 6, 7, 0)}
+    monkeypatch.setattr(sm, "_eumetview_newest",
+                        lambda layer, cache_only=False: newest["t"],
+                        raising=False)
+    real = sm._eumetview_frame
+
+    def _frame(cfg, extent, w, h, when):
+        # the WMS has nothing past what it has ingested
+        return None if when > newest["t"] else real(cfg, extent, w, h, when)
+
+    monkeypatch.setattr(sm, "_eumetview_frame", _frame)
+    usa = [-106.0, -66.0, 23.0, 39.0]
+    kw = dict(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=5,
+              frame_cache=str(tmp_path), frame_stride=6)
+    out = GO.satellite(focus=usa, **kw)
+    hourly = ["202609060800", "202609060900", "202609061000",
+              "202609061100"]
+    assert out["loop"]["buckets"] == hourly
+    newest["t"] = datetime(2026, 9, 6, 12, 0)
+    del sm.frame_asks[:]
+    out2 = GO.satellite(**kw)                 # every bird paints now
+    assert out2["loop"]["buckets"] == hourly, \
+        "frames short of a newly painting bird's scan were dropped"
+    assert sorted(t.hour for t in sm.frame_asks if t.minute == 0) \
+        == [8, 9, 10, 11]
 
 
 def test_the_layers_ship_their_own_colorbars(sm, tmp_path):

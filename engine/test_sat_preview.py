@@ -2104,6 +2104,74 @@ def test_getmap_sends_the_style_it_was_given(monkeypatch):
         assert sent.get("styles") == want_style, sent.get("styles")
 
 
+def test_getmap_never_asks_past_what_eumetview_has_ingested(monkeypatch,
+                                                           tmp_path):
+    """EUMETView matches TIME to the NEAREST scan it has, silently: measured
+    2026-09-29, MTG GeoColour at 12:40 came back byte-identical to 12:30
+    while 12:40 was still being ingested. The disk cache kept that picture
+    under 12:40 for three hours, and the globe loop read it back as the
+    12:40 bucket -- the Meteosat share standing still while the rest of the
+    world moved. The layer's capabilities say what it has: a time past that
+    is never asked, the newest itself is kept only PROVISIONALLY (it may be
+    mid-ingest), and once a later scan exists it is fetched again for good."""
+    import datetime as _dt
+    import io
+    import os
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGBA", (8, 8), (0, 0, 220, 255)).save(buf, "PNG")
+    png = buf.getvalue()
+    newest = {"t": "2026-09-29T12:30:00.000Z"}
+    asked = []
+
+    class _Resp:
+        def __init__(self, text="", content=b"", ctype="text/xml"):
+            self.text, self.content = text, content
+            self.headers = {"Content-Type": ctype}
+
+    def _get(url, **kw):
+        req = (kw.get("params") or {}).get("request")
+        asked.append(req)
+        if req == "GetCapabilities":
+            return _Resp(text='<Dimension name="time" units="ISO8601" '
+                              'nearestValue="1">2024-09-23T00:00:00.000Z/'
+                              '%s/PT10M</Dimension>' % newest["t"])
+        return _Resp(content=png, ctype="image/png")
+
+    class _Sess:
+        get = staticmethod(_get)
+
+    monkeypatch.setattr(sector_map, "_slider_http", lambda: _Sess())
+    monkeypatch.setattr(sector_map, "_SLIDER_DISK_DIR", str(tmp_path))
+    monkeypatch.setattr(sector_map, "_eumetview_newest_memo", {})
+    monkeypatch.setattr(sector_map, "_eumetview_deadline_all", None)
+    layer, box = "mtg_fd:rgb_geocolour", [-20, 20, 10, 50]
+    t1230 = _dt.datetime(2026, 9, 29, 12, 30)
+    assert sector_map._eumetview_newest(layer) == t1230
+
+    def _files():
+        return sorted(os.listdir(os.path.join(str(tmp_path), "eumetview")))
+
+    del asked[:]
+    assert sector_map._eumetview_getmap(
+        layer, box, 8, 8, t1230 + _dt.timedelta(minutes=10)) is None
+    assert asked == [], "a scan the server does not have was asked for"
+    assert sector_map._eumetview_getmap(layer, box, 8, 8, t1230) is not None
+    assert asked == ["GetMap"]
+    assert [f.endswith(".fresh.png") for f in _files()] == [True], \
+        "the newest scan was kept as if it were final"
+    # the feed moves on: the scan that was newest is fetched once more and
+    # kept for good, and after that it is a disk hit
+    newest["t"] = "2026-09-29T12:40:00.000Z"
+    sector_map._eumetview_newest_memo.clear()
+    del asked[:]
+    assert sector_map._eumetview_getmap(layer, box, 8, 8, t1230) is not None
+    assert sector_map._eumetview_getmap(layer, box, 8, 8, t1230) is not None
+    assert asked == ["GetCapabilities", "GetMap"], asked
+    assert sorted(f.endswith(".fresh.png") for f in _files()) == \
+        [False, True]
+
+
 # --- the Sandwich, blended out of two SLIDER pyramids ------------------------
 
 

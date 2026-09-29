@@ -11051,6 +11051,15 @@ class SatRadGlobePanel(QWidget, PopsOut):
         loop = (data.get("sat") or {}).get("loop")
         if not isinstance(loop, dict):
             loop = None
+        # WHICH BUCKETS THE LOOP IS, in the builder's words: it steps on the
+        # clock of the birds in view (30 minutes with Meteosat-9's share on
+        # screen) and steps past a bucket a painting bird has no scan of its
+        # own in, so the tail streamed after the bundle is read off this
+        # list rather than counted back from the anchor in ten-minute steps.
+        lb = loop.get("buckets") if loop else None
+        self._loop_buckets = (
+            ((max(1, int(frames)), max(1, int(stride)), product or ""),
+             [str(b) for b in lb]) if isinstance(lb, list) else None)
         # WHAT THE LAST PASS OF THIS SAME LOOP REPORTED -- the builder's
         # number against the builder's number. It used to be read off
         # `_frames_have`, which the page's own count overwrites: frames now
@@ -11476,6 +11485,14 @@ class SatRadGlobePanel(QWidget, PopsOut):
             (anchor - timedelta(minutes=GO.LOOP_STEP_MIN * stride * i)
              ).strftime("%Y%m%d%H%M")
             for i in order]
+        # ...unless the builder has said which buckets this loop IS (its
+        # clock and the buckets it stepped past; see _fetch_done), which
+        # it has for every loop but the very first ask of a session.
+        told = getattr(self, "_loop_buckets", None)
+        if told and told[0] == (want, stride, self.product_wanted() or ""):
+            lb = told[1]                                # oldest first
+            buckets = (list(reversed(lb)) if everything
+                       else lb[:max(0, len(lb) - GO.FRAME_EMBED_MAX)])
 
         CH = 4
 

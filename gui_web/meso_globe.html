@@ -2862,6 +2862,20 @@
         var key = frameKey(f);
         return !(key.length === anchor.length && key >= anchor);
       });
+      /* THE LOOP IS THE BUCKETS THE BUILDER NAMED. It steps on the clock
+         of the birds in view -- thirty minutes once Meteosat-9's share is
+         on screen -- and steps past a bucket where a bird in view has no
+         scan of its own, so a frame this page is holding from an earlier
+         view can belong to a different loop: kept, it would put a
+         ten-minute frame back between two thirty-minute ones, or a frozen
+         share back in. A bundle that names no list (radar alone, an older
+         builder) merges as it always has. */
+      var named = L.loop && L.loop.buckets;
+      if (named && typeof named.length === "number") {
+        var inLoop = {};
+        for (var n = 0; n < named.length; n++) inLoop[named[n]] = 1;
+        out = out.filter(function (f) { return inLoop[frameKey(f)] === 1; });
+      }
       if (out.length > want - 1) out = out.slice(out.length - (want - 1));
       L.frames = out;
     }

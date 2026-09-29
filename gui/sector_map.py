@@ -7363,6 +7363,83 @@ _PRODUCT_CARD_LABELS = {
 }
 
 
+# WHAT EUMETVIEW HAS ACTUALLY INGESTED, per layer.
+#
+# GeoServer runs these layers with nearestValue on: a TIME it has no scan for
+# is answered with the nearest scan it does have, silently -- no Warning
+# header, same content type. Measured 2026-09-29 at 13:11Z: MTG GeoColour at
+# 12:40 came back byte-identical to 12:30, IODC IR at 12:15 identical to
+# 12:00; one step further on, the server errors. So the first unlanded slot
+# a walk asks for answers with the PREVIOUS scan under the new time, and the
+# disk cache below kept it under that time for three hours -- which the loop
+# then read back as that bucket's sky, the one Meteosat share standing still
+# while the rest of the globe moved.
+#
+# The layer's own capabilities (the per-layer endpoint, ~7 KB, well under a
+# second) name the newest ingested time as the end of its time dimension.
+_EUMETVIEW_NEWEST_TTL_S = 120.0     # a new scan lands every 10-15 minutes
+_EUMETVIEW_NEWEST_FAIL_S = 60.0     # a failed lookup is not retried sooner
+_eumetview_newest_memo = {}         # layer -> (monotonic, datetime or None)
+_eumetview_newest_lock = threading.Lock()
+
+
+def _eumetview_newest(layer, cache_only=False):
+    """The newest time `layer` ("workspace:name", or a (layer, style) pair)
+    has ingested, as naive UTC, or None when it cannot be said -- a failed
+    lookup, a budget too spent to ask, a cache-only pass with nothing
+    remembered. None means "unknown", and every caller treats it as the old
+    behavior rather than as "nothing published"."""
+    import datetime as _dt
+    name = layer[0] if isinstance(layer, tuple) else layer
+    if not name or ":" not in str(name):
+        return None
+    now = time.monotonic()
+    with _eumetview_newest_lock:
+        hit = _eumetview_newest_memo.get(name)
+    if hit is not None:
+        ttl = (_EUMETVIEW_NEWEST_TTL_S if hit[1] is not None
+               else _EUMETVIEW_NEWEST_FAIL_S)
+        if now - hit[0] < ttl or cache_only:
+            return hit[1]
+    if cache_only:
+        return None
+    left = _eumetview_deadline()
+    if left is not None and (left < 3
+                             or time.monotonic() < _eumetview_down_until):
+        return hit[1] if hit is not None else None
+    ws, lay = str(name).split(":", 1)
+    newest = None
+    try:
+        r = _slider_http().get(
+            "https://view.eumetsat.int/geoserver/%s/%s/ows" % (ws, lay),
+            timeout=min(10.0, left) if left is not None else 10.0,
+            params={"service": "WMS", "version": "1.3.0",
+                    "request": "GetCapabilities"})
+        m = re.search(r'<Dimension[^>]*name="time"[^>]*>([^<]*)</Dimension>',
+                      r.text or "")
+        # "start/end/period", or a list of instants or intervals: the newest
+        # is the latest end among them
+        for item in (m.group(1).split(",") if m else ()):
+            parts = item.strip().split("/")
+            s = parts[1] if len(parts) == 3 else parts[0]
+            try:
+                t = _dt.datetime.strptime(s.strip()[:19], "%Y-%m-%dT%H:%M:%S")
+            except ValueError:
+                continue
+            newest = t if newest is None or t > newest else newest
+    except Exception:                                        # noqa: BLE001
+        newest = None
+    with _eumetview_newest_lock:
+        _eumetview_newest_memo[name] = (time.monotonic(), newest)
+    return newest
+
+
+# Bumped when what a kept raster MEANS changes, so the old files stop
+# answering. 2: rasters kept before 2026-09-29 include nearest-matched ones
+# stored under a later time than they show (see _eumetview_newest).
+_EUMETVIEW_KEY_EPOCH = 2
+
+
 def _eumetview_getmap(layer, extent, out_w, out_h, when, timeout=60,
                       cache_only=False):
     """One WMS GetMap, as an (H, W, 4) uint8 array (None if the server answered
@@ -7395,7 +7472,23 @@ def _eumetview_getmap(layer, extent, out_w, out_h, when, timeout=60,
     # ground once per output tile and once per subprocess, so without a
     # cache it pays that over and over.
     key = "eumetview/" + hashlib.md5(
-        repr(sorted(params.items())).encode()).hexdigest() + ".png"
+        repr((_EUMETVIEW_KEY_EPOCH, sorted(params.items()))).encode()
+    ).hexdigest() + ".png"
+    # WHAT THE SERVER HAS, before anything is asked of it or kept. A time
+    # past its newest scan is never asked: the answer would be the newest
+    # scan wearing this time (see _eumetview_newest). The newest scan itself
+    # may still be ingesting -- granule-shaped holes -- so it is kept under
+    # a PROVISIONAL name, and once a later scan exists the first ask for it
+    # fetches it again and keeps it for good.
+    try:
+        newest = _eumetview_newest(layer, cache_only=cache_only)
+    except Exception:                                        # noqa: BLE001
+        newest = None
+    at = when.replace(tzinfo=None, second=0, microsecond=0)
+    if newest is not None and at > newest:
+        return None
+    if newest is not None and at >= newest:
+        key = key[:-len(".png")] + ".fresh.png"
     blob = _slider_disk_read_key(key)
     if blob is None:
         if cache_only:
@@ -7587,9 +7680,12 @@ def _eumetview_walk(cfg, extent, out_w, out_h, sat_id=None, cache_only=False):
     """Newest COMPLETE frame: floor the clock to the layer's scan cadence and
     walk back a slot at a time. Returns (rgba, datetime, label) or None.
 
-    A slot-walk rather than a capabilities lookup — the advertised newest time
-    is not a promise that the raster exists yet, and a slot that hasn't landed
-    answers 502 straight away, so this settles in one or two extra requests.
+    A slot-walk rather than a jump to the capabilities' newest time: the
+    advertised newest is not a promise that the raster is whole yet. The
+    slots past it cost nothing -- _eumetview_getmap answers them with None
+    without asking, because the server would answer the first of them with
+    the PREVIOUS scan under this slot's time (nearest-value matching), which
+    is how a stamp used to run one scan ahead of its picture.
 
     A slot whose ingest is still in progress renders with granule-shaped
     transparent holes — over sunlit ground those read on the map as rectangles
