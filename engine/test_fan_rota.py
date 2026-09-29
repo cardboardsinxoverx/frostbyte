@@ -490,6 +490,37 @@ def test_the_blends_off_thredds_list_is_the_engines():
     assert all(fm._hrrr_off_thredds(c) for c in W._HRRR_OFF_THREDDS)
 
 
+def test_the_conus_blend_steps_hourly_but_not_where_its_gfs_cannot(card):
+    """Evan, 2026-09-28: "i thought the RRFS would give it one step instead
+    of three steps until 60 hours out". The page asked the Blend for every
+    hour and the engine drew every third, so two squares in three stayed
+    dark. The engine reads the GFS's hours between UCAR's steps off NOMADS
+    now (forecast_maps.GFS_HOURLY), except on the products whose GFS road is
+    UCAR's alone -- and those fans step every third hour, so they do not ask
+    for hours the engine can only decline."""
+    import forecast_maps as fm
+    assert G.BLEND_3H == fm._GFS_HOURLY_NO
+    card.fcst_region.setCurrentText("CONUS")
+    card.fcst_model.setCurrentText("FrostByte Blend")
+    card.fcst_map_type.setCurrentText("Surface Forecast (MSLP)")
+    card.fcst_step.setCurrentText("1")
+    card.fcst_anim.setChecked(True)
+    card.fcst_rng.set_handles(0, 6)
+    spec = card._fcst_anim_spec()[0]
+    assert "--blend" in spec["command"]
+    assert spec["hours"] == list(range(0, 7))
+    card.fcst_map_type.addItem("24-h Snowfall (10:1)")
+    card.fcst_map_type.setCurrentText("24-h Snowfall (10:1)")
+    card.fcst_rng.set_handles(0, 36)
+    spec = card._fcst_anim_spec()[0]
+    assert "--blend" in spec["command"]
+    assert spec["hours"] == list(range(24, 37, 3))
+    # ...and the HRRR, which posts that product hourly, still steps hourly
+    card.fcst_model.setCurrentText("HRRR")
+    card.fcst_rng.set_handles(24, 30)
+    assert card._fcst_anim_spec()[0]["hours"] == list(range(24, 31))
+
+
 # ---------------------------------------------------------------------------
 # d24edf2c — a still at F-hr 0 is F000
 # ---------------------------------------------------------------------------

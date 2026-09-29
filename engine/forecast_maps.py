@@ -736,8 +736,26 @@ def _run_stamp_text():
     A forecast's sub-bar shows the VALID time, so the run is the official clock
     that isn't on the chart yet. None until a fetcher has resolved a cycle, and
     read at DRAW time (wm.RUN_STAMP_HOOK, installed in main) because that is
-    the first moment every frame has one."""
-    return f"{MODEL.upper()} INIT {RUN_DT:%H}Z" if RUN_DT is not None else None
+    the first moment every frame has one.
+
+    A BLENDED frame names both runs -- 'RRFS/GFS INIT 12Z', or each model's
+    own cycle when the tier's is not the base's. It said only the base's
+    while the RRFS drew most of the frame, and read as a GFS-only chart
+    (Evan, 2026-09-28: "it only says GFS at the top")."""
+    if RUN_DT is None:
+        return None
+    base = f"{MODEL.upper()} INIT {RUN_DT:%H}Z"
+    tier = None
+    if VALID_DT is not None and blend_label():
+        tier = _tier_run_cache.get(
+            (BLEND_TIER_MODEL,
+             VALID_DT.replace(minute=0, second=0, microsecond=0)))
+    if not tier:
+        return base
+    name = BLEND_TIER_MODEL.upper()
+    if tier[0] == RUN_DT:
+        return f"{name}/{MODEL.upper()} INIT {RUN_DT:%H}Z"
+    return f"{name} INIT {tier[0]:%H}Z/{base}"
 
 
 def _banner_run_stamp():
@@ -751,6 +769,29 @@ def _banner_run_stamp():
 
 _DSNAME_RE = re.compile(r'(\d{8})_(\d{4})')
 
+# THE GFS, HOURLY, UNDER THE BLEND. UCAR's 0.25 degree collection -- the road
+# every GFS chart here reads -- carries the run every THIRD hour, so the CONUS
+# Blend, whose base is the GFS, was snapped onto F000, F003, F006... and its
+# RRFS tier, which posts every hour to F060, lost two frames in three. Evan,
+# 2026-09-28: "i thought the RRFS would give it one step instead of three
+# steps until 60 hours out". NOMADS posts the same run EVERY hour to F120, so
+# a Blend frame between UCAR's steps reads its base off those files instead
+# (GFS_HOURLY_ON, set per frame in main's _set_hour; _gfs_hourly_hour says
+# which hours). Same model, same cycle, same name on the chart: only the
+# road changes, and it is the .idx road the RRFS and the AIGFS already ride,
+# because the grib filter's precipitation reader walks the NAM nest's 3-hour
+# buckets and the GFS file carries a run total ('0-7 hour acc') beside its
+# 6-hour-resetting bucket (checked against the live .idx, 2026-09-28).
+GFS_HOURLY = dict(
+    kind='nomads_filter', ua_stride=1, max_fhr=120, cycles=(0, 6, 12, 18),
+    omega=True,           # VVEL on every mandatory level, as UCAR's has
+    idx=dict(prs='gfs.t{hh:02d}z.pgrb2.0p25.f{fhr:03d}',
+             sfc='gfs.t{hh:02d}z.pgrb2.0p25.f{fhr:03d}'),
+    file_tpl='gfs.t{hh:02d}z.pgrb2.0p25.f{fhr:03d}',
+    pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/'
+        'gfs.{ymd}/{hh:02d}/atmos/')
+GFS_HOURLY_ON = False   # this frame's GFS is read off GFS_HOURLY
+
 
 def _md():
     """The active model's table -- its DOMAIN's, where it has one.
@@ -759,17 +800,25 @@ def _md():
     grids (the RRFS: CONUS and Alaska at 3 km, Hawaii and Puerto Rico at
     2.5 km). MODEL_DOMAIN is set from the sector in main(), and the overlay
     here is what makes every fetcher follow -- they all read `_md()` for the
-    file names, so none of them has to know."""
+    file names, so none of them has to know. The GFS's hourly road under the
+    Blend (GFS_HOURLY) is an overlay of the same kind."""
     md = MODELS[MODEL]
     over = (md.get('domains') or {}).get(MODEL_DOMAIN or '')
-    return dict(md, **over) if over else md
+    if over:
+        md = dict(md, **over)
+    if MODEL == 'gfs' and GFS_HOURLY_ON:
+        md = dict(md, **GFS_HOURLY)
+    return md
 
 
 def _model_tag():
     """MODEL for anything that keys by it -- the disk caches above all. The
     domain belongs in that key: the ak and conus files of one cycle hold the
     same variables at the same hour over different ground, so without it the
-    second one asked for would be served the first one's bytes."""
+    second one asked for would be served the first one's bytes. So does the
+    GFS's hourly road: its crop is not UCAR's."""
+    if MODEL == 'gfs' and GFS_HOURLY_ON:
+        return 'gfs.1h'
     return MODEL if not MODEL_DOMAIN else f"{MODEL}.{MODEL_DOMAIN}"
 
 
@@ -1957,10 +2006,16 @@ def _cached_series_ok(times):
 # against a model with no filter CGI is answered from the file's .idx sidecar:
 # one line a message (number:offset:date:VAR:level:time:), so the switches
 # become a match on VAR and level, and the matches become byte ranges.
+# The whole column goes by two names in NCEP's indexes -- and in ONE file:
+# the GFS's pgrb2.0p25 posts PWAT at 'entire atmosphere (considered as a
+# single layer)' and TCDC at plain 'entire atmosphere' (checked 2026-09-28) --
+# so a request for either spelling matches both.
+_IDX_WHOLE_COLUMN = ('entire atmosphere (considered as a single layer)',
+                     'entire atmosphere')
 _IDX_LEVEL_ALIASES = {
-    'entire atmosphere': 'entire atmosphere (considered as a single layer)',
-    'entire atmosphere \\(considered as a single layer\\)':
-        'entire atmosphere (considered as a single layer)',
+    'entire atmosphere': _IDX_WHOLE_COLUMN,
+    'entire atmosphere (considered as a single layer)': _IDX_WHOLE_COLUMN,
+    'entire atmosphere \\(considered as a single layer\\)': _IDX_WHOLE_COLUMN,
 }
 # MSLP goes by three names across NCEP's models; a request for one is a
 # request for whichever this model posts (the RRFS posts MSLET).
@@ -2029,7 +2084,7 @@ def _nomads_idx_blob(extra_params, fhr):
             continue
         if k.startswith('lev_'):
             lev = k[4:].replace('_', ' ')
-            levels.add(_IDX_LEVEL_ALIASES.get(lev, lev))
+            levels.update(_IDX_LEVEL_ALIASES.get(lev, (lev,)))
         elif k.startswith('var_'):
             wanted.update(_IDX_VAR_ALIASES.get(k[4:], (k[4:],)))
     # '_time_re' narrows by the index's time column, for the one case a
@@ -4774,7 +4829,7 @@ _MSLP_CANDS = ['Pressure_reduced_to_MSL_msl', 'MSLP_Eta_model_reduction_msl',
                'MSLP_MAPS_System_Reduction_msl']
 
 _S2D_CACHE = {}    # (MODEL, cands, stride, need_bounds) -> _thredds_series entry
-_N3K_CACHE = {}    # ('apcp'|'ncpcp', fhr) -> (mm2d, lat2d, lon2d)
+_N3K_CACHE = {}    # (model tag, cycle, what, fhr) -> (mm2d, lat2d, lon2d)
 _EC_SFC_CACHE = {}  # (param, snapped_fhr) -> (field2d, lat2d, lon2d)
 
 
@@ -5241,6 +5296,29 @@ def blend_tier():
     return BLEND_TIER_MODEL
 
 
+# The Blend's products whose GFS road is UCAR's and nowhere else: the winter
+# totals and the 24-h extremes walk every bucket of the run through THREDDS
+# (_winter_feed_ok), and the parcel family reads THREDDS's isobaric profile.
+# These stay on the GFS's 3-hour steps; frostbyte_gui.BLEND_3H mirrors it.
+_GFS_HOURLY_NO = frozenset(
+    {'sn6', 'sn12', 'sn24', 'sntot', 'snk6', 'snk12', 'snk24', 'snktot',
+     'fzra', 'snod', 'snowchg', 'tmax24', 'tmin24', 'hgtchg500'})
+
+
+def _gfs_hourly_hour(h):
+    """True when hour `h` of THIS chart is a Blend frame between UCAR's GFS
+    steps, whose base is read off NOMADS's hourly files (GFS_HOURLY).
+
+    Only under a tier, and only to the tier's horizon: the point is to keep
+    step with the RRFS, and a GFS alone has UCAR's ladder."""
+    h = int(h)
+    return (MODEL == 'gfs' and BLEND and blend_tier() is not None
+            and COMMAND not in _GFS_HOURLY_NO
+            and COMMAND not in _PROFILE_CMDS
+            and h % 3 != 0
+            and 0 < h <= min(GFS_HOURLY['max_fhr'], BLEND_TIER_MAX_FHR))
+
+
 _tier_run_cache = {}
 
 
@@ -5624,8 +5702,10 @@ def blend_label():
 def _nam3k_bucket(kind, fhr):
     """The nest's native precip bucket ENDING at ``fhr`` (mm since the last
     3-hourly reset). kind 'apcp'|'ncpcp'. Cached per hour — cumulative sums
-    and animations revisit the same boundary files repeatedly."""
-    ck = (kind, int(fhr))
+    and animations revisit the same boundary files repeatedly. Keyed by the
+    model and cycle too: under the Blend a frame reads two models' files on
+    this road at the same hour."""
+    ck = (_model_tag(), RUN_DT, kind, int(fhr))
     if ck in _N3K_CACHE:
         return _N3K_CACHE[ck]
     var = {'apcp': 'var_APCP', 'ncpcp': 'var_NCPCP'}[kind]
@@ -5653,15 +5733,19 @@ def _nam3k_cum(kind, h):
         # ("0-12 hour acc fcst" next to "11-12 hour acc fcst"), so hour h is
         # one message, not a walk -- and walking its files as if they were
         # the nest's 3-hour buckets summed totals on top of totals (the first
-        # chart read 27.7 inches in twelve hours). Only the TOTAL comes down
-        # this road: every model on it either resolves its convection or
-        # posts no ACPCP, and _cprecip_gap() turns a 'conv' request away
-        # before fetch_accum_precip ever calls this.
-        ck = ('cum', h)
+        # chart read 27.7 inches in twelve hours). The convective share
+        # comes down it only for the GFS's hourly road (GFS_HOURLY), whose
+        # file keeps ACPCP's run total beside APCP's; every other model on
+        # it resolves its convection or posts no ACPCP, and _cprecip_gap()
+        # turns their 'conv' request away before this is called.
+        conv = kind == 'conv'
+        ck = (_model_tag(), RUN_DT, 'cum-conv' if conv else 'cum', h)
         if ck not in _N3K_CACHE:
-            got = _nam3k_field({'lev_surface': 'on', 'var_APCP': 'on',
+            var = 'ACPCP' if conv else 'APCP'
+            got = _nam3k_field({'lev_surface': 'on', f'var_{var}': 'on',
                                 '_time_re': r'^0-\d+ (hour|day) acc'},
-                               ('tp', 'apcp'), fhr=h, what='APCP run total')
+                               ('acpcp',) if conv else ('tp', 'apcp'),
+                               fhr=h, what=f'{var} run total')
             if got is not None:
                 got = (np.clip(np.nan_to_num(got[0], nan=0.0), 0.0, None),
                        got[1], got[2])
@@ -5742,7 +5826,10 @@ def _snap_to_cadence():
     hour onto it (the _snap_ecmwf treatment, applied model-wide) and keep
     FHR / VALID_DT / titles / filenames consistent."""
     global FHR, VALID_DT
-    step = _accum_cadence()
+    # The GFS's hourly road (GFS_HOURLY) posts a run total every hour, so a
+    # Blend frame between UCAR's steps IS on its cadence: its window keeps
+    # the GFS's 3 hours (_accum_cadence), ending at the frame's own hour.
+    step = 1 if (MODEL == 'gfs' and GFS_HOURLY_ON) else _accum_cadence()
     F = min(int(round(FHR / float(step))) * step, _md()['max_fhr'])
     if F != FHR:
         logging.warning(f"{_md()['label']} precip is {step}-hourly here; "
@@ -6627,6 +6714,8 @@ def run_slpprecip():
     mesh so HRRR/nest convective cells keep their texture."""
     F = _snap_to_cadence()
     step = _accum_cadence()
+    if MODEL == 'gfs' and GFS_HOURLY_ON and 0 < F < step:
+        step = F        # the Blend's F001/F002: all the run has, and titled so
     logging.info(f"CONUS MSLP/thickness/precip forecast "
                  f"({_md()['label']}, F{F:03d})...")
     precip = None
@@ -6763,6 +6852,8 @@ def run_cprecip():
     it rather than after."""
     F = _snap_to_cadence()
     step = _accum_cadence()
+    if MODEL == 'gfs' and GFS_HOURLY_ON and 0 < F < step:
+        step = F        # the Blend's F001/F002 (see run_slpprecip)
     logging.info(f"CONUS convective-precip forecast ({_md()['label']}, F{F:03d})...")
     if F < step:
         logging.error("Nothing has rained yet at forecast hour 0 — pick "
@@ -9715,14 +9806,14 @@ def run_geosaod(): _fcst_geos('geosaod', 'Dust Optical Depth')
 # The cost is one extra round trip per frame, and it is paid once per run:
 # terrain does not move, so the surface request is cached per (model, box) and
 # an animation's remaining frames reuse it.
-_TERRAIN_CACHE = {}      # (MODEL, box tuple) -> (field, lat2d, lon2d)
+_TERRAIN_CACHE = {}      # (model tag, box tuple) -> (field, lat2d, lon2d)
 
 
 def _nomads_terrain(box):
     """HGT:surface for the active model and box -> (field, lat2d, lon2d) or
     None. Cached: the ground is the same at every forecast hour, so a 48-frame
     animation fetches it once rather than 48 times."""
-    key = (MODEL, tuple(sorted(box.items())))
+    key = (_model_tag(), tuple(sorted(box.items())))
     if key not in _TERRAIN_CACHE:
         got = _nam3k_field({'lev_surface': 'on', 'var_HGT': 'on'},
                            ('gh', 'orog', 'hgt'), what='surface height')
@@ -9957,7 +10048,15 @@ def _fcst_precip_rate(extent):
     'true valid-time precip per model' follow-up run_thickness used to
     promise. Returns (lon2d, lat2d, rate) or None, like the engine's."""
     step = _accum_cadence()
-    if FHR < step or abs(FHR - round(FHR / float(step)) * step) > 1e-6:
+    # ...a window has to END on a posted run total: on the cadence for a
+    # bucket feed, at any hour on the GFS's hourly road (GFS_HOURLY), where
+    # F001/F002 have the run's first hours to give.
+    hourly = MODEL == 'gfs' and GFS_HOURLY_ON
+    if hourly and 0 < FHR < step:
+        step = FHR
+    on_cadence = (abs(FHR - round(FHR / float(step)) * step) <= 1e-6
+                  or hourly)
+    if FHR < step or not on_cadence:
         return None
     got = fetch_accum_precip('total', FHR - step, FHR)
     if got is None:
@@ -11253,8 +11352,9 @@ def _feed_step(h):
         # 3-hourly to F384. UCAR's 0.25 deg collection once went 12-hourly
         # past F240, and snapping to that ladder now throws away three
         # hours in four that the feed carries: time1 on the 2026-09-16 18Z
-        # run is 129 points, 0-384 h at 3 h.
-        return 3
+        # run is 129 points, 0-384 h at 3 h. Under the Blend's tier the
+        # hours between are NOMADS's (GFS_HOURLY).
+        return 1 if _gfs_hourly_hour(h) else 3
     if MODEL == 'nam':
         return 1 if h <= 36 else 3
     if MODEL == 'nbm':
@@ -11978,7 +12078,12 @@ def main(argv=None):
     def _set_hour(h):
         """Per-frame state, installed by the renderer in whichever process
         draws the frame (this one, or a forked worker)."""
-        global FHR, VALID_DT, SUB_MIN
+        global FHR, VALID_DT, SUB_MIN, GFS_HOURLY_ON
+        # The road this frame's GFS comes down: UCAR's, or NOMADS's hourly
+        # files between UCAR's steps under the Blend (GFS_HOURLY). Set before
+        # anything reads _md(), and set every frame, so a worker that drew
+        # F007 does not carry the switch into F009.
+        GFS_HOURLY_ON = FHR_UNIT != 'min' and _gfs_hourly_hour(h)
         if FHR_UNIT == 'min':
             # h counts MINUTES: the file is the hour it ends in, the valid
             # time is to the minute, and the header says both

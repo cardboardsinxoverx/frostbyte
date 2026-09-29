@@ -4537,6 +4537,15 @@ FAN_CADENCE = {"hrefpmm3": 3, "hreflpmm3": 3, "hrefavg3": 3,
 WINDOW_FLOOR.update({"hrefpmm3": 3, "hreflpmm3": 3, "hrefavg3": 3,
                      "hrefp_qpf3h1": 3, "hrefp_qpf6h2": 6,
                      "hrefp_qpf24h3": 24, "hrefp_sn6h3": 6})
+# THE CONUS BLEND IS HOURLY since 2026-09-28 -- its GFS base comes off
+# NOMADS's hourly files between UCAR's 3-hour steps (forecast_maps
+# GFS_HOURLY) -- except on these, whose GFS road is UCAR's alone: the winter
+# totals, snow depth and the 24-h extremes walk every bucket of the run
+# through THREDDS. Their Blend fans step every third hour, as a FAN_CADENCE
+# does. Mirror of forecast_maps._GFS_HOURLY_NO, pinned by test_fan_rota.
+BLEND_3H = frozenset({"sn6", "sn12", "sn24", "sntot", "snk6", "snk12",
+                      "snk24", "snktot", "fzra", "snod", "snowchg",
+                      "tmax24", "tmin24", "hgtchg500"})
 
 # THE SREF, the HREF's elder: 26 members at 16 km, 3-hourly to F87 off the
 # 03/09/15/21Z runs, and the same shape -- NCEP's own mean, member-max,
@@ -34383,6 +34392,12 @@ class WeatherLauncherApp(QMainWindow):
         if not by_min:
             a = max(a, FCST_FIRST_HOUR.get(self._fcst_model_for(region), 0))
             cad = FAN_CADENCE.get(subcommand)
+            # ...and the CONUS Blend's few products that keep the GFS's
+            # 3-hour steps (BLEND_3H)
+            if (not cad and subcommand in BLEND_3H and region == "CONUS"
+                    and self._fcst_model_for(region)
+                    == self._FCST_BLEND_LABEL):
+                cad = 3
             if cad:
                 a, step = -(-a // cad) * cad, -(-step // cad) * cad
             if b < a:
@@ -34669,7 +34684,8 @@ class WeatherLauncherApp(QMainWindow):
                             "covers the frame laid OVER a global one and "
                             "feathered at its edge, going no further than "
                             "the fine model goes. CONUS: RRFS 3 km over the "
-                            "GFS, 0–60 h; the HRRR alone, 0–18 h "
+                            "GFS, 0–60 h hourly (snow totals and the 24-h "
+                            "extremes 3-hourly); the HRRR alone, 0–18 h "
                             "(48 on a pinned synoptic run), for the parcel "
                             "and shear products the RRFS cannot build. "
                             "Europe: ICON-EU 6.5 km over the GFS, 0–120 h. "
