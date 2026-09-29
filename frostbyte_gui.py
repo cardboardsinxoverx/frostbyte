@@ -317,6 +317,12 @@ try:
     import fb_school_export
 except Exception:
     fb_school_export = None
+# The first-launch tour. Guarded like the rest: without it, Take the tour
+# says so and a first launch opens on the globe exactly as it always did.
+try:
+    import fb_tour
+except Exception:
+    fb_tour = None
 # The three picker maps (Regional / State / Specialty). Guarded like the rest:
 # every panel builder returns early when this is None, and the tab is fully
 # usable without it — the maps aim the rows, they never launch anything.
@@ -17648,6 +17654,9 @@ class WeatherLauncherApp(QMainWindow):
         self._prefetch_stop = threading.Event()
         _boot_step("setup", "Reading your settings…",
                    "output folder, API keys, saved looks and the window frame")
+        # A first launch is one with no settings.json yet. Read before
+        # anything below writes one; the first-launch tour is what asks.
+        self._first_run = not os.path.exists(self._config_path())
         self._load_settings()
         # Resume warming if the user opted in on a previous run. Daemon thread,
         # no Qt calls, so it can start before the window is up without blocking
@@ -17788,6 +17797,7 @@ class WeatherLauncherApp(QMainWindow):
         hmenu = QMenu(self._shortcuts_btn)
         hmenu.addAction("\u2328  Keyboard shortcuts\tF1", self._show_shortcuts)
         hmenu.addSeparator()
+        hmenu.addAction("\U0001F9ED  Take the tour", self._start_tour)
         hmenu.addAction("\U0001F393  FrostByte School",
                         lambda: self._open_weather_school())
         hmenu.addAction("\U0001F4D5  User Guide\tF2", self._open_user_guide)
@@ -18212,6 +18222,34 @@ class WeatherLauncherApp(QMainWindow):
         Save-a-copy button folds those in, for a copy that travels alone.)"""
         self._show_html(os.path.join(GUIDES_DIR, "weather-school.html"),
                         "FrostByte Weather School", key="weather-school")
+
+    def _start_tour(self):
+        """The spotlight tour of the window (fb_tour), from the ? menu, the
+        Guides tab, or a first launch."""
+        if fb_tour is None:
+            self._info("Tour unavailable",
+                       "The tour module (gui/fb_tour.py) could not be loaded. "
+                       "The User Guide (F2) covers the same ground.")
+            return
+        palette = {k: C(k) for k in ("surface_high", "border", "cyan", "text",
+                                     "text_muted", "text_faint")}
+        fb_tour.start(self, palette=palette, on_finish=self._on_tour_finished)
+
+    def _on_tour_finished(self, how):
+        try:
+            self._update_config(tour_seen=how)
+        except Exception:                                    # noqa: BLE001
+            pass
+
+    def _maybe_offer_tour(self):
+        """On a first launch only, once the window is up: the tour's first
+        card is the offer, and "Not now" on it is the whole cost of saying
+        no. Called from __main__, so a window a test builds never shows it."""
+        if not getattr(self, "_first_run", False) or fb_tour is None:
+            return
+        if not self.isVisible() or self.isMinimized():
+            return
+        self._start_tour()
 
     # -- a finished run's results: all into the product window --------------
     def _on_text_result(self, text, title=""):
@@ -36130,6 +36168,32 @@ class WeatherLauncherApp(QMainWindow):
         page = self._tab_pages["Guides"]
         lay = page.layout()
 
+        # --- New here: the tour and the User Guide, first on the page -------
+        ncard = QFrame(); ncard.setObjectName("Card")
+        nv = QVBoxLayout(ncard)
+        nv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+        nv.addWidget(_section_header(
+            "New to FrostByte?",
+            "A two-minute tour of the window: where maps are made, where they "
+            "land, and the few controls worth knowing on day one. It points "
+            "at the real controls, one at a time. The User Guide covers "
+            "every product in depth."))
+        nrow = QHBoxLayout()
+        nrow.setContentsMargins(0, 0, 0, 0)
+        nrow.setSpacing(PAD_S)
+        tb = _btn("\U0001F9ED  Take the tour", lambda _=False: self._start_tour())
+        tb.setToolTip("A spotlight walk around the window. Esc leaves it at "
+                      "any time; the ? menu brings it back.")
+        tb.setMinimumHeight(38)
+        tb.setEnabled(fb_tour is not None)
+        nrow.addWidget(tb, 1)
+        gb = _btn("\U0001F4D5  Open the User Guide",
+                  lambda _=False: self._open_user_guide(), kind="outline")
+        gb.setMinimumHeight(38)
+        nrow.addWidget(gb, 1)
+        nv.addLayout(nrow)
+        lay.addWidget(ncard)
+
         # --- Weather School (interactive HTML course, opens in the browser) ---
         wcard = QFrame(); wcard.setObjectName("Card")
         wv = QVBoxLayout(wcard)
@@ -47173,6 +47237,9 @@ if __name__ == "__main__":
         # idempotent — the splash path calling them as well is harmless.
         QTimer.singleShot(2_000, win._trop_auto_start)
         QTimer.singleShot(0, win._enable_tropical_globe)
+    # A first launch gets the tour's opening card once the window has had a
+    # moment on screen (the globe paints first).
+    QTimer.singleShot(1_500, win._maybe_offer_tour)
     # Fired after show() and off the GUI thread, so a slow or unreachable
     # GitHub can never delay the window appearing. Reports only when there is
     # actually a newer release; silent otherwise, including on failure.
