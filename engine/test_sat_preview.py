@@ -164,6 +164,133 @@ def test_conus_cover_and_sector_pick():
     sector_map._slider_times.clear()
 
 
+# --- one clock per loop -------------------------------------------------------
+# GOES-18's floater on Polo, 2026-09-29: 63% inside PACUS. Its loop stepped on
+# PACUS's five minutes and filled the rest off the ten-minute full disk, so
+# that 37% held for a frame and jumped -- "some clouds move smoother than
+# others".
+_POLO = [-119.2, -104.2, 18.8, 33.8]
+_CONUS_SLOTS = [20260929105117, 20260929104617, 20260929104117,
+                20260929103617, 20260929103117, 20260929102617]
+_DISK_SLOTS = [20260929105020, 20260929104020, 20260929103020,
+               20260929102020, 20260929101020, 20260929100020]
+
+
+def _stamp_of(slot):
+    s = str(slot)
+    return f"{s[0:4]}-{s[4:6]}-{s[6:8]} {s[8:10]}:{s[10:12]} UTC"
+
+
+def _two_clocks(monkeypatch, conus_products=None):
+    """SLIDER offline on its two clocks: the CONUS/PACUS pyramid every five
+    minutes, the full disk every ten. Every map fetch is drawn flat and
+    recorded as (bird, sector, slot); a mate asked `near_ts` gets its sector's
+    nearest slot, the way fetch_slider_map picks one."""
+    drawn = []
+
+    def _slots(sat, pid, sector, cache_only=False):
+        if sector == "conus":
+            if conus_products is not None and pid not in conus_products:
+                return []
+            return list(_CONUS_SLOTS)
+        return list(_DISK_SLOTS)
+
+    def _map(sat_id, extent, ow, oh, product=None, ts_override=None,
+             sector=None, near_ts=None, **_k):
+        slot = ts_override
+        if slot is None and near_ts is not None:
+            want = dt.datetime.strptime(str(near_ts)[:12], "%Y%m%d%H%M")
+            slot = min(_slots(sat_id, product, sector),
+                       key=lambda t: abs((dt.datetime.strptime(
+                           str(t)[:12], "%Y%m%d%H%M") - want).total_seconds()))
+        drawn.append((sat_id, sector, slot))
+        a = np.full((oh, ow, 4), 128, np.uint8)
+        return a, _stamp_of(slot)
+
+    monkeypatch.setattr(sector_map, "_slider_slots", _slots)
+    monkeypatch.setattr(sector_map, "fetch_slider_map", _map)
+    monkeypatch.setattr(sector_map, "_deparallax_set", lambda *a, **k: None)
+    return drawn
+
+
+def test_a_loop_crossing_the_5_minute_scan_runs_on_the_full_disk(monkeypatch):
+    """Every part of every frame is one scan: a map the 5-minute scan only
+    partly covers loops on the full disk everywhere, never five-minute frames
+    with a ten-minute strip held for two of them."""
+    drawn = _two_clocks(monkeypatch)
+    assert 0.55 < sector_map._conus_cover("goes-18", _POLO) < 0.985
+    loop = sector_map.fetch_map_imagery_loop_multi(
+        ["goes-18"], _POLO, 64, 48, "204", num_frames=4,
+        progress=lambda *a: None)
+    assert len(loop) == 4
+    assert {s for _b, s, _t in drawn} == {"full_disk"}, drawn
+    assert sorted(t for *_x, t in drawn) == sorted(_DISK_SLOTS[:4])
+
+
+def test_a_loop_inside_the_5_minute_scan_keeps_it(monkeypatch):
+    """The other side: a map the scan covers end to end still loops on its
+    five minutes -- and with no full-disk fill in any frame."""
+    drawn = _two_clocks(monkeypatch)
+    texas = sector_map.load_sat_extents()["texas"]
+    loop = sector_map.fetch_map_imagery_loop_multi(
+        ["goes-19"], texas, 64, 48, "204", num_frames=4,
+        progress=lambda *a: None)
+    assert len(loop) == 4
+    assert {s for _b, s, _t in drawn} == {"conus"}, drawn
+    assert sorted(t for *_x, t in drawn) == sorted(_CONUS_SLOTS[:4])
+
+
+def test_loop_plan_puts_a_composite_on_one_clock(monkeypatch):
+    """Each bird's share of a composite is judged against its OWN 5-minute
+    scan -- GOES-East CONUS and GOES-West PACUS scan on the same minutes."""
+    _two_clocks(monkeypatch, conus_products={"fb_sandwich", "geocolor"})
+    ext = sector_map.load_sat_extents()
+    E, W = "goes-19", "goes-18"
+    # Both shares inside their own scans: both birds, five minutes.
+    assert sector_map.loop_plan([E, W], ext["composite_rockies"], "204") \
+        == ([E, W], "conus")
+    # GOES-West paints a crossover sliver PACUS does not reach, and CONUS
+    # covers the whole box: GOES-East alone, five minutes.
+    assert sector_map.loop_plan([E, W], ext["composite_texas"], "204") \
+        == ([E], "conus")
+    # Neither: both birds, both full disks.
+    assert sector_map.loop_plan([E, W], ext["composite_conus"], "204") \
+        == ([E, W], "full_disk")
+    # A Meteosat share is never on a five-minute clock.
+    assert sector_map.loop_plan([E, "meteosat-0deg"], [-80, 10, 0, 50],
+                                "geocolor")[1] == "full_disk"
+    # A product the CONUS pyramid does not carry cannot loop on it.
+    assert sector_map.loop_plan([E], ext["texas"], "band_99") \
+        == ([E], "full_disk")
+    # No SLIDER bird, no sector to pin.
+    assert sector_map.loop_plan(["meteosat-9"], [30, 90, -30, 30]) \
+        == (["meteosat-9"], None)
+
+
+def test_a_composite_loop_draws_both_birds_off_one_sector(monkeypatch):
+    """The mate is asked on the loop's sector, at the loop's own minute --
+    GOES-West's share of the CONUS composite used to ride the full disk under
+    GOES-East's five-minute frames. The hover readout reads the same scans."""
+    drawn = _two_clocks(monkeypatch)
+    ext = sector_map.load_sat_extents()["composite_conus"]
+    loop = sector_map.fetch_map_imagery_loop_multi(
+        ["goes-19", "goes-18"], ext, 64, 48, "204", num_frames=3,
+        progress=lambda *a: None)
+    assert len(loop) == 3
+    assert {b for b, _s, _t in drawn} == {"goes-19", "goes-18"}
+    assert {s for _b, s, _t in drawn} == {"full_disk"}, drawn
+    east = sorted(t for b, _s, t in drawn if b == "goes-19")
+    west = sorted(t for b, _s, t in drawn if b == "goes-18")
+    assert east == west == sorted(_DISK_SLOTS[:3])
+
+    del drawn[:]
+    got = sector_map.fetch_map_values(["goes-19", "goes-18"], ext, 64, 48,
+                                      "13", _stamp_of(_DISK_SLOTS[1]))
+    assert got is not None
+    assert drawn and {s for _b, s, _t in drawn} == {"full_disk"}, drawn
+    assert {t for *_x, t in drawn} == {_DISK_SLOTS[1]}
+
+
 class DummyImageryPanel(QObject, sector_map._MapImageryMixin):
     def __init__(self):
         super().__init__()

@@ -4222,6 +4222,10 @@ _SLIDER_MAX_ZOOM_DEFAULT = 3
 # Canada is mostly full disk anyway. Above it the uncovered strip is filled in
 # from the full disk (see fetch_slider_map).
 _SLIDER_CONUS_MIN_COVER = 0.55
+# At or above this much, the 5-minute scan IS the map: no strip is filled in
+# from the full disk. Below it a still gets its strip, and a loop goes to the
+# full disk altogether (see loop_plan).
+_SLIDER_CONUS_FULL_COVER = 0.985
 _SLIDER_UA = {"User-Agent": "Mozilla/5.0 Frostbyte/1.0"}
 _SLIDER_DEFAULT_PRODUCT = "geocolor"
 # The Sandwich (card code 204) is not a SLIDER product -- CIRA doesn't publish
@@ -5874,25 +5878,31 @@ def _conus_cover(sat_id, extent, out_w=120, out_h=60):
     """Fraction of `extent` the bird's CONUS/PACUS scan actually covers, 0 when
     it doesn't publish one. Decides whether the 5-minute sector is worth
     fetching for this map — see fetch_slider_map."""
+    inside = _conus_inside(sat_id, extent, out_w, out_h)
+    return 0.0 if inside is None else float(inside.mean())
+
+
+def _conus_inside(sat_id, extent, out_w, out_h):
+    """Which pixels of the map grid the bird's CONUS/PACUS scan reaches, row 0
+    north like _view_radius's; None when it doesn't publish one."""
     view = _slider_view(sat_id, "conus")
     if view is None or extent is None:
-        return 0.0
+        return None
     try:
         import numpy as _np
         from pyproj import Proj
         lon0, lon1, lat0, lat1 = (float(v) for v in extent)
         lons, lats = _np.meshgrid(_np.linspace(lon0, lon1, out_w),
-                                  _np.linspace(lat0, lat1, out_h))
+                                  _np.linspace(lat1, lat0, out_h))
         p = Proj(proj="geos", h=_SLIDER_H, lon_0=view["lon"],
                  sweep=view["sweep"], ellps="WGS84")
         gx, gy = p(lons, lats)
         gx, gy = _np.asarray(gx), _np.asarray(gy)
         cx0, cx1, cyb, cyt = view["clip"]
-        inside = (_np.isfinite(gx) & _np.isfinite(gy) & (gx >= cx0)
-                  & (gx <= cx1) & (gy >= cyb) & (gy <= cyt))
-        return float(inside.mean())
+        return (_np.isfinite(gx) & _np.isfinite(gy) & (gx >= cx0)
+                & (gx <= cx1) & (gy >= cyb) & (gy <= cyt))
     except Exception:
-        return 0.0
+        return None
 
 
 _slider_cached_slots_at = {}          # (sat, prod, sector) -> (monotonic, [ts])
@@ -6060,7 +6070,7 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
                            keep_going=keep_going, values=values)
         if got is not None:
             rgba, ts_str = got
-            if cover < 0.985:
+            if cover < _SLIDER_CONUS_FULL_COVER:
                 # Best effort on the live fetch. In the instant pass it stays
                 # free, and a gap the cache cannot fill makes the frame a MISS
                 # rather than a frame with a bald strip across the top: the
@@ -6111,9 +6121,121 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
     return True
 
 
+# --- one clock per loop -------------------------------------------------------
+# A loop is only as smooth as its slowest part. The 5-minute CONUS/PACUS scan
+# stops short of most maps that reach past the lower 48, and a still fills the
+# rest in from the full disk (fetch_slider_map). In a loop that fill runs on
+# the full disk's 10-minute clock under a 5-minute loop: each full-disk scan is
+# shown twice, so that part of the map holds for a frame and then jumps while
+# the rest moves every frame. A composite's second bird did the same over its
+# whole share of the map whenever it was on a different sector than the first.
+# Evan, 2026-09-29, on GOES-18's floater over Polo -- 63% inside PACUS, 37%
+# filled: "some clouds move smoother than others".
+#
+# So a loop runs on ONE clock: the 5-minute scans when every bird's share of
+# the map lies inside its own one, every bird's full disk otherwise. GOES-East
+# CONUS and GOES-West PACUS scan on the same minutes, and the GOES, Himawari
+# and MTG full disks all on the same ten, so the birds of a composite step
+# together either way. Evan chose this over 5-minute frames with a stuttering
+# edge, knowing CONUS-wide, the West Coast/Southwest views, Mexico and floaters
+# that cross the scan's edge become 10-minute loops. Views inside the scan
+# (Texas, the Southeast, the Midwest...) keep 5 minutes.
+
+def _loop_shares(ids, extent, grid=None):
+    """[(sat_id, mask)]: the pixels of a coarse map grid each bird paints, by
+    _blend_view_pair's own rule -- any weight at all, across the feather too --
+    in blend order. A bird that paints none of the map is left out. Stricter
+    than _view_helps, whose margin is a FETCH decision: a second disk worth a
+    round trip may still paint nothing, and must not set the loop's clock."""
+    import numpy as _np
+    grid = grid or _VIEW_PROBE
+    shares, best = [], None
+    for sat_id in ids:
+        rad = _view_radius(sat_id, extent, *grid)
+        if rad is None:
+            continue
+        on = rad <= _LIMB_TRIM
+        if best is None:
+            mine = on
+        else:
+            mine = on & ((rad < best + _VIEW_FEATHER) | (best > _LIMB_TRIM))
+            # A feather-width closer to nadir than every bird before it: the
+            # blend gives those pixels to this one outright.
+            whole = on & (rad <= best - _VIEW_FEATHER)
+            for _s, theirs in shares:
+                theirs &= ~whole
+        if mine.any():
+            shares.append((sat_id, mine))
+            best = rad if best is None else _np.minimum(best, rad)
+    return [(s, m) for s, m in shares if m.any()]
+
+
+# How much nearer nadir a second bird may be, anywhere it paints, and still be
+# left out of a 5-minute loop the first bird's scan covers on its own (in disk
+# radius, see _view_radius). A composite's regional box that reaches just past
+# the East/West crossover -- Texas, the Central and Southern Plains -- has
+# GOES-West painting a sliver there that PACUS does not reach, at most 0.08
+# nearer nadir than GOES-East (a few km of parallax on a 10 km top). Leaving it
+# out keeps those loops on the 5-minute scan, and makes them the GOES-East view
+# of the same box. The Rockies and Great Basin boxes are GOES-West's by 0.15
+# and more, and keep both birds.
+_LOOP_SLIVER_GAIN = 0.1
+
+
+def loop_plan(ids, extent, product=None, cache_only=False):
+    """(birds, sector) for a loop over `extent`: which of `ids` it draws, and
+    the ONE SLIDER sector all of them draw from (None when no SLIDER bird is
+    in the picture).
+
+    "conus" with every bird when each bird that paints any of the map has its
+    own 5-minute scan over all of its share; "conus" with the first bird alone
+    when its scan covers the whole map and the others only paint a crossover
+    sliver (_LOOP_SLIVER_GAIN); "full_disk" with every bird otherwise --
+    always when a Meteosat (EUMETView, 10 or 15 minutes) paints a share.
+
+    The still in front of a loop and the hover readout ask too, so the frame
+    on screen while the loop loads is the one it ends on, and the numbers under
+    the cursor come off the scan the frame was drawn from."""
+    ids = list(ids)
+    shares = _loop_shares(ids, extent)
+    if not any(s not in _EUMETVIEW_LAYERS for s, _m in shares):
+        return ids, None
+    if any(s in _EUMETVIEW_LAYERS for s, _m in shares):
+        return ids, "full_disk"          # never a 5-minute clock
+    covered = {}
+    for sat_id, mine in shares:
+        pid = _slider_product_for(sat_id, product)[0]
+        inside = _conus_inside(sat_id, extent, *_VIEW_PROBE)
+        covered[sat_id] = (
+            inside is not None
+            and bool(_slider_slots(sat_id, pid, "conus", cache_only))
+            and float(inside[mine].mean()) >= _SLIDER_CONUS_FULL_COVER)
+    if all(covered.values()):
+        return ids, "conus"
+    lead = shares[0][0]
+    if covered[lead] and len(shares) > 1:
+        rad = _view_radius(lead, extent, *_VIEW_PROBE)
+        inside = _conus_inside(lead, extent, *_VIEW_PROBE)
+        on = rad <= _LIMB_TRIM
+        whole = bool(on.any()) and \
+            float(inside[on].mean()) >= _SLIDER_CONUS_FULL_COVER
+        sliver = all(
+            float((rad - _view_radius(s, extent, *_VIEW_PROBE))[m].max())
+            < _LOOP_SLIVER_GAIN for s, m in shares[1:])
+        if whole and sliver:
+            return [lead], "conus"
+    return ids, "full_disk"
+
+
+def loop_sector(ids, extent, product=None, cache_only=False):
+    """loop_plan's sector alone, for a loop of these very birds."""
+    return loop_plan(ids, extent, product, cache_only)[1]
+
+
 def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
                            num_frames=6, cache_only=False, progress=None,
-                           reuse=(), finish=None, keep_going=None, hold=None):
+                           reuse=(), finish=None, keep_going=None, hold=None,
+                           sector=None):
     """Fetch recent `num_frames` scan frames for `sat_id` and `product`.
     Returns list of (rgba, ts_str, source_label, unavailable) tuples (oldest to newest).
 
@@ -6147,9 +6269,11 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
     whose full-disk fill is not on disk is a miss (fetch_slider_map). Anything
     softer would be held until its slot aged out of the loop.
 
-    The frames are the SLOTS THE SECTOR PUBLISHES, so the loop steps at the
-    cadence the instrument really scans this map on: 5 minutes where the CONUS
-    scan covers it, 10 on the full disk."""
+    The frames are the SLOTS OF ONE SECTOR -- `sector`, or loop_sector's
+    answer for this bird alone -- so every part of every frame is the same
+    scan: 5 minutes where the CONUS scan covers the whole map, the full disk's
+    10 anywhere it does not. Never a 5-minute loop with a 10-minute strip in
+    it (see loop_sector)."""
     if sat_id in _EUMETVIEW_LAYERS:
         if cache_only:
             return []                    # the WMS half has no free frames
@@ -6158,11 +6282,12 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
                                     keep_going=keep_going)
 
     pid, label, missing = _slider_product_for(sat_id, product)
-    # The same sector fetch_slider_map's auto path will pick for these frames --
-    # its slot numbers are the ones that exist in the pyramid they come from.
-    picked, _cover = _slider_pick_sector(sat_id, extent, pid,
-                                        cache_only=cache_only)
-    tslist = _slider_slots(sat_id, pid, picked, cache_only)
+    if sector is None:
+        sector = loop_sector([sat_id], extent, product,
+                             cache_only=cache_only) or "full_disk"
+    # Slot numbers are per pyramid: a full-disk slot does not exist in the
+    # CONUS one, so the list comes from the sector the frames are drawn from.
+    tslist = _slider_slots(sat_id, pid, sector, cache_only)
     if not tslist:
         return []
     ts_subset = sorted(tslist[:num_frames])
@@ -6194,14 +6319,15 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
 
     def _fetch(ts):
         got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid,
-                               ts_override=ts, cache_only=cache_only,
-                               keep_going=keep_going)
+                               ts_override=ts, sector=sector,
+                               cache_only=cache_only, keep_going=keep_going)
         if got is not None:
             return (got[0], got[1], label, missing)
         if pid == _SLIDER_DEFAULT_PRODUCT or _cancelled(keep_going):
             return None
         got = fetch_slider_map(sat_id, extent, out_w, out_h, ts_override=ts,
-                               cache_only=cache_only, keep_going=keep_going)
+                               sector=sector, cache_only=cache_only,
+                               keep_going=keep_going)
         if got is None:
             return None
         return (got[0], got[1], "GeoColor",
@@ -6802,7 +6928,7 @@ def _deparallax_set(pairs, extent, ts_str, cache_only=False, keep_going=None):
 
 
 def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
-                            cache_only=False, keep_going=None):
+                            cache_only=False, keep_going=None, sector=None):
     """fetch_map_imagery for every bird that answers, merged into one map by
     view geometry (see _blend_view_pair). Same return shape, so a one-bird list
     behaves exactly as fetch_map_imagery does -- caption and timestamp stay the
@@ -6814,7 +6940,11 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
     apart would draw the same storm twice.
 
     `keep_going` as fetch_map_imagery_loop takes it: a superseded fetch comes
-    back None rather than as one bird of two."""
+    back None rather than as one bird of two.
+
+    `sector` pins every SLIDER bird to one sector -- the still in front of a
+    loop passes loop_plan's birds and sector, so it is drawn the way the
+    loop's frames are."""
     out = None
     primary = None                       # the bird `out` was drawn from
     best = None                          # best view angle so far, per pixel
@@ -6828,7 +6958,8 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
             continue                     # nothing to add here -- don't fetch it
         got = fetch_map_imagery(sat_id, extent, out_w, out_h, product,
                                 near_ts=_slot_of(out[1]) if out else None,
-                                cache_only=cache_only, keep_going=keep_going)
+                                cache_only=cache_only, keep_going=keep_going,
+                                sector=sector)
         if got is None:
             continue
         # Sized off the raster that ARRIVED, not the one asked for: the fetch
@@ -6859,7 +6990,7 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
 def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                  num_frames=6, cache_only=False,
                                  progress=None, reuse=(), keep_going=None,
-                                 hold=None, reuse_blended=False):
+                                 hold=None, reuse_blended=False, sector=None):
     """fetch_map_imagery_loop with the same geometry blend, frame by frame.
 
     `hold` as fetch_map_imagery_loop takes it, applied after the blend -- and
@@ -6893,7 +7024,14 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
     the loop plays.
 
     EUMETView takes no time hint (see fetch_map_imagery), so a Meteosat fill
-    bird still comes as its own loop and is paired on the clock afterwards."""
+    bird still comes as its own loop and is paired on the clock afterwards.
+
+    Every SLIDER bird draws from ONE sector, `sector` or loop_plan's pick
+    (which may also leave a sliver bird out): a second disk on another
+    sector's clock than the first holds its share of the map every other
+    frame. A caller passing `sector` passes loop_plan's birds with it."""
+    if sector is None:
+        ids, sector = loop_plan(ids, extent, product, cache_only=cache_only)
     probe = _view_radius(ids[0], extent, *_VIEW_PROBE)
     per_frame, after = [], []
     for sat_id in ids[1:]:
@@ -6923,7 +7061,7 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
             mate = fetch_map_imagery(sat_id, extent, out_w, out_h, product,
                                      near_ts=_slot_of(fr[1]),
                                      cache_only=cache_only,
-                                     keep_going=keep_going)
+                                     keep_going=keep_going, sector=sector)
             if mate is not None:
                 mates.append((sat_id, mate[0]))
         if not mates:
@@ -6942,7 +7080,7 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
 
     base = fetch_map_imagery_loop(ids[0], extent, out_w, out_h, product,
                                   num_frames=num_frames, cache_only=cache_only,
-                                  progress=progress,
+                                  progress=progress, sector=sector,
                                   reuse=(reuse if (len(ids) == 1
                                                    or reuse_blended) else ()),
                                   finish=_finish if per_frame else None,
@@ -7004,6 +7142,9 @@ def fetch_map_values(ids, extent, out_w, out_h, product, ts_str,
     slot = _slot_of(ts_str)
     if not ids or slot is None:
         return None
+    # The birds and the sector the loop drew the frame from (see loop_plan):
+    # a frame off the full disk has no CONUS slot at its minute to read.
+    ids, sector = loop_plan(ids, extent, product, cache_only=True)
     lead = ids[0]
     if lead in _EUMETVIEW_LAYERS or lead not in _SLIDER_GEO:
         return None
@@ -7011,7 +7152,7 @@ def fetch_map_values(ids, extent, out_w, out_h, product, ts_str,
     if missing:
         return None                     # GeoColor is up in the product's place
     got = fetch_slider_map(lead, extent, out_w, out_h, product=pid,
-                           near_ts=slot, cache_only=True,
+                           near_ts=slot, sector=sector, cache_only=True,
                            keep_going=keep_going, values=True)
     if got is None or _cancelled(keep_going):
         return None
@@ -7032,7 +7173,7 @@ def fetch_map_values(ids, extent, out_w, out_h, product, ts_str,
         mpid, _l, mmiss = _slider_product_for(sat_id, product)
         mate = None if mmiss else fetch_slider_map(
             sat_id, extent, out_w, out_h, product=mpid,
-            near_ts=_slot_of(base_ts), cache_only=True,
+            near_ts=_slot_of(base_ts), sector=sector, cache_only=True,
             keep_going=keep_going, values=True)
         if mate is not None and mate[0].shape[:2] == (h, w):
             mates.append((sat_id, mate[0]))
@@ -7684,7 +7825,7 @@ def fetch_eumetview_map(sat_id, extent, out_w, out_h, product=None,
 
 
 def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None, near_ts=None,
-                      cache_only=False, keep_going=None):
+                      cache_only=False, keep_going=None, sector=None):
     """Live imagery for `extent` on a plate-carrée grid, from whichever service
     actually serves this bird, in the satellite card's currently picked
     `product` (a card product code; None -> the bird's default view).
@@ -7701,7 +7842,10 @@ def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None, near_ts=None,
     much, since a map draped in the wrong channel looks like working imagery.
 
     `keep_going` (see _slider_fetch_tiles) reaches the SLIDER tile blocks; a
-    fetch it stops is None, and does not go on to the GeoColor stand-in."""
+    fetch it stops is None, and does not go on to the GeoColor stand-in.
+
+    `sector` pins a SLIDER bird to that sector instead of fetch_slider_map's
+    auto pick (see loop_plan); EUMETView has none to pin."""
     if sat_id in _EUMETVIEW_LAYERS:
         if _cancelled(keep_going):
             return None
@@ -7709,8 +7853,8 @@ def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None, near_ts=None,
                                    cache_only=cache_only)
     pid, label, missing = _slider_product_for(sat_id, product)
     got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid,
-                           near_ts=near_ts, cache_only=cache_only,
-                           keep_going=keep_going)
+                           near_ts=near_ts, sector=sector,
+                           cache_only=cache_only, keep_going=keep_going)
     if _cancelled(keep_going):
         return None
     if got is None and pid != _SLIDER_DEFAULT_PRODUCT:
@@ -7718,7 +7862,8 @@ def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None, near_ts=None,
         # whose newest slots are still uploading, an RGB this bird doesn't
         # render). A GeoColor map beats an empty one.
         got = fetch_slider_map(sat_id, extent, out_w, out_h, near_ts=near_ts,
-                               cache_only=cache_only, keep_going=keep_going)
+                               sector=sector, cache_only=cache_only,
+                               keep_going=keep_going)
         if _cancelled(keep_going):
             return None
         if got is not None:
@@ -11765,10 +11910,18 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # fetch_map_imagery_loop_multi's `reuse_blended`). The two never
             # mix: a bank deep enough to use skips the cache pass entirely.
             blended = bool(warm_loop)
+            # ONE PLAN PER PASS, still and loop alike (see loop_plan): a
+            # still off the 5-minute scan in front of a full-disk loop would
+            # be a frame from another clock, and the loop would step back in
+            # time when it landed.
+            cache_ids, cache_sector = (
+                (ids, None) if blended else
+                loop_plan(ids, ext, product, cache_only=True))
             warm = (None if blended else
-                    fetch_map_imagery_multi(ids, ext, lw, lh, product,
+                    fetch_map_imagery_multi(cache_ids, ext, lw, lh, product,
                                             cache_only=True,
-                                            keep_going=_wanted))
+                                            keep_going=_wanted,
+                                            sector=cache_sector))
             if warm is not None:
                 if hit is None:
                     pairs, cap, strip = _frame(*warm)
@@ -11777,8 +11930,9 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                         "", token)
                 warm = None
                 cached = fetch_map_imagery_loop_multi(
-                    ids, ext, lw, lh, product, num_frames=n_frames,
-                    cache_only=True, keep_going=_wanted)
+                    cache_ids, ext, lw, lh, product, num_frames=n_frames,
+                    cache_only=True, keep_going=_wanted,
+                    sector=cache_sector)
                 if len(cached) > 1 and _wanted():
                     # Bare, like the still below: MRMS and GLM are network, and
                     # this is the pass that promised not to be.
@@ -11806,10 +11960,12 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # bridge (above) -- that frame is doing this job already.
             if not _wanted():
                 return None
+            live_ids, live_sector = loop_plan(ids, ext, product)
             first, first_bare = None, False
             if hit is None:
-                first = fetch_map_imagery_multi(ids, ext, lw, lh, product,
-                                                keep_going=_wanted)
+                first = fetch_map_imagery_multi(live_ids, ext, lw, lh, product,
+                                                keep_going=_wanted,
+                                                sector=live_sector)
                 if first is not None and _wanted():
                     # Deliberately BARE. This still exists to get something on
                     # screen inside the boot window's ten seconds, and an MRMS
@@ -11963,13 +12119,14 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 threading.Thread(target=_early, daemon=True,
                                  name="sat-early-overlays").start()
 
-            raw_loop = fetch_map_imagery_loop_multi(ids, ext, lw, lh,
+            raw_loop = fetch_map_imagery_loop_multi(live_ids, ext, lw, lh,
                                                     product, num_frames=n_frames,
                                                     progress=_tick,
                                                     reuse=warm_loop,
                                                     reuse_blended=blended,
                                                     keep_going=_wanted,
-                                                    hold=_hold if plain else None)
+                                                    hold=_hold if plain else None,
+                                                    sector=live_sector)
             if not _wanted():
                 return None     # before the overlays, which are network too
             if not raw_loop:
