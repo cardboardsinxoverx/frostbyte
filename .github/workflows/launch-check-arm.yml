@@ -17,7 +17,9 @@ name: launch-check-arm
 #
 # Nothing is built and nothing is published. The artifact holds the app's log
 # and journal, fb_lastrun's crash reports (0.6.2+), Windows' crash/hang/
-# app-control/Defender events, WER reports, screenshots and a timeline.
+# app-control/Defender events, WER reports, a timeline and a process census
+# per launch, and captures of the app's window (the runner's screen itself is
+# Windows' first-run privacy page).
 #
 # Run it: Actions -> launch-check-arm -> Run workflow (repo + tag), or push a
 # change to this file on the arm-launch-check branch.
@@ -183,71 +185,162 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP "FrostByte"
           $cfg = Join-Path $env:APPDATA "frostbyte"
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          function Shot($name) {
+          # The runner's screen is Windows' first-run privacy page, over
+          # everything, so a screen grab shows only that. PrintWindow asks the
+          # app's own window to draw itself, covered or not.
+          $src = @'
+          using System; using System.Drawing; using System.Runtime.InteropServices;
+          public static class WinShot {
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+            public static Bitmap Grab(IntPtr h) {
+              RECT r;
+              if (!GetWindowRect(h, out r)) return null;
+              int w = r.R - r.L, ht = r.B - r.T;
+              if (w <= 0 || ht <= 0) return null;
+              Bitmap bmp = new Bitmap(w, ht);
+              bool ok;
+              using (Graphics g = Graphics.FromImage(bmp)) {
+                IntPtr dc = g.GetHdc();
+                ok = PrintWindow(h, dc, 2);   // PW_RENDERFULLCONTENT
+                g.ReleaseHdc(dc);
+              }
+              if (!ok) { bmp.Dispose(); return null; }
+              return bmp;
+            }
+          }
+          '@
+          try { Add-Type -TypeDefinition $src -ReferencedAssemblies System.Drawing }
+          catch { Write-Host "window capture unavailable: $_" }
+          $canGrab = [bool]('WinShot' -as [type])
+          # The app's window when there is one ($name.png), else the whole
+          # screen ($name-screen.png, most likely the privacy page).
+          function Shot($name, $appPid) {
             try {
+              if ($canGrab -and $appPid) {
+                $p = Get-Process -Id $appPid -ErrorAction SilentlyContinue
+                if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
+                  $bmp = [WinShot]::Grab($p.MainWindowHandle)
+                  if ($bmp) { $bmp.Save("$out\$name.png"); $bmp.Dispose(); return }
+                }
+              }
               $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
               $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
               $g = [System.Drawing.Graphics]::FromImage($bmp)
               $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-              $bmp.Save("$out\$name.png"); $g.Dispose(); $bmp.Dispose()
+              $bmp.Save("$out\$name-screen.png"); $g.Dispose(); $bmp.Dispose()
             } catch { Write-Host "screenshot $name failed: $_" }
           }
-          function Gui { @(Get-CimInstance Win32_Process -Filter "Name='FrostByte.exe'" |
-                           Where-Object { $_.CommandLine -like "*frostbyte_gui.py*" }) }
+          # Windows PowerShell 5.1 unrolls an array a function returns, and a
+          # lone CimInstance there has no .Count, so ONE running app counted
+          # as none: on 2026-09-29 0.6.1 ran for seven minutes and read "NEVER
+          # STARTED", was never stopped, and launch 2 was scored on it. Every
+          # call to Ours is wrapped in @().
+          #
+          # Ours: every process running an image from the install -- the app
+          # (FrostByte.exe), its lanes and Chromium's QtWebEngineProcess.exe.
+          function Ours { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$dir\*" } }
+          # The app THIS launch started: an install image running
+          # frostbyte_gui.py born after $since (never a leftover), or failing
+          # that the live pid the app wrote into its own log header.
+          function Find($since) {
+            $p = @(@(Ours) | Where-Object { $_.CommandLine -like "*frostbyte_gui.py*" -and $_.CreationDate -ge $since } |
+                   Sort-Object CreationDate)
+            if ($p.Count) { return @{ Id = [int]$p[0].ProcessId; Name = $p[0].Name; By = "the process list" } }
+            $log = "$cfg\logs\frostbyte.log"
+            if (Test-Path $log) {
+              $hdr = @(Select-String -Path $log -Pattern '^=== FrostByte (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+pid=(\d+)')
+              if ($hdr.Count) {
+                $m = $hdr[-1].Matches[0]
+                $at = [datetime]::ParseExact($m.Groups[1].Value, 'yyyy-MM-dd HH:mm:ss', $null)
+                $q = Get-Process -Id ([int]$m.Groups[2].Value) -ErrorAction SilentlyContinue
+                if ($q -and $at -ge $since.AddSeconds(-2)) { return @{ Id = $q.Id; Name = "$($q.ProcessName).exe"; By = "its log" } }
+              }
+            }
+            return $null
+          }
+          # Stop everything from the install; the count still running after.
+          function StopAll {
+            foreach ($i in 1..4) {
+              $p = @(Ours)
+              if (-not $p.Count) { return 0 }
+              foreach ($x in $p) { Stop-Process -Id $x.ProcessId -Force -ErrorAction SilentlyContinue }
+              Start-Sleep -Seconds 3
+            }
+            return @(Ours).Count
+          }
           function Watch($label, $seconds, $shots) {
+            $t0 = Get-Date
             Start-Process "$dir\launch.bat" -WorkingDirectory $dir
-            $t0 = Get-Date; $seen = $false; $end = "still running after $seconds s"; $lines = @()
+            $app = $null; $end = "still running after $seconds s"; $lines = @()
+            # procs-<label>.txt: every install process as it first appears, so
+            # a crash event's pid can be named (a lane, Chromium, the app).
+            $born = @{}; $census = @()
             $pending = New-Object System.Collections.ArrayList
             foreach ($x in $shots) { [void]$pending.Add($x) }
             while (((Get-Date) - $t0).TotalSeconds -lt $seconds) {
               Start-Sleep -Seconds 5
               $s = [int]((Get-Date) - $t0).TotalSeconds
               $free = [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
-              $gui = Gui
+              $procs = @(Ours)
+              foreach ($p in $procs) {
+                $id = [int]$p.ProcessId
+                if (-not $born.ContainsKey($id)) {
+                  $born[$id] = $true
+                  $cl = "$($p.CommandLine)"
+                  if ($cl.Length -gt 300) { $cl = $cl.Substring(0, 300) }
+                  $census += "{0,4} s  pid {1,6}  parent {2,6}  {3,-24} {4}" -f $s, $id, $p.ParentProcessId, $p.Name, $cl
+                }
+              }
               $last = ""
               if (Test-Path "$cfg\logs\frostbyte.log") {
                 $last = (Get-Content "$cfg\logs\frostbyte.log" -Tail 1 -ErrorAction SilentlyContinue) -join ""
                 if ($last.Length -gt 110) { $last = $last.Substring(0, 110) }
               }
-              if ($gui.Count) {
-                $seen = $true
-                $mb = [int]((Get-Process -Id $gui[0].ProcessId -ErrorAction SilentlyContinue).WorkingSet64 / 1MB)
-                $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($gui[0].ProcessId)").Count
-                $lines += "{0,4} s  up    app {1,5} MB  children {2,2}  free {3,6} MB  | {4}" -f $s, $mb, $kids, $free, $last
-              } elseif ($seen) {
-                $lines += "{0,4} s  GONE  free {1,6} MB  | {2}" -f $s, $free, $last
-                $end = "DIED about $s s after launch"
-                Shot "$label-after-death"
+              if (-not $app) { $app = Find $t0 }
+              $alive = $null
+              if ($app) { $alive = Get-Process -Id $app.Id -ErrorAction SilentlyContinue }
+              if ($alive) {
+                $mb = [int]($alive.WorkingSet64 / 1MB)
+                $kids = @($procs | Where-Object { $_.ParentProcessId -eq $app.Id }).Count
+                $all = [int](($procs | Measure-Object -Property WorkingSetSize -Sum).Sum / 1MB)
+                $lines += "{0,4} s  up    app {1,5} MB  children {2,2}  all {3,3} procs {4,5} MB  free {5,6} MB  | {6}" -f $s, $mb, $kids, $procs.Count, $all, $free, $last
+              } elseif ($app) {
+                $lines += "{0,4} s  GONE  {1,3} procs left  free {2,6} MB  | {3}" -f $s, $procs.Count, $free, $last
+                $end = "DIED about $s s after launch ($($app.Name) pid $($app.Id))"
+                Shot "$label-after-death" $null
                 break
               } else {
-                $lines += "{0,4} s  not started  free {1,6} MB" -f $s, $free
+                $lines += "{0,4} s  not started  {1,3} procs  free {2,6} MB" -f $s, $procs.Count, $free
               }
               while ($pending.Count -and $s -ge $pending[0]) {
-                Shot ("$label-{0:D3}s" -f $pending[0]); $pending.RemoveAt(0)
+                Shot ("$label-{0:D3}s" -f $pending[0]) $(if ($app) { $app.Id })
+                $pending.RemoveAt(0)
               }
             }
-            if (-not $seen) { $end = "NEVER STARTED (no FrostByte.exe running frostbyte_gui.py)" }
-            Shot "$label-end"
+            if (-not $app) { $end = "NEVER STARTED (nothing from the install ran frostbyte_gui.py, and its log names no live pid)" }
+            elseif ($end -like "still running*") { $end += " ($($app.Name) pid $($app.Id), found by $($app.By))" }
+            Shot "$label-end" $(if ($app) { $app.Id })
             $lines += "==> $label : $end"
             $lines | Out-File "$out\timeline-$label.txt" -Encoding utf8
+            $census | Out-File "$out\procs-$label.txt" -Encoding utf8
             $lines | ForEach-Object { Write-Host $_ }
             return $end
           }
           $first = Watch "launch1" ([int]$env:WATCH_S) @(20, 45, 90, 150, 240, 330)
-          $killed = $false
-          if ((Gui).Count) {
-            Get-Process -Name FrostByte -ErrorAction SilentlyContinue | Stop-Process -Force
-            $killed = $true
-            Start-Sleep -Seconds 5
-          }
+          $left = StopAll
+          if ($left) { Write-Host "::warning::$left process(es) from launch 1 would not stop" }
           # A launch WE ended must not look like a crash to the next one (0.6.2+
           # would stop on its "didn't finish starting" box, which nobody clicks).
-          if ($killed -and (Test-Path "$cfg\launch_state.json")) {
+          # One that died on its own keeps its record: launch 2 should report it.
+          if ($first -like "still running*" -and (Test-Path "$cfg\launch_state.json")) {
             Copy-Item "$cfg\launch_state.json" "$out\launch_state-launch1.json"
             Remove-Item "$cfg\launch_state.json"
           }
           $second = Watch "launch2" 240 @(30, 90, 180)
-          Get-Process -Name FrostByte -ErrorAction SilentlyContinue | Stop-Process -Force
+          $left = StopAll
+          if ($left) { Write-Host "::warning::$left process(es) from launch 2 would not stop" }
           "launch 1: $first`nlaunch 2: $second" | Out-File "$out\outcome.txt" -Encoding utf8
           # .NET writes UTF-8 without a BOM; 5.1's Out-File would add one.
           [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "first=$first`n")
@@ -266,9 +359,27 @@ jobs:
           $env:ECCODES_DEFINITION_PATH = "$e\Library\share\eccodes\definitions"
           $p = Start-Process "$e\python.exe" -ArgumentList '-X', 'faulthandler', '-s', "`"$dir\app\frostbyte_gui.py`"" `
             -WorkingDirectory "$dir\app" -RedirectStandardOutput "$out\console.out" -RedirectStandardError "$out\console.err" -PassThru
-          $p.WaitForExit(300000) | Out-Null
+          # Same census as the launches (procs-python.txt).
+          $t0 = Get-Date; $born = @{}; $census = @()
+          while (-not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt 300) {
+            Start-Sleep -Seconds 5
+            $s = [int]((Get-Date) - $t0).TotalSeconds
+            foreach ($q in @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$dir\*" })) {
+              $id = [int]$q.ProcessId
+              if (-not $born.ContainsKey($id)) {
+                $born[$id] = $true
+                $cl = "$($q.CommandLine)"
+                if ($cl.Length -gt 300) { $cl = $cl.Substring(0, 300) }
+                $census += "{0,4} s  pid {1,6}  parent {2,6}  {3,-24} {4}" -f $s, $id, $q.ParentProcessId, $q.Name, $cl
+              }
+            }
+          }
+          $census | Out-File "$out\procs-python.txt" -Encoding utf8
           if ($p.HasExited) { Write-Host ("python.exe exited with 0x{0:X8}" -f $p.ExitCode) }
-          else { Write-Host "python.exe still running after 300 s"; Stop-Process -Id $p.Id -Force }
+          else { Write-Host "python.exe still running after 300 s" }
+          foreach ($q in @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$dir\*" })) {
+            Stop-Process -Id $q.ProcessId -Force -ErrorAction SilentlyContinue
+          }
           Write-Host "---- stderr (tail)"; Get-Content "$out\console.err" -Tail 120 -ErrorAction SilentlyContinue
           exit 0
 
@@ -307,12 +418,23 @@ jobs:
           $sum = @("## FrostByte launch check on Windows on ARM", "")
           if (Test-Path "$out\release.txt") { $sum += "Installed: ``$(Get-Content "$out\release.txt")``", "" }
           if (Test-Path "$out\outcome.txt") { $sum += '```'; $sum += Get-Content "$out\outcome.txt"; $sum += '```' }
-          foreach ($f in "timeline-launch1.txt", "imports.txt", "webengine-software.txt", "webengine-gpu.txt") {
+          foreach ($f in "timeline-launch1.txt", "timeline-launch2.txt", "imports.txt", "webengine-software.txt", "webengine-gpu.txt") {
             if (Test-Path "$out\$f") { $sum += "", "### $f", '```'; $sum += Get-Content "$out\$f" -TotalCount 80; $sum += '```' }
           }
           $crash = Get-WinEvent -FilterHashtable @{ LogName = "Application"; ProviderName = "Application Error"; StartTime = $start } -ErrorAction SilentlyContinue
           $sum += "", "### Application Error events: $(@($crash).Count)"
-          foreach ($c in @($crash | Select-Object -First 5)) { $sum += '```'; $sum += ($c.Message -split "`n" | Select-Object -First 8); $sum += '```' }
+          foreach ($c in @($crash | Select-Object -First 5)) {
+            $sum += '```'; $sum += ($c.Message -split "`n" | Select-Object -First 8)
+            # Name the process from the census: the app, a lane, or Chromium.
+            if ($c.Message -match 'Faulting process id: 0x([0-9A-Fa-f]+)') {
+              $fp = [Convert]::ToInt32($Matches[1], 16)
+              $who = @(Get-ChildItem "$out\procs-*.txt" -ErrorAction SilentlyContinue |
+                       Select-String -Pattern "pid\s+$fp\s" | Select-Object -First 1)
+              if ($who.Count) { $sum += "pid $fp was: $($who[0].Filename): $($who[0].Line.Trim())" }
+              else { $sum += "pid $fp is not in any census" }
+            }
+            $sum += '```'
+          }
           # Newest first: frostbyte.log is the last start (launch 2, or the
           # python.exe run), and the first launch is a generation or two back.
           foreach ($n in "", ".1", ".2", ".3") {
