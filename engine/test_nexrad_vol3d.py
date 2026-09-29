@@ -440,6 +440,18 @@ for (const mode of [0, 1, 2]) {
   const a = []; for (let q = 3; q < px.length; q += 4) a.push(px[q]);
   out['m' + mode] = {center: px[(15 * 40 + 20) * 4 + 3],
                      corner: px[3], lit: a.filter(v => v > 0).length};
+  /* the sharp pass: the same picture a row at a time, read smooth */
+  const whole = new Uint8ClampedArray(40 * 30 * 4);
+  ctx.PX = whole;
+  vm.runInContext('softMarch(PX, 40, 30, 0, 30, true)', ctx);
+  const rows = new Uint8ClampedArray(40 * 30 * 4);
+  for (let y = 0; y < 30; y++) {
+    ctx.PX = rows.subarray(y * 40 * 4);
+    ctx.Y = y;
+    vm.runInContext('softMarch(PX, 40, 30, Y, Y + 1, true)', ctx);
+  }
+  out['m' + mode].banded = whole.every((v, i) => v === rows[i]);
+  out['m' + mode].smooth = whole[(15 * 40 + 20) * 4 + 3];
 }
 process.stdout.write(JSON.stringify(out));
 """
@@ -466,3 +478,8 @@ def test_the_cpu_path_draws_every_look_where_the_gpu_is_off(tmp_path):
         assert got[mode]["corner"] == 0, mode
         assert 0 < got[mode]["lit"] < 40 * 30, mode
     assert got["m1"]["center"] == 255 and got["m2"]["center"] == 255
+    # held still, the page marches the picture again at full size, a band
+    # of rows per frame and read smooth: the bands add up to the whole
+    for mode in ("m0", "m1", "m2"):
+        assert got[mode]["banded"], mode
+        assert got[mode]["smooth"] > 0, mode

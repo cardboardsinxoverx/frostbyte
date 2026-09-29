@@ -172,8 +172,14 @@ def fingerprint():
     """
     # sys.prefix: the dev venv and the shipped env carry the same
     # PyQt6-WebEngine version but different Qt builds, and one's verdict
-    # turned the GPU on in the other (0.5.5).
-    parts = [sys.platform, "epoch " + PROBE_EPOCH, "prefix " + sys.prefix]
+    # turned the GPU on in the other (0.5.5). Resolved, because one env has
+    # many spellings: Evan's dev tree is reached through a symlink
+    # (/media/evan/Main/frostbyte/frostbyte_project -> /mnt/fast/...), and a
+    # verdict written through one spelling read as "never asked" through the
+    # other -- that launch ran in software (the 3D radar volume drew on the
+    # CPU) and re-probed, flipping the verdict for the next one.
+    parts = [sys.platform, "epoch " + PROBE_EPOCH,
+             "prefix " + os.path.realpath(sys.prefix)]
     try:
         parts.append(os.uname().release)
     except AttributeError:

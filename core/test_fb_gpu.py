@@ -168,3 +168,18 @@ def test_a_verdict_belongs_to_one_runtime(cfg, monkeypatch):
     assert fb_gpu.verdict() is True
     monkeypatch.setattr(fb_gpu.sys, "prefix", "/some/other/env")
     assert fb_gpu.verdict() is None
+
+
+def test_a_symlinked_spelling_of_the_same_env_shares_its_verdict(
+        cfg, tmp_path, monkeypatch):
+    """Evan's tree is reached as /media/evan/Main/... -> /mnt/fast/...; a
+    launch through one spelling must not read the other's verdict as
+    "never asked" (that launch runs in software and re-probes)."""
+    env = tmp_path / "env"
+    env.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(env, target_is_directory=True)
+    monkeypatch.setattr(fb_gpu.sys, "prefix", str(env))
+    _verdict(cfg, True)
+    monkeypatch.setattr(fb_gpu.sys, "prefix", str(link))
+    assert fb_gpu.verdict() is True
