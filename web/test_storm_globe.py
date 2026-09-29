@@ -340,6 +340,140 @@ def test_a_forecast_that_starts_somewhere_else_is_not_drawn(monkeypatch):
     assert "nm from the current fix" in st.get("no_fcst", ""), st.get("no_fcst")
 
 
+# ---------------------------------------------------------------------------
+# The OFCI gap: between a synoptic hour and its OFCL
+# ---------------------------------------------------------------------------
+def _gap_cycles():
+    from datetime import datetime, timedelta, timezone
+    old = (datetime.now(timezone.utc).replace(minute=0, second=0,
+                                              microsecond=0)
+           - timedelta(hours=8))
+    return old, old + timedelta(hours=6)
+
+
+def _ofcl_pos(tau):
+    """The fixture OFCL's position at `tau` h: 20.0N 150.0W, running
+    north-northwest at a steady clip."""
+    return 20.0 + tau * 0.1, -(150.0 + tau * 0.2)
+
+
+def _gap_adeck(with_ofcl=True):
+    """What the a-deck holds from ~H+1 to ~H+3 after a synoptic hour: the
+    previous cycle's OFCL, with NHC's radii out to 120 h, and the new
+    cycle's OFCI only, which is that forecast re-interpolated one step on
+    and carries radii only to 72 h (blank rows past it, as the real deck
+    has them)."""
+    old, new = _gap_cycles()
+    rows = []
+
+    def row(cyc, tech, tau, lat, lon, q):
+        rows.append("EP, 17, {}, 03, {}, {:3d}, {}N, {}W, 90, 960, HU, "
+                    "34, NEQ, {:4d}, {:4d}, {:4d}, {:4d}, 1010, 200, 25"
+                    .format(cyc.strftime("%Y%m%d%H"), tech, tau,
+                            int(round(lat * 10)), int(round(-lon * 10)),
+                            *q))
+    taus = (0, 12, 24, 36, 48, 60, 72, 96, 120)
+    if with_ofcl:
+        for tau in taus:
+            row(old, "OFCL", tau, *_ofcl_pos(tau), (100, 100, 100, 100))
+    for tau in taus:
+        # the old forecast shifted six hours on, and a tail it cannot fill
+        lat, lon = _ofcl_pos(min(tau + 6, 120))
+        row(new, "OFCI", tau, lat, lon,
+            (90, 90, 90, 90) if tau <= 72 else (0, 0, 0, 0))
+    return "\n".join(rows)
+
+
+def _gap_bdeck():
+    """The analysis at the new synoptic hour, where the OFCL put the storm
+    for it."""
+    _old, new = _gap_cycles()
+    lat, lon = _ofcl_pos(6)
+    return "\n".join(
+        "EP, 17, {}, , BEST,   0, {}N, {}W, 90, 960, HU, {:2d}, NEQ, "
+        "{:4d}, {:4d}, {:4d}, {:4d}, 1010, 200, 25, 0, 0, E, 0, , 0, 0"
+        .format(new.strftime("%Y%m%d%H"), int(round(lat * 10)),
+                int(round(-lon * 10)), rad, *q)
+        for rad, q in ((34, (80, 70, 60, 50)), (50, (40, 35, 30, 25))))
+
+
+def test_an_ofci_only_cycle_does_not_replace_the_ofcl_in_effect():
+    """POLO and NOLO, 2026-09-29 12-15Z. The 12Z cycle held OFCI and no
+    OFCL, and the globe drew the OFCI: POLO's line stopped on the left wall
+    of NHC's cone two degrees short of its tip, and NOLO's day-4 and day-5
+    points lost their rings (OFCI carries radii only to 72 h). At 15Z OFCL
+    landed and both came back, so every six hours they came and went. The
+    forecast in effect is the older cycle's OFCL, the one the cone is."""
+    import tc_discussion as td
+    old, _new = _gap_cycles()
+    rows = td.parse_atcf(_gap_adeck())
+    pts, cyc = G._forecast_track(rows)
+    assert cyc == old, "the OFCI-only cycle stood in for the OFCL in effect"
+    assert [p["tau_h"] for p in pts][-2:] == [96, 120]
+    radii = G._ofcl_radii(rows, cyc, 34)
+    assert radii.get(96) and radii.get(120), "day 4-5 wind field missing"
+
+
+def test_ofci_is_still_the_last_resort():
+    """A deck with no OFCL in reach still draws its OFCI rather than no
+    official line at all."""
+    import tc_discussion as td
+    _old, new = _gap_cycles()
+    pts, cyc = G._forecast_track(td.parse_atcf(_gap_adeck(with_ofcl=False)))
+    assert cyc == new and len(pts) >= 2
+
+
+def test_the_gap_draws_the_ofcl_from_the_fix_with_its_whole_wind_field(
+        monkeypatch):
+    """End to end through storm_layers: the line is the OFCL's, hour 0 sits
+    on the newer fix with the ANALYZED wind field there (not the OFCL's
+    six-hour-old hour 0), and every forecast point to 120 h has rings."""
+    import tc_discussion as td
+    _old, new = _gap_cycles()
+    monkeypatch.setattr(td, "fetch_bdeck", lambda sid: _gap_bdeck())
+    monkeypatch.setattr(td, "fetch_adeck", lambda sid: _gap_adeck())
+    monkeypatch.setattr(td, "spliced_adeck", lambda sid: (None, None, None))
+    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": ([], None))
+    monkeypatch.setattr(G, "_jtwc_forecast", lambda sid, basin: ([], None))
+    lat, lon = _ofcl_pos(6)
+    st = _sys("EP172026", "EP")
+    st.update(lat=lat, lon=lon, vmax=90.0,
+              fix_t=new.strftime("%Y-%m-%dT%H:%M:%S.000Z"))
+    G.storm_layers(st)
+    assert "no_fcst" not in st, st.get("no_fcst")
+    taus = [p["tau"] for p in st["fcst"]]
+    assert taus == [0, 12, 24, 36, 48, 60, 72, 96, 120], taus
+    assert (st["fcst"][0]["lat"], st["fcst"][0]["lon"]) == (lat, lon)
+    assert st["fcst"][0]["radii"]["34"] == [80.0, 70.0, 60.0, 50.0]
+    assert st["fcst"][0]["radii"]["50"] == [40.0, 35.0, 30.0, 25.0]
+    for p in st["fcst"][1:]:
+        assert p["radii"].get("34") == [100.0] * 4, p
+    assert "r34_hold" not in st, "the envelope held radii NHC forecast"
+
+
+def test_the_anchor_is_measured_at_the_fixes_own_hour():
+    """With the older OFCL drawn through the gap, the fix is six hours
+    newer than its hour 0. A storm moving 50 kt is 300 nm from that hour 0
+    and would have lost its line for the whole gap; measured where the
+    forecast put it for the fix's hour it is on the line. A forecast that
+    really is somewhere else is still refused."""
+    fc = [{"tau_h": 0, "lat": 30.0, "lon": -70.0},
+          {"tau_h": 12, "lat": 36.0, "lon": -60.0}]
+    lat, lon = G._track_at(fc, 6)
+    assert G._haversine_nm(30.0, -70.0, lat, lon) > G.FORECAST_ANCHOR_NM
+    assert G._forecast_is_current(fc, 6.0, lat, lon)[0] is False
+    assert G._forecast_is_current(fc, 6.0, lat, lon, lead_h=6.0) == (True, "")
+    ok, why = G._forecast_is_current(fc, 6.0, 20.0, -90.0, lead_h=6.0)
+    assert not ok and "nm from the current fix" in why
+
+
+def test_the_anchor_crosses_the_dateline_the_short_way():
+    fc = [{"tau_h": 0, "lat": 20.0, "lon": 179.0},
+          {"tau_h": 12, "lat": 20.0, "lon": -179.0}]
+    lat, lon = G._track_at(fc, 6)
+    assert abs(((lon + 180.0) % 360.0) - 180.0) > 179.9, lon
+
+
 def test_a_stale_plume_is_withheld_and_said_so(monkeypatch):
     """Dolly's models kept running twenty hours after the last advisory, so
     the clock alone let a plume through that started where the storm had
