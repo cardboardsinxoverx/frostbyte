@@ -341,9 +341,29 @@ def _probe():
     return 0 if done["v"] else 1
 
 
+def _probe_and_exit():
+    """Run the probe, then leave WITHOUT the interpreter's teardown.
+
+    A normal exit tears the web view, its page and the profile down in
+    whatever order Python's shutdown collects them, and QtWebEngine does not
+    survive every order. On Windows on ARM (the 2026-09-29 launch check) the
+    probe timed out and then aborted in Qt6Core.dll on the way out
+    (0xC0000409): a crash in Windows' Application log, and no verdict, so every
+    launch asked again and crashed again. Everything the probe exists to do is
+    done by now -- the verdict file is written and closed before judge()
+    quits -- so there is nothing left for a teardown to finish."""
+    code = _probe()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    os._exit(code)
+
+
 if __name__ == "__main__":
     if "--probe" in sys.argv:
-        sys.exit(_probe())
+        _probe_and_exit()
     print(json.dumps({"setting": setting(), "verdict": verdict(),
                       "flags": chromium_flags(),
                       "needs_probe": needs_probe()}))
