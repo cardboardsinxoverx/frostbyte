@@ -1122,6 +1122,147 @@ def test_pane_drawn_frames_are_the_panes_shape_and_keyed_apart():
     assert rn.panel_frame_path('KHTX', 'N0B', v, True, view_km=300) != p
 
 
+# --- the Smooth switch (render_ppi's smooth, smooth_gates) -------------------
+def _smooth_at(az_edges, rng_edges, data, az_deg, r_km, rf=None):
+    """smooth_gates at one point: a 1x1 grid whose pixel center is there."""
+    import numpy as np
+    x = r_km * 1000.0 * np.sin(np.radians(az_deg))
+    y = r_km * 1000.0 * np.cos(np.radians(az_deg))
+    img, rfi = rn.smooth_gates(az_edges, rng_edges, data, (x - 1, x + 1),
+                               (y - 1, y + 1), 1, 1, rf=rf)
+    v = None if img.mask[0, 0] else float(img[0, 0])
+    return v, (None if rfi is None else not bool(rfi.mask[0, 0]))
+
+
+def _block_scan():
+    """1 deg x 1 km gates; echo only in radials 10-19 (10-20 deg) and gates
+    40-49 (40-50 km), valued by gate index."""
+    import numpy as np
+    az = np.arange(0.0, 361.0, 1.0)
+    rng = np.arange(0.0, 101.0, 1.0)
+    vals = np.tile(np.arange(100, dtype=float), (360, 1))
+    mask = np.ones(vals.shape, dtype=bool)
+    mask[10:20, 40:50] = False
+    return az, rng, np.ma.masked_array(vals, mask=mask)
+
+
+def test_smoothing_blends_values_between_gate_centers():
+    az, rng, data = _block_scan()
+    # on a gate's center: the gate's own value
+    assert _smooth_at(az, rng, data, 15.5, 44.5)[0] == pytest.approx(44.0)
+    # halfway between two gate centers: their mean -- values blend, not
+    # colors, so the pixel is still a value on the product's scale
+    assert _smooth_at(az, rng, data, 15.5, 45.0)[0] == pytest.approx(44.5)
+    assert _smooth_at(az, rng, data, 15.5, 45.25)[0] == pytest.approx(44.75)
+
+
+def test_smoothing_keeps_the_echo_edge_where_the_blocks_had_it():
+    """A pixel is echo where at least half its footprint is: the edge stays
+    halfway between the last gate and its empty neighbor (the flat draw's
+    edge), rounded, and nothing leaks past it."""
+    az, rng, data = _block_scan()
+    assert _smooth_at(az, rng, data, 15.5, 49.8)[0] == pytest.approx(49.0)
+    assert _smooth_at(az, rng, data, 15.5, 50.3)[0] is None
+    assert _smooth_at(az, rng, data, 19.8, 45.5)[0] is not None
+    assert _smooth_at(az, rng, data, 20.3, 45.5)[0] is None
+    assert _smooth_at(az, rng, data, 60.0, 45.5)[0] is None
+
+
+def test_smoothing_wraps_north_and_starts_anywhere():
+    """Level III radials start wherever the antenna was; the circle closes
+    across 360/0 as anywhere else."""
+    import numpy as np
+    start = 184.0
+    az = (start + np.arange(0.0, 361.0, 1.0)) % 360.0
+    rng = np.arange(0.0, 11.0, 1.0)
+    cen = (az[:-1] + 0.5) % 360.0
+    vals = np.where(np.isclose(cen, 359.5), 10.0,
+                    np.where(np.isclose(cen, 0.5), 20.0, 0.0))
+    data = np.ma.masked_array(np.tile(vals[:, None], (1, 10)))
+    assert _smooth_at(az, rng, data, 0.0, 5.5)[0] == pytest.approx(15.0)
+    assert _smooth_at(az, rng, data, 359.5, 5.5)[0] == pytest.approx(10.0)
+
+
+def test_smoothing_does_not_bridge_missing_radials():
+    """A 10 deg hole in the scan is a hole, not a blend of its two sides."""
+    import numpy as np
+    az = np.concatenate((np.arange(0.0, 101.0, 1.0),
+                         np.arange(110.0, 361.0, 1.0)))
+    rng = np.arange(0.0, 11.0, 1.0)
+    n = len(az) - 1
+    data = np.ma.masked_array(np.full((n, 10), 30.0))
+    data[100, :] = np.ma.masked                     # the hole's own radial
+    assert _smooth_at(az, rng, data, 105.0, 5.5)[0] is None
+    assert _smooth_at(az, rng, data, 99.7, 5.5)[0] == pytest.approx(30.0)
+
+
+def test_smoothing_carries_the_range_folded_gates():
+    import numpy as np
+    az, rng, data = _block_scan()
+    rf = np.zeros(data.shape, dtype=bool)
+    rf[30:40, 40:50] = True
+    assert _smooth_at(az, rng, data, 35.5, 45.5, rf=rf)[1] is True
+    # an echo pixel is never also painted folded
+    assert not _smooth_at(az, rng, data, 15.5, 45.5, rf=rf)[1]
+
+
+def test_smoothed_frames_keep_a_cache_slot_of_their_own():
+    v = _dt.datetime(2026, 9, 28, 12, 0, tzinfo=_dt.timezone.utc)
+    flat = rn.panel_frame_path('KBIS', 'N0B', v, True, overlay=True,
+                               vector_map=True)
+    sm = rn.panel_frame_path('KBIS', 'N0B', v, True, overlay=True,
+                             vector_map=True, smooth=True)
+    assert sm == flat[:-4] + "_sm.png"
+    l2 = rn.panel_frame_path('KBIS', 'L2VEL@0.5', v, True, smooth=True,
+                             stamp="20260928_120000")
+    assert l2.endswith("_sm.png")
+    # classes are drawn one way only, so they keep one slot
+    for code in ('HHC', 'NVW'):
+        assert rn.panel_frame_path('KBIS', code, v, True, smooth=True) == \
+            rn.panel_frame_path('KBIS', code, v, True)
+
+
+def test_a_smoothed_frame_carries_layers_that_register(tmp_path, monkeypatch):
+    """The threshold layers are saved off the same resampled field, so the
+    viewer's floor and hover read what the smoothed picture shows."""
+    import numpy as np
+    from PIL import Image
+    import nexrad_tools as nt
+    data = np.ma.array(np.tile(np.linspace(-20, 60, 40), (36, 1)))
+    monkeypatch.setattr(rn, "read_level3", lambda _p: dict(
+        kind="radial", az=np.linspace(0, 360, 37), rng=np.linspace(0, 200, 41),
+        data=data, rf=None, valid=None, el=0.5, lat=None, lon=None,
+        vcp=212, op_mode=2))
+    monkeypatch.setenv("FB_NO_TOPO", "1")
+    frames = {}
+    for sm in (False, True):
+        frame = str(tmp_path / f"f{int(sm)}.png")
+        rn.render_ppi("x.nids", "KHTX", "N0B", frame, wwa=False,
+                      counties=False, view_km=300, aspect=2.0, pane_h=300,
+                      layers_to=frame, smooth=sm)
+        frames[sm] = frame
+    clear_p, idx_p = nt.layer_paths(frames[True])
+    F = np.asarray(Image.open(frames[True]).convert("RGB"))
+    C = np.asarray(Image.open(clear_p).convert("RGB"))
+    I = np.asarray(Image.open(idx_p).convert("L"))
+    assert F.shape == C.shape and I.shape == F.shape[:2]
+    assert (I > 0).any()
+    same = np.all(F == C, axis=2)
+    assert (I[same] == 0).mean() > 0.97, "an index where the echo is not"
+    assert (I[~same] > 0).mean() > 0.97, "echo with no index under it"
+    flat = np.asarray(Image.open(frames[False]).convert("RGB"))
+    assert flat.shape == F.shape and (flat != F).any(), "smooth drew nothing new"
+
+
+def test_the_cli_asks_for_smoothing(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(rn, "panel", lambda *a, **kw: seen.update(kw))
+    rn.main(["KBIS", "N0B", "--panel", "--smooth"])
+    assert seen["smooth"] is True
+    rn.main(["KBIS", "N0B", "--panel"])
+    assert seen["smooth"] is False
+
+
 def test_a_frames_layers_are_pruned_with_it(tmp_path):
     import time as _t
     d = str(tmp_path)

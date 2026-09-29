@@ -16258,6 +16258,12 @@ def _nexrad_motion_key(owner, code):
     return _nexrad_motion_spec(owner) if l2 and l2[0] == "SRV" else None
 
 
+def _nexrad_smooth_of(owner):
+    """The rail's Smooth switch, as the lanes are asked for it -- False on a
+    host without one (tests borrow _nexrad_panel_args onto stand-ins)."""
+    return bool(getattr(owner, "_radar_nexrad_smooth_on", False))
+
+
 def _nexrad_render_jobs(panes):
     """Workers each pane's lane forks for the loop behind its newest frame
     (radar_nexrad --jobs): half the cores, shared by the panes loading at
@@ -30565,6 +30571,24 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_nexrad_wwa.toggled.connect(
             lambda _on: self._nexrad_panel_reload())
         orow.addWidget(self.radar_nexrad_wwa)
+        # GR2Analyst's smoothing: the gates blended between their centers
+        # onto the frame's pixels instead of drawn as blocks (radar_nexrad
+        # --smooth), Level II and Level III alike. A re-render, like
+        # Warnings; its own settings key, like Storms.
+        self.radar_nexrad_smooth = _switch("Smooth", width=84)
+        self.radar_nexrad_smooth.setChecked(
+            bool(getattr(self, "_radar_nexrad_smooth_on", False)))
+        self.radar_nexrad_smooth.setProperty(self._UI_STATE_SKIP, True)
+        self.radar_nexrad_smooth.setToolTip(
+            "Smooth the scans: each pixel blends the gates around it, the "
+            "way GR2Analyst's smoothing does, instead of every gate drawn "
+            "as a block. Values are blended, then colored, so the colors "
+            "stay the scale's, and the threshold and the value under the "
+            "cursor read the smoothed field. Level II and Level III, every "
+            "pane; hydrometeor type stays blocky (it is classes). Flipping "
+            "it re-renders the loaded product.")
+        self.radar_nexrad_smooth.toggled.connect(self._on_nexrad_smooth)
+        orow.addWidget(self.radar_nexrad_smooth)
         # GLM flashes over every pane, laid on live (fb_nexrad_glm): no
         # re-render, so unlike Warnings it flips at once.
         self.radar_nexrad_glm = _switch("Lightning", width=100)
@@ -31160,11 +31184,26 @@ class WeatherLauncherApp(QMainWindow):
                     getattr(self, "_radar_nexrad_panes", 1)))]
         if not wwa:
             args.append("--no-wwa")
+        if _nexrad_smooth_of(self):
+            args.append("--smooth")
         l2 = _nexrad_l2(code)
         if l2 is not None and l2[0] == "SRV":
             args += ["--motion", _nexrad_motion_spec(self)]
         # No --threshold: the viewer applies it (see _nexrad_apply_floors).
         return args
+
+    def _on_nexrad_smooth(self, on):
+        """The Smooth switch: saved at once, and every pane re-rendered in
+        the other look (a frame's cache slot carries it, radar_nexrad's
+        _sm, so a flip back replays what was drawn before)."""
+        self._radar_nexrad_smooth_on = bool(on)
+        try:
+            self._update_config(radar_nexrad_smooth=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
+        # The main pane's sig is the catch-up's 4-tuple, so its reload is
+        # forced; the linked panes' sigs carry the flag and follow.
+        self._nexrad_panel_reload(force=True)
 
     def _on_nexrad_glm(self, on):
         """The Lightning switch: the pane lays GLM on (or takes it off)."""
@@ -31286,7 +31325,8 @@ class WeatherLauncherApp(QMainWindow):
             pane = viewer.pane(i)
             code = prods[i]
             sig = (icao, code, n, wwa, self._nexrad_aspect(),
-                   self._nexrad_pane_h(), _nexrad_motion_key(self, code))
+                   self._nexrad_pane_h(), _nexrad_motion_key(self, code),
+                   _nexrad_smooth_of(self))
             if refresh:
                 if pane.sig == sig and pane.proc is None and pane.frames:
                     pane.refresh()
@@ -35238,6 +35278,8 @@ class WeatherLauncherApp(QMainWindow):
         self._radar_nexrad_thr_on = bool(data.get("radar_nexrad_thr_on",
                                                   False))
         self._radar_nexrad_storms_on = bool(data.get("radar_nexrad_storms",
+                                                     False))
+        self._radar_nexrad_smooth_on = bool(data.get("radar_nexrad_smooth",
                                                      False))
         vals = data.get("radar_nexrad_thr_vals")
         self._radar_nexrad_thr_vals = {}

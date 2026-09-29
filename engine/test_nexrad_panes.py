@@ -142,7 +142,7 @@ class _Owner:
                   "_on_nexrad_threshold",
                   "_nexrad_panes_reload", "_nexrad_site_now",
                   "_nexrad_tilt", "_pick_nexrad_l2", "_pick_nexrad_tilt",
-                  "_on_nexrad_motion"):
+                  "_on_nexrad_motion", "_on_nexrad_smooth"):
         locals()[_name] = getattr(W, _name)
     _nexrad_family = staticmethod(W._nexrad_family)
     for _name in ("NEXRAD_PANE_COUNTS", "NEXRAD_PANE_DEFAULTS",
@@ -203,6 +203,32 @@ def test_a_product_pick_goes_to_the_picked_pane(monkeypatch):
     started.clear()
     o._nexrad_panes_reload()
     assert started == []
+
+
+def test_the_smooth_switch_rerenders_every_pane_smoothed(monkeypatch):
+    """Smooth is a re-render, like Warnings: saved at once under its own
+    key, the main pane reloaded, and each linked pane restarted with
+    --smooth (its sig carries the flag, so a flip is not "already
+    showing this")."""
+    started = _lanes(monkeypatch)
+    o = _Owner()
+    assert "--smooth" not in o._nexrad_panel_args("KHTX", "N0B", 24, True)
+    o._pick_nexrad_panes(2)
+    assert started and "--smooth" not in started[-1]
+    started.clear()
+    o._on_nexrad_smooth(True)
+    assert o.saved["radar_nexrad_smooth"] is True and o.main_reloads == 1
+    assert "--smooth" in o._nexrad_panel_args("KHTX", "L2VEL@0.5", 24, True)
+    o._nexrad_panes_reload()          # what the real main reload goes on to
+    assert [a[2] for a in started] == ["N0G"]
+    assert "--smooth" in started[0]
+    started.clear()
+    o._nexrad_panes_reload()
+    assert started == [], "nothing changed: nothing restarts"
+    o._on_nexrad_smooth(False)
+    o._nexrad_panes_reload()
+    assert o.saved["radar_nexrad_smooth"] is False
+    assert len(started) == 1 and "--smooth" not in started[0]
 
 
 def test_every_pane_draws_one_window_and_the_floor_is_not_a_render(
