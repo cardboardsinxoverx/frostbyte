@@ -1,6 +1,6 @@
 ===============================================================================
                     FrostByte  —  Weather Visualization Suite
-                              Version 0.6.1 (Beta)
+                              Version 0.6.2 (Beta)
                                   README.txt
 ===============================================================================
 
@@ -84,9 +84,19 @@ docs/userguide/frostbyte_userguide.pdf.
   bottom of the window. When it finishes, the image (or animation) appears on
   the PREVIEW tab, which comes to the front by itself.
 
+  The loading window stays up while the app builds the globe's world
+  satellite imagery and lays the live sky over it: about three to four
+  minutes on a first launch, or the first of the day, with the line under
+  the bar counting the world's tiles in. Let it finish; closing it cancels
+  the launch.
+
   A relaunch is quicker than the first launch: when the world satellite
   imagery the last session left on disk is still whole and under two hours
   old, the app opens on it and refreshes it behind the window.
+
+  The very first time, a short tour walks around the window, one control at
+  a time (Next / Back, Esc to leave it). "Take the tour" on the ? menu brings
+  it back.
 
   IMPORTANT: allow the first render to finish. Because it is downloading data,
   it may sit for a while before the progress bar moves. This is expected.
@@ -156,7 +166,8 @@ docs/userguide/frostbyte_userguide.pdf.
                       and Level II at every tilt, with dealiased and
                       storm-relative velocity, column products, cross-
                       sections, a 3D volume, GLM lightning, storm
-                      attributes and GR placefiles on the pane; US and
+                      attributes, GR placefiles and a Smooth switch on the
+                      pane; US and
                       world mosaics (NOAA MRMS inside the US, severe-weather
                       products included) one mode button away.
 

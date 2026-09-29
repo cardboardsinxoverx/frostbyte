@@ -302,14 +302,15 @@ fine from \uikey{Run now}. A batch remembers a \emph{run}; a preset remembers a
 \end{tipbox}
 
 \subsection{About, updates, and diagnostics}
+\label{sec:diagnostics}
 
 The last panel names the version you are running and holds three housekeeping tools.
 
 \begin{optbox}[Version, updates, diagnostics]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\textbf{Update check} & This beta is not code-signed, so no app store or updater will ever tell you a new build landed. FrostByte can read its own releases page instead---at startup, if you leave the switch on, or on demand with \uikey{Check now}---and link you to it. It never downloads or installs anything on its own, and it stays silent rather than claiming you are up to date on a check it could not complete.\\
+\textbf{Update check} & FrostByte reads its own releases page when it starts and every few hours after, if you leave the switch on, or on demand with \uikey{Check now}; a new version puts a link at the bottom right of the window. Most updates are \emph{app updates}: FrostByte downloads only the files that changed, checks every one against the release's signature, and switches to the new version the next time it starts. Nothing downloads until you click. An update that needs a new runtime comes as an installer instead, from \uikey{Open releases page}. \uikey{Undo update} starts the installed version next time; the installed copy itself is never changed by an update. A check it could not complete stays silent rather than claiming you are up to date.\\
 \textbf{Restart} & \uikey{Restart FrostByte} (or \uikey{Ctrl+Shift+R}) closes the app and opens it again on whatever build is on disk at that moment. It is the step after installing an update: FrostByte reads its code once, when it starts, so a new \texttt{.deb} or \texttt{.exe} installed over the top---or a fresh build of a development tree---changes nothing in the window you are looking at until it is restarted. Your settings, presets and rendered maps are kept, and so is the session: the pickers, the popped-out maps and the recent products all come back the way you left them. Jobs still running are stopped, and it says how many before it does anything.\\
-\textbf{Diagnostics} & \uikey{Export diagnostics\dots} collects what someone would need to work out what went wrong---your version, this machine's setup, your settings, the logs of the jobs open in the app, the error journal every part of the app writes its failures to, and the local model server's last two logs---into one zip file. API keys and the PPS e-mail are replaced with a note that one was present. Nothing is uploaded: you choose where the file goes and who sees it.\\
+\textbf{Diagnostics} & \uikey{Export diagnostics\dots} collects what someone would need to work out what went wrong---your version, this machine's setup, your settings, the logs of the jobs open in the app, the error journal every part of the app writes its failures to, the tails of the app's own last six logs, the reports on any launch that died on the loading window (Section~\ref{sec:starting}), the graphics check's verdict, and the local model server's last two logs---into one zip file. API keys and the PPS e-mail are replaced with a note that one was present. Nothing is uploaded: you choose where the file goes and who sees it.\\
 \end{tabularx}
 \end{optbox}
 

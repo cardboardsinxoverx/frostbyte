@@ -5,18 +5,26 @@ This chapter is the one worth reading in full. Once the layout and the product p
 make sense, everything else in the app is a variation on the same pattern.
 
 \section{Starting up}
+\label{sec:starting}
 
 Launching FrostByte opens a small \textbf{loading window} with a progress bar before the
 main window appears. It is doing real work: importing the plotting stack, building the
-tabs, and fetching the live satellite and radar imagery the sector maps are drawn on---so
-the launcher opens already warm instead of assembling itself in front of you. Each step
-is named as it runs, in plain words, with a percentage beside it. The bar is sized off how
-long each step took on your machine the last few times, so the minutes spent drawing the
-globe's world base get most of the bar rather than the last sliver, and it only ever moves
-forward. The imagery fetches are on a short leash, so a slow or unresponsive
-provider delays the launch by seconds rather than minutes; anything that misses the leash
-keeps loading quietly behind the open window. Closing the loading window cancels the
-launch.
+tabs, fetching the live satellite and radar imagery the sector maps are drawn on, and---the
+long part---building the globe's world imagery and draping the live sky over it, so the
+launcher opens already warm and the globe whole, instead of either assembling itself in
+front of you. A first launch, or the first of the day, takes about three to four minutes,
+nearly all of it those last two steps; the line under the bar counts the world's eighteen
+tiles in as they land. Each step is named as it runs, in plain words, with a percentage
+beside it.
+
+The bar is sized off how long each step took on your machine the last few times, and it
+only ever moves forward. On a machine's very first launch there is nothing to go on, so it
+plans for an empty cache and gives the world imagery and the sky most of the bar; and on
+any launch that finds the world imagery has to be rebuilt, it keeps back room for the sky,
+which is rebuilt under the same rule. Each wait has a leash---about two and a half minutes
+for the world imagery, a minute and a quarter for the sky, seconds for the rest---so a slow
+or unresponsive provider cannot hold the launch shut, and anything that misses its leash
+keeps loading behind the open window. Closing the loading window cancels the launch.
 
 A relaunch is quicker than a first launch. When the world imagery the last session left on
 disk is still whole---every tile built from every satellite that covers it---and under two
@@ -26,6 +34,17 @@ rebuilding it, and the loading window says so: \emph{``the world imagery on disk
 last session's picture when it is under two hours old, stamped with its own valid time, and
 fetches a new one the moment the window is up. A first launch, a missing tile, or a base
 older than that still waits under the loading window.
+
+\textbf{A launch that dies on the loading window is reported by the next one.} FrostByte
+keeps a small record of how far each launch got. When one closed on its own before the main
+window came up, the next launch opens with \emph{FrostByte didn't finish starting last
+time}: the step it had reached and how many seconds in, with \uikey{Save a Diagnostics
+File\ldots} and \uikey{Start FrostByte}. The report behind it is kept in the
+\texttt{crash-reports} folder beside your settings---the step, how the launch ended, the
+processor (and whether the x64 build is running under emulation on a Windows ARM machine),
+memory, graphics, on Windows what the system itself logged about FrostByte, and the end of
+the app's log---and the diagnostics file carries it (Section~\ref{sec:diagnostics}).
+Nothing is sent anywhere by itself.
 
 The main window opens on \menu{Mesoanalysis} $\rightarrow$ \menu{Global Analysis}, with the
 analysis globe already drawn (Section~\ref{sec:browse}). The tab strip keeps its order,

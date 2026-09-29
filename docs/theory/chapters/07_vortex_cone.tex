@@ -105,6 +105,17 @@ Consecutive circles are joined by their convex-hull ``capsules'' and dissolved i
 a single polygon; a longitude scaling $1/\cos\phi$ keeps the circles round on the
 map projection.
 
+\paragraph{Which forecast.} The official line is the newest cycle of the office's own
+forecast, OFCL, in the a-deck. For an hour or two after each synoptic hour the newest
+cycle holds only OFCI---the previous OFCL re-timed to the new hour for the early
+aids, one interpolation step shorter and with $34\,\si{\kt}$ radii only to
+$72\,\si{\hour}$---and it stands in only when no OFCL is within reach. Drawing the older
+cycle leaves the fix up to about $9\,\si{\hour}$ newer than the forecast's hour 0, so the
+check that the forecast still belongs to the storm compares the fix with the track at
+the fix's own lead time $\tau_f$, interpolated (the short way across the dateline),
+rather than with $\tau=0$; and hour 0 takes the deck's analyzed wind radii where it has
+them.
+
 \section{The consensus centerline}
 \label{sec:consensuscone}
 

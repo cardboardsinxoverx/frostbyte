@@ -116,7 +116,7 @@ that age, still waits for the base to be built.
 \textbf{Style} & The flat map's whole product menu: \menu{Sandwich (Vis + IR)}, FrostByte's own composite (GeoColor with the Clean IR enhancement over the cold tops), plain \menu{GeoColor}, the RGB recipes, and the single bands. Each bird draws its own version of the pick---Himawari by its own band numbers, a Meteosat from its narrower menu---and a bird with no equivalent falls back to GeoColor.\\
 \uikey{Radar} & Live reflectivity over the imagery: NOAA MRMS over the US, RainViewer's worldwide composite everywhere else, one color table for both. On by default.\\
 \uikey{Hazards} & Every active NWS watch, warning and advisory, the SPC watch boxes and mesoscale discussions, and the convective outlook, as polygons the hover can name. US only; off by default.\\
-\uikey{Loop} & Plays the imagery and the echoes as time-matched frames, as deep, as far apart and as fast as the rail's loop controls say, holding on the newest frame. Off by default: the first fetch after you switch it on builds the back frames and takes a few minutes, and after that only the newest frame is built.\\
+\uikey{Loop} & Plays the imagery and the echoes as time-matched frames, as deep, as far apart and as fast as the rail's loop controls say, holding on the newest frame. Off by default: the first fetch after you switch it on builds the back frames and takes a few minutes, and after that only the newest frame is built. The frames run on one clock---ten minutes, or thirty whenever Meteosat-9's Indian Ocean view is on screen, since it scans every fifteen---and a frame that any bird in view has no scan of its own for, one missing from its feed or not published yet, is left out rather than filled with that bird's last picture, so every cloud in view moves every step. A loop ends about twenty minutes behind the clock, and an hour and a half to two with Meteosat-9 in view, whose live service runs well over an hour late.\\
 \uikey{Sectors} & The sector chooser. The imagery dims and every bird's sector boxes come up---an index of regions first, then a region's own sectors---and clicking one sets the rail to it (switching birds if it has to), flies the camera there, and puts the boxes away. \uikey{Esc} backs out one level at a time.\\
 \uikey{Now} & Refresh now instead of waiting a few minutes for the next one.\\
 \uikey{Save} & A menu. \menu{Screenshot} is a credited plate of exactly what is on screen, at once, keyed only for what it draws---no jet key, since this globe traces no jet axes. \menu{Full-res product} is the same render the flat map's \uikey{Generate} makes, from the same rail, and on the \menu{Satellite} page \menu{Full-res animation} renders the loop frame by frame.\\
@@ -285,11 +285,18 @@ and a plus either side of the frames per second ($10$ to start).
 \begin{tipbox}
 \textbf{The map refreshes itself, at the instrument's pace.} While it is on screen the
 map reloads on its own---about every five minutes, the cadence GOES re-scans the CONUS
-sector on. A view that fits inside that scan is drawn from it and its loop steps five
-minutes a frame; wider views---full disk, the Meteosat birds, Himawari---come off the
-ten- or fifteen-minute scans those instruments actually run, because polling faster than
-the sky changes just spends requests on frames that have not moved. The timer runs only
-while the map is visible.
+sector on. The timer runs only while the map is visible.
+
+A loop runs on \textbf{one clock}, the whole map at once. It steps five minutes a frame only
+where GOES's five-minute scan covers every bird's share of the map---on a composite, each
+bird's part of the blend. Otherwise every bird comes off its full disk, ten minutes a frame:
+a CONUS-wide view, the West Coast and Southwest, Mexico, Canada, and a floater that crosses
+the scan's edge all loop at ten. Where one bird's scan covers the whole map and the other
+only paints a sliver along the crossover---composite Texas, the Central and Southern
+Plains---the lead bird draws it alone and the loop stays at five. Before, the part of the
+map the five-minute scan missed held still for a frame and then jumped while the rest moved.
+Wider views---full disk, the Meteosat birds, Himawari---come off the ten- or fifteen-minute
+scans those instruments actually run.
 \end{tipbox}
 
 \begin{tipbox}
@@ -432,6 +439,15 @@ active NWS watch, warning and advisory polygons on every scan. They are drawn on
 view and reused for every scan they have not changed on, so a coastal storm's thousands of
 zone polygons no longer slow the loop or the pointer.
 
+\emph{Smooth}, beside it and off to start, draws a Level II or Level III scan as a continuous
+field instead of blocks, the smoothed look GR2Analyst offers. Each pixel blends the four gate
+centers around it and is colored after the blend, so every color is still on the scale. A
+pixel counts as echo only where at least half of it is, so an echo's edge stays where the
+blocks put it, with the corners rounded off, and radials more than about one and a half
+spacings apart are not bridged. The threshold and the hover read the smoothed field. Like
+\emph{Warnings} it re-renders the scans, and a flip back replays them from cache; the
+hydrometeor classification and the VWP always draw one way.
+
 There is no Generate in this mode, and nothing is written to the output tree unless you
 save a loop or a cross-section yourself (\textbf{Save}, below). Picking a product \textbf{loads} it into the
 pane beside the rail: scans appear as they are rendered,
@@ -515,8 +531,8 @@ cube and opens it in a \textbf{3D Radar Volume} window of its own, on the moment
 showing. The gridding runs in the background---about thirteen seconds cold on a live
 volume---and a volume already gridded reopens at once. The window's bar picks the moment (any
 of the seven), the box (\menu{120 km box} to \menu{460 km box}, \menu{300 km box} to start; the
-voxel count is capped, so a smaller box is a finer one), and \uikey{Newest volume} grids the latest
-scan.
+voxel count is capped at sixteen million, so a smaller box is a finer one---$0.66$\,km columns
+in the $300$\,km box), and \uikey{Newest volume} grids the latest scan.
 
 \begin{optbox}[Inside the 3D page]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
@@ -532,7 +548,9 @@ scan.
 The page draws in WebGL where it can. Where there is none---FrostByte runs its web views
 without the GPU when the GPU check fails or there is no display, and the browser then offers
 no WebGL at all---it ray-marches the same cube on the CPU instead, with the same looks,
-camera and map, and says so on the page: coarser, and slower to turn.
+camera and map, and says so on the page. It is coarser while it turns; held still, it
+re-draws at the window's full resolution a band of rows at a time, in about a second and a
+half.
 
 \subsection{Lightning, storms and placefiles}
 \label{sec:nexradoverlays}
