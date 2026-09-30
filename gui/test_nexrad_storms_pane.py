@@ -131,15 +131,22 @@ def test_the_arrivals_name_the_saved_places_and_the_towns(vol):
     _kept.append(p)
     p.set_volume(vol)
     k2 = next(c for c in vol["cells"] if c["id"] == "K2")
-    # A saved place 10 km along K2's track, and one well off it.
+    # A saved place 10 km along K2's track -- from its circulation, the
+    # radar's TVS, which is what the arrivals are timed from -- and one
+    # well off it.
     import math
+    tx, ty, src = ns.circulation(k2, vol)
+    assert src == "ntv"
     b = math.radians((k2["dir_from"] + 180) % 360)
-    la, lo = ns.xy_to_latlon(35.333, -97.278, k2["x"] + 10 * math.sin(b),
-                             k2["y"] + 10 * math.cos(b))
+    la, lo = ns.xy_to_latlon(35.333, -97.278, tx + 10 * math.sin(b),
+                             ty + 10 * math.cos(b))
     fa, fo = ns.xy_to_latlon(35.333, -97.278, k2["x"] - 60, k2["y"] + 60)
     text = p.arrivals_html("K2", saved=[("Home", float(la), float(lo)),
                                         ("Cabin", float(fa), float(fo))])
     assert "Cell K2" in text and "252° 23 kt" in text
+    import html
+    assert ("timed from the radar's TVS, 4 km off the cell's centroid"
+            in html.unescape(text))
     assert "Home — in 14 min (01:06Z)" in text
     assert "Cabin — not in its path this hour" in text
     if p.towns():
@@ -409,3 +416,62 @@ def test_a_volume_spoken_again_is_read_again(vol, frame, tmp_path):
                                   "dv_kt": 80}]), f)
     v.add_storm_volumes([("2022-05-03T00:52:31+00:00", path)])
     assert [d["storm_id"] for d in v._img.storms()["rot"]] == ["K2"]
+
+
+def test_a_zone_starts_at_the_cells_circulation(vol, frame):
+    """K2 carries the radar's TVS 3.5 km from its centroid: its cone and
+    the towns in it start there (Evan, 2026-09-30, on the MDA ring 6 km
+    off U9's cone). A cell with no circulation starts at NST's centroid."""
+    layer = nv.storm_layer(vol, frame, 1200, selected="R4")
+    zones = {z["id"]: z for z in layer["zones"]}
+    tvs = next(t for t in vol["tvs"] if t["storm_id"] == "K2")
+    cells = {c["id"]: c for c in vol["cells"]}
+    assert (tvs["x"], tvs["y"]) != (cells["K2"]["x"], cells["K2"]["y"])
+    assert zones["K2"]["origin"] == "ntv"
+    assert tuple(zones["K2"]["axis"][0]) == (tvs["x"], tvs["y"])
+    quiet = next(c for c in vol["cells"] if ns.motion(c) is not None
+                 and ns.circulation(c, vol) is None)
+    plain = {z["id"]: z for z in nv.storm_layer(vol, frame, 1200,
+                                                selected=quiet["id"])["zones"]}
+    assert plain[quiet["id"]]["origin"] == "cell"
+    assert tuple(plain[quiet["id"]]["axis"][0]) == (quiet["x"], quiet["y"])
+
+
+# --------------------------------------------------------------------------
+# The key
+# --------------------------------------------------------------------------
+def test_the_key_draws_every_symbol_and_its_x_hides_it():
+    """Every row of the key puts ink in its symbol column; the ✕ hides it
+    and tells its owner; the viewer's 🔑 shows it beside the strip."""
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtTest import QTest
+    from fb_nexrad_storms_gui import KEY_ROWS, StormKey, draw_key_symbol
+    for kind, _text in KEY_ROWS:
+        img = QImage(60, 40, QImage.Format.Format_RGB32)
+        img.fill(QColor("#000000"))
+        p = QPainter(img)
+        draw_key_symbol(p, kind, QPointF(30.0, 20.0))
+        p.end()
+        inked = any(QColor(img.pixel(x, y)).name() != "#000000"
+                    for x in range(16, 45) for y in range(6, 35))
+        assert inked, kind
+    hidden = []
+    key = StormKey(on_hide=lambda: hidden.append(True))
+    _kept.append(key)
+    key.show()
+    QTest.mouseClick(key, Qt.MouseButton.LeftButton,
+                     pos=key.close_rect().center().toPoint())
+    assert key.isHidden() and hidden == [True]
+    import frostbyte_gui
+    v = frostbyte_gui.NexradSiteViewer()
+    _kept.append(v)
+    v.resize(900, 700)
+    v.show()
+    assert not v.key_visible()
+    v.set_key_visible(True)
+    assert v.key_visible()
+    assert v._key.x() >= v._tools.x() + v._tools.width()
+    assert v._key.y() == v._tools.y()
+    v._key.on_hide()
+    v.set_key_visible(False)
+    assert not v.key_visible()

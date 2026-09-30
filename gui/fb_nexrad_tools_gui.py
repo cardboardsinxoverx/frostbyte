@@ -44,12 +44,27 @@ TOOLS = (
                     "view on COD"),
     ("save", "⤓", "Save the loop as you see it — zoom, panes, bar and "
                    "all: pick how many scans, then GIF, MP4 or ZIP"),
-    # FrostByte's own, past COD's six: GR's vertical cross-section.
+    # FrostByte's own, past COD's six: the key to the storm symbols
+    # (fb_nexrad_storms_gui.StormKey), then GR's vertical cross-section.
+    ("key", "🔑", "Key — what the storm symbols, zones and warning colors "
+                  "on the scan mean. Click again to hide it."),
     ("xsect", "⟋", "Cross-section — then drag a line across the scan: the "
                    "Level II volume behind it, sliced along that line "
                    "(reflectivity, dealiased or storm-relative velocity, "
                    "dual-pol). Click ⟋ again to cancel."),
 )
+
+_BUTTON_STYLE = (
+    "QToolButton { background: rgba(8,12,16,200); color:#e6f7ff;"
+    " border:1px solid #9fb3c0; border-radius:%dpx;"
+    " font-size:14px; font-weight:bold; padding:0; }"
+    "QToolButton:hover { background: rgba(0,120,160,220);"
+    " border-color:#00BFFF; }")
+_LIT_STYLE = (
+    "QToolButton { background: rgba(0,120,160,230); color:#ffffff;"
+    " border:1px solid #00BFFF; border-radius:%dpx;"
+    " font-size:14px; font-weight:bold; padding:0; }"
+    "QToolButton:hover { background: rgba(0,150,200,240); }")
 
 
 class NexradToolStrip(QWidget):
@@ -71,16 +86,18 @@ class NexradToolStrip(QWidget):
             b.setToolTip(tip)
             b.setFixedSize(self.SIZE, self.SIZE)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(
-                "QToolButton { background: rgba(8,12,16,200); color:#e6f7ff;"
-                f" border:1px solid #9fb3c0; border-radius:{self.SIZE // 2}px;"
-                " font-size:14px; font-weight:bold; padding:0; }"
-                "QToolButton:hover { background: rgba(0,120,160,220);"
-                " border-color:#00BFFF; }")
+            b.setStyleSheet(_BUTTON_STYLE % (self.SIZE // 2))
             b.clicked.connect(lambda _c=False, n=name, w=b: self._fire(n, w))
             v.addWidget(b)
             self.buttons[name] = b
         self.adjustSize()
+
+    def set_lit(self, name, on):
+        """A button shown as ON (the key while it is up)."""
+        b = self.buttons.get(name)
+        if b is not None:
+            b.setStyleSheet((_LIT_STYLE if on else _BUTTON_STYLE)
+                            % (self.SIZE // 2))
 
     def _fire(self, name, button):
         if self.on_tool is not None:

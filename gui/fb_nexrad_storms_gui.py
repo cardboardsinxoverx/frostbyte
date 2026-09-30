@@ -20,9 +20,11 @@ import fb_sources as _fb_sources
 _fb_sources.install()
 # --- end FrostByte paths ---
 import html
+import math
 from datetime import datetime
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (QAbstractItemView, QHeaderView, QLabel,
                              QTableWidget, QTableWidgetItem, QTextBrowser,
                              QVBoxLayout, QWidget)
@@ -247,6 +249,13 @@ class StormPanel(QWidget):
             return (head + " — a new cell: the radar has no track for it "
                     "yet, so no arrival times.")
         head += f" — moving from {html.escape(mv)}"
+        circ = ns.circulation(c, body)
+        origin = circ[:2] if circ else None
+        if circ:
+            off = math.hypot(circ[0] - float(c["x"]), circ[1] - float(c["y"]))
+            head += (f"<br>timed from {html.escape(ns.circulation_text(c, circ[2]))}"
+                     + (f", {off:.0f} km off the cell's centroid"
+                        if off >= 1.5 else ""))
         rot = c.get("rot")
         if rot:
             kind = ("ETVS" if rot.get("etvs") else "TVS") if ns.fb_tvs(c) \
@@ -261,7 +270,7 @@ class StormPanel(QWidget):
             got = ns.arrivals(c, lat, lon, [s[0] for s in saved],
                               [s[1] for s in saved], [s[2] for s in saved],
                               kinds=["saved"] * len(saved), valid=valid,
-                              only_hits=False)
+                              only_hits=False, origin=origin)
             named = {e["name"] for e in got}
             rows.append("<br><b>Your saved places</b>")
             for e in got:
@@ -271,7 +280,8 @@ class StormPanel(QWidget):
                 if name not in named:
                     rows.append(f"&nbsp;&nbsp;{html.escape(name)} — not in "
                                 "its path this hour")
-        towns = ns.town_arrivals(c, lat, lon, self.towns(), valid=valid)
+        towns = ns.town_arrivals(c, lat, lon, self.towns(), valid=valid,
+                                 origin=origin)
         rows.append(f"<br><b>Towns in its path</b> (next "
                     f"{ns.HORIZON_MIN:.0f} min, within "
                     f"{ns.CORRIDOR_KM:.0f} km of its track)")
@@ -285,3 +295,199 @@ class StormPanel(QWidget):
 
     def _say_arrivals(self):
         self.arrivals.setHtml(self.arrivals_html(self._sel))
+
+
+# --------------------------------------------------------------------------
+# The key: what the pane's storm symbols are (Evan, 2026-09-30: "some kind
+# of collapsable legend so I know what the difference is between that, the
+# smaller yellow target, the pink target, etc"). Every symbol is drawn by
+# the same code that draws it on the scan (fb_nexrad_view), so the key
+# cannot drift from the pane. The strip's 🔑 shows and hides it; the ✕ in
+# its corner hides it too.
+# --------------------------------------------------------------------------
+KEY_ROWS = (
+    ("cell", "Storm cell (NST); its ID sits on its trailing side"),
+    ("past", "Where it was, one dot a volume"),
+    ("fcst", "Where NST expects it, 15-minute steps"),
+    ("meso", "Mesocyclone (the radar's MDA), drawn to its radius"),
+    ("meso_rank", "  thick = rank 5+ · ticks = low-level · dashed = elevated"),
+    ("rot", "Rotation (FrostByte, off Level II): 40 kt+, 3 tilts deep"),
+    ("tvs", "TVS (the radar's); hollow = elevated (ETVS)"),
+    ("tvs_fb", "TVS (FrostByte, off Level II velocity)"),
+    ("trail", "Where its TVS has been this past hour"),
+    ("hail", "Hail: filled = severe likely (POSH 50%+), hollow = any"),
+    ("pick", "The picked cell (click it, or its row in the table)"),
+    ("zone_tvs", "Timing zone, the next hour by 15 min: a TVS storm"),
+    ("zone_meso", "  … a rotating cell (mesocyclone or rotation)"),
+    ("zone_pick", "  … the picked cell"),
+    ("zone_from", "  zones start at the circulation, else the centroid"),
+    ("warn_to", "Tornado Warning"),
+    ("warn_sv", "Severe Thunderstorm Warning"),
+    ("warn_ff", "Flash Flood Warning"),
+    ("sps", "Special Weather Statement (dashed)"),
+)
+# feeds/wwa_overlay: the tornado red, the severe-thunderstorm dark red,
+# the flash-flood green, the statements' chartreuse.
+_WARN_COLORS = {"warn_to": "#FF0000", "warn_sv": "#A50000",
+                "warn_ff": "#2ecc71", "sps": "#7FFF00"}
+
+
+def _key_pen(color, w, dash=None):
+    pen = QPen(QColor(color), w)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    if dash:
+        pen.setDashPattern(list(dash))
+    return pen
+
+
+def draw_key_symbol(p, kind, c):
+    """One row's symbol, centered on `c` (a QPointF) -- the scan's own
+    drawing where there is one."""
+    import fb_nexrad_view as nv
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    x, y = c.x(), c.y()
+    if kind == "cell":
+        p.setPen(_key_pen(nv.STORM_TRACK, 1.2))
+        p.drawEllipse(QPointF(x - 8, y), 4.0, 4.0)
+        nv._halo_text(p, QPointF(x - 1, y + 4), "U9", "#ffffff", 8.0)
+    elif kind == "past":
+        p.setPen(_key_pen(nv.STORM_TRACK, 0.9))
+        p.drawLine(QPointF(x - 11, y), QPointF(x + 11, y))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(nv.STORM_TRACK)))
+        for dx in (-11, 0, 11):
+            p.drawEllipse(QPointF(x + dx, y), 2.0, 2.0)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+    elif kind == "fcst":
+        p.setPen(_key_pen(nv.STORM_FCST, 1.0, (3.0, 2.0)))
+        p.drawLine(QPointF(x - 11, y), QPointF(x + 11, y))
+        p.setPen(_key_pen(nv.STORM_FCST, 1.1))
+        for dx in (-8, 8):
+            p.drawLine(QPointF(x + dx - 4, y), QPointF(x + dx + 4, y))
+            p.drawLine(QPointF(x + dx, y - 4), QPointF(x + dx, y + 4))
+    elif kind == "meso":
+        r = 7.0
+        p.setPen(_key_pen(nv.STORM_MESO, 2.2))
+        p.drawEllipse(c, r, r)
+        for k in range(4):
+            a = math.radians(45 + 90 * k)
+            p.drawLine(QPointF(x + r * math.cos(a), y + r * math.sin(a)),
+                       QPointF(x + (r + 5) * math.cos(a),
+                               y + (r + 5) * math.sin(a)))
+    elif kind == "meso_rank":
+        p.setPen(_key_pen(nv.STORM_MESO, 1.1, (3.0, 2.0)))
+        p.drawEllipse(c, 7.0, 7.0)
+    elif kind == "rot":
+        nv._rot_icon(p, c, r=6.0)
+    elif kind == "tvs":
+        nv._tvs_icon(p, c, r=7.0)
+    elif kind == "tvs_fb":
+        nv._tvs_icon(p, c, fb=True, r=7.0)
+    elif kind == "trail":
+        p.setPen(_key_pen("#000000dc", 3.6))
+        p.drawLine(QPointF(x - 11, y), QPointF(x + 11, y))
+        p.setPen(_key_pen(nv.STORM_TVS, 1.8))
+        p.drawLine(QPointF(x - 11, y), QPointF(x + 11, y))
+        p.setBrush(QBrush(QColor(nv.STORM_TVS)))
+        p.setPen(_key_pen("#000000", 1.0))
+        for dx in (-9, 0, 9):
+            p.drawEllipse(QPointF(x + dx, y), 3.0, 3.0)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+    elif kind == "hail":
+        p.setPen(_key_pen(nv.STORM_HAIL, 1.2))
+        p.setBrush(QBrush(QColor(nv.STORM_HAIL)))
+        p.drawPath(nv._tri(QPointF(x - 6, y + 2), 6.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(nv._tri(QPointF(x + 8, y + 2), 6.0))
+    elif kind == "pick":
+        p.setPen(_key_pen(nv.STORM_PICK, 1.6))
+        p.drawEllipse(c, 8.0, 8.0)
+        p.setPen(_key_pen(nv.STORM_TRACK, 1.2))
+        p.drawEllipse(c, 3.0, 3.0)
+    elif kind.startswith("zone_"):
+        color = nv.ZONE_COLORS.get(kind[5:], nv.STORM_FCST)
+        if kind == "zone_from":
+            p.setPen(_key_pen(nv.STORM_MESO, 1.4))
+            p.drawEllipse(QPointF(x, y + 5), 3.5, 3.5)
+            color = nv.STORM_MESO
+        cone = QPainterPath(QPointF(x - 3, y + 8))
+        cone.lineTo(QPointF(x - 10, y - 8))
+        cone.lineTo(QPointF(x + 10, y - 8))
+        cone.lineTo(QPointF(x + 3, y + 8))
+        cone.closeSubpath()
+        p.setPen(_key_pen("#000000c8", 3.4))
+        p.drawPath(cone)
+        p.setPen(_key_pen(color, 1.8))
+        p.drawPath(cone)
+        p.setPen(_key_pen(color, 1.0, (4.0, 2.5)))
+        p.drawLine(QPointF(x - 6.5, y), QPointF(x + 6.5, y))
+    elif kind in _WARN_COLORS:
+        dash = (6.0, 3.0) if kind == "sps" else None
+        p.setPen(_key_pen(_WARN_COLORS[kind], 2.0, dash))
+        p.drawRect(QRectF(x - 11, y - 6, 22, 12))
+
+
+class StormKey(QWidget):
+    """The pane's key to its storm symbols, in the scan's top-left beside
+    the tool strip. Hidden until the strip's 🔑; `on_hide` is called when
+    its own ✕ hides it, so the strip's button can follow."""
+
+    W = 330
+    ROW = 19
+    HEAD = 24
+    PAD = 6
+
+    def __init__(self, parent=None, on_hide=None):
+        super().__init__(parent)
+        self.on_hide = on_hide
+        self.rows = KEY_ROWS
+        self.setFixedSize(self.W, self.HEAD + self.ROW * len(self.rows)
+                          + self.PAD)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setToolTip("The pane's storm symbols. 🔑 on the strip, or the "
+                        "✕ here, hides it.")
+        self.hide()
+
+    def close_rect(self):
+        return QRectF(self.W - 22, 3, 18, 18)
+
+    def mousePressEvent(self, ev):                          # noqa: N802
+        if self.close_rect().contains(QPointF(ev.position())):
+            self.hide()
+            if self.on_hide is not None:
+                self.on_hide()
+        ev.accept()                    # never a drag on the scan under it
+
+    def paintEvent(self, _ev):                              # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(_key_pen("#9fb3c0", 1.0))
+        p.setBrush(QBrush(QColor(8, 12, 16, 222)))
+        p.drawRoundedRect(QRectF(0.5, 0.5, self.W - 1, self.height() - 1),
+                          6.0, 6.0)
+        f = QFont()
+        f.setPixelSize(11)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(_key_pen("#e6f7ff", 1.0))
+        p.drawText(QRectF(10, 2, self.W - 40, self.HEAD - 2),
+                   int(Qt.AlignmentFlag.AlignVCenter), "Storm symbols")
+        cr = self.close_rect()
+        p.setPen(_key_pen("#9fb3c0", 1.4))
+        p.drawLine(QPointF(cr.left() + 5, cr.top() + 5),
+                   QPointF(cr.right() - 5, cr.bottom() - 5))
+        p.drawLine(QPointF(cr.right() - 5, cr.top() + 5),
+                   QPointF(cr.left() + 5, cr.bottom() - 5))
+        f.setBold(False)
+        p.setFont(f)
+        y = self.HEAD
+        for kind, text in self.rows:
+            cy = y + self.ROW / 2.0
+            p.save()
+            draw_key_symbol(p, kind, QPointF(24.0, cy))
+            p.restore()
+            p.setPen(_key_pen("#e6f7ff", 1.0))
+            p.drawText(QRectF(46, y, self.W - 52, self.ROW),
+                       int(Qt.AlignmentFlag.AlignVCenter), text)
+            y += self.ROW
+        p.end()

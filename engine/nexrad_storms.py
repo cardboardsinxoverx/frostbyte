@@ -27,6 +27,8 @@ of the cell's centroid.
     decode(path)        one NST / NMD / NHI / NTV file -> plain dict
     volume(parts, ...)  one volume's products -> the cells, mesos and TVSs
     arrivals(...)       a cell's NST motion -> ETAs to the places ahead of it
+    circulation(cell, body)  where its circulation is: what the zone and
+                        the arrivals start from (else NST's centroid)
     timing_zone(cell)   the cone its motion carries it through, sliced by time
     zone_towns(...)     the towns inside that cone, with their ETAs
     frame_geo(...)      where the radar and a kilometre are on a panel frame
@@ -538,13 +540,51 @@ def table_rows(body):
 # --------------------------------------------------------------------------
 # Arrivals
 # --------------------------------------------------------------------------
+def circulation(cell, body):
+    """Where `cell`'s circulation is -- what a tornado rides, and what its
+    timing zone and arrivals are timed from (Evan, 2026-09-30: the MDA's
+    ring sat 6 km off U9's centroid, and the cone started at the centroid).
+    (x, y, src): src "fb" for FrostByte's TVS or rotation (nexrad_tvs, a
+    TVS first -- attach_rotation's order), "ntv" for the radar's TVS,
+    "mda" for its mesocyclone. None for a cell with none: it is timed from
+    NST's centroid."""
+    cid = cell.get("id")
+    body = body or {}
+    for d in body.get("rot") or ():
+        if d.get("storm_id") == cid and "x" in d and "y" in d:
+            return float(d["x"]), float(d["y"]), "fb"
+    for t in body.get("tvs") or ():
+        if t.get("storm_id") == cid and "x" in t and "y" in t:
+            return float(t["x"]), float(t["y"]), "ntv"
+    mid = cell.get("meso_id")
+    for m in body.get("mesos") or ():
+        if (m.get("storm_id") == cid
+                or (mid is not None and str(m.get("id")) == str(mid))) \
+                and "x" in m and "y" in m:
+            return float(m["x"]), float(m["y"]), "mda"
+    return None
+
+
+def circulation_text(cell, src):
+    """'FrostByte's TVS', 'FrostByte's rotation', "the radar's TVS", 'its
+    mesocyclone (MDA)' -- what a zone or an arrival is timed from."""
+    if src == "fb":
+        return "FrostByte's TVS" if fb_tvs(cell) else "FrostByte's rotation"
+    if src == "ntv":
+        return "the radar's TVS"
+    if src == "mda":
+        return "its mesocyclone (MDA)"
+    return "its centroid"
+
+
 def arrivals(cell, radar_lat, radar_lon, names, lats, lons, kinds=None,
              valid=None, horizon_min=HORIZON_MIN, corridor_km=CORRIDOR_KM,
-             only_hits=True):
+             only_hits=True, origin=None):
     """When `cell`, moving as NST says, reaches each place.
 
     Straight-line extrapolation of the cell's current motion from its
-    current position -- what NST's own forecast positions are. A place is
+    current position -- what NST's own forecast positions are -- or from
+    `origin` (x, y km), its circulation (circulation()). A place is
     reached when the cell's path passes within `corridor_km` of it; the ETA
     is when the cell is abreast of it. Places already under the cell's
     corridor and just behind its centroid read 0 ("now").
@@ -559,8 +599,9 @@ def arrivals(cell, radar_lat, radar_lon, names, lats, lons, kinds=None,
     bearing, kmmin = mv
     ux, uy = math.sin(math.radians(bearing)), math.cos(math.radians(bearing))
     px, py = latlon_to_xy(radar_lat, radar_lon, lats, lons)
-    dx = np.asarray(px, float) - float(cell["x"])
-    dy = np.asarray(py, float) - float(cell["y"])
+    ox, oy = (origin[0], origin[1]) if origin else (cell["x"], cell["y"])
+    dx = np.asarray(px, float) - float(ox)
+    dy = np.asarray(py, float) - float(oy)
     along = dx * ux + dy * uy
     cross = np.abs(dx * uy - dy * ux)
     reach = kmmin * horizon_min
@@ -656,11 +697,13 @@ def _zone_half_km(t_min, kmmin, start_km, spread_deg):
 
 def timing_zone(cell, valid=None, horizon_min=HORIZON_MIN,
                 step_min=ZONE_STEP_MIN, start_km=ZONE_START_KM,
-                spread_deg=ZONE_SPREAD_DEG):
+                spread_deg=ZONE_SPREAD_DEG, origin=None):
     """Where `cell`'s NST motion carries it over the next `horizon_min`, as
     a cone: `start_km` either side of it now, widening `spread_deg` either
     side of its track, cut across every `step_min` -- the broadcast storm
-    tracker's "timing zone". None for a cell with no motion (a new one).
+    tracker's "timing zone". It starts at `origin` (x, y km: the cell's
+    circulation, circulation()) or, without one, at NST's centroid. None
+    for a cell with no motion (a new one).
 
     Returns, in km east/north of the radar:
       outline  the cone's edge, closed: a half-disc behind the cell, down
@@ -674,7 +717,10 @@ def timing_zone(cell, valid=None, horizon_min=HORIZON_MIN,
     bearing, kmmin = mv
     ux, uy = math.sin(math.radians(bearing)), math.cos(math.radians(bearing))
     rx, ry = uy, -ux                         # the track's right-hand side
-    x0, y0 = float(cell["x"]), float(cell["y"])
+    if origin:
+        x0, y0 = float(origin[0]), float(origin[1])
+    else:
+        x0, y0 = float(cell["x"]), float(cell["y"])
 
     def at(t, side):
         h = _zone_half_km(t, kmmin, start_km, spread_deg) * side
@@ -709,11 +755,12 @@ def timing_zone(cell, valid=None, horizon_min=HORIZON_MIN,
 
 def zone_towns(cell, radar_lat, radar_lon, towns, valid=None, limit=6,
                min_pop=2500, horizon_min=HORIZON_MIN,
-               start_km=ZONE_START_KM, spread_deg=ZONE_SPREAD_DEG):
-    """The towns inside `cell`'s timing zone, soonest first, biggest kept
-    when there are more than `limit`: arrivals() entries (with the town's
-    x, y) whose miss distance is inside the cone's half-width at their
-    ETA."""
+               start_km=ZONE_START_KM, spread_deg=ZONE_SPREAD_DEG,
+               origin=None):
+    """The towns inside `cell`'s timing zone (from `origin`, as
+    timing_zone), soonest first, biggest kept when there are more than
+    `limit`: arrivals() entries (with the town's x, y) whose miss distance
+    is inside the cone's half-width at their ETA."""
     mv = motion(cell)
     if mv is None or not towns or radar_lat is None:
         return []
@@ -732,7 +779,7 @@ def zone_towns(cell, radar_lat, radar_lon, towns, valid=None, limit=6,
     got = arrivals(cell, radar_lat, radar_lon, np.asarray(names)[idx],
                    lats[idx], lons[idx], valid=valid,
                    horizon_min=horizon_min, corridor_km=widest,
-                   only_hits=False)
+                   only_hits=False, origin=origin)
     pop_of = dict(zip(np.asarray(names)[idx].tolist(), pops[idx].tolist()))
     inside = [e for e in got
               if e["miss_km"] <= _zone_half_km(e["eta_min"], kmmin, start_km,

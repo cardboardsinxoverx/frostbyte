@@ -16562,6 +16562,13 @@ class NexradSiteViewer(QWidget):
         self._tools = NexradToolStrip(self._img)
         self._tools.on_tool = lambda name, btn: (
             self.on_tool(name, btn) if self.on_tool is not None else None)
+        # The key to the storm symbols, beside the strip; the launcher
+        # shows it (🔑) and remembers whether it was up.
+        from fb_nexrad_storms_gui import StormKey
+        self.on_key_hidden = None      # launcher hook: its ✕ was clicked
+        self._key = StormKey(self._img, on_hide=lambda: (
+            self._tools.set_lit("key", False),
+            self.on_key_hidden() if self.on_key_hidden is not None else None))
         self._img.installEventFilter(self)
         self._place_tools()
 
@@ -16930,6 +16937,24 @@ class NexradSiteViewer(QWidget):
             x, y = max(10.0, ox + 10.0), max(10.0, oy + 10.0)
         self._tools.move(int(x), int(y))
         self._tools.raise_()
+        key = getattr(self, "_key", None)
+        if key is not None:
+            key.move(int(x) + self._tools.width() + 8, int(y))
+            key.raise_()
+
+    def set_key_visible(self, on):
+        """Show or hide the key to the storm symbols (StormKey)."""
+        key = getattr(self, "_key", None)
+        if key is None:
+            return
+        key.setVisible(bool(on))
+        self._tools.set_lit("key", bool(on))
+        if on:
+            self._place_tools()
+
+    def key_visible(self):
+        key = getattr(self, "_key", None)
+        return key is not None and not key.isHidden()
 
     def frame_paths(self):
         """The loaded scans' files, oldest first."""
@@ -28571,6 +28596,10 @@ class WeatherLauncherApp(QMainWindow):
         self.nexrad_viewer.on_show = self._nexrad_panel_reload
         self.nexrad_viewer.on_tick = self._nexrad_panel_refresh
         self.nexrad_viewer.on_tool = self._nexrad_tool
+        self.nexrad_viewer.on_key_hidden = lambda: self._nexrad_key_remember(
+            False)
+        self.nexrad_viewer.set_key_visible(
+            getattr(self, "_radar_nexrad_key_on", False))
         self.nexrad_viewer.on_pane_picked = self._on_nexrad_pane_picked
         self.nexrad_viewer.on_shape_changed = self._on_nexrad_shape
         self.nexrad_viewer.set_aspect(getattr(self, "_radar_nexrad_aspect", 1.0))
@@ -35539,6 +35568,9 @@ class WeatherLauncherApp(QMainWindow):
                                                   False))
         self._radar_nexrad_storms_on = bool(data.get("radar_nexrad_storms",
                                                      False))
+        self._radar_nexrad_key_on = bool(data.get("radar_nexrad_key", False))
+        if getattr(self, "nexrad_viewer", None) is not None:
+            self.nexrad_viewer.set_key_visible(self._radar_nexrad_key_on)
         self._radar_nexrad_smooth_on = bool(data.get("radar_nexrad_smooth",
                                                      False))
         vals = data.get("radar_nexrad_thr_vals")
@@ -46302,6 +46334,11 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if name == "xsect":
             self._nexrad_arm_xsect()
             return
+        if name == "key":
+            on = not viewer.key_visible()
+            viewer.set_key_visible(on)
+            self._nexrad_key_remember(on)
+            return
         if name == "map":
             from sector_map import NexradSiteMapDialog
             dlg = NexradSiteMapDialog(self, current=icao)
@@ -46361,6 +46398,14 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 viewer.set_status("COD link copied to the clipboard")
         elif name == "save":
             self._nexrad_save(icao, code, label)
+
+    def _nexrad_key_remember(self, on):
+        """Whether the storm-symbol key is up survives a relaunch."""
+        self._radar_nexrad_key_on = bool(on)
+        try:
+            self._update_config(radar_nexrad_key=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
 
     def _nexrad_save(self, icao, code, label):
         import nexrad_tools

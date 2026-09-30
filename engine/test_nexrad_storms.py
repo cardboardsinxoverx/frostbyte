@@ -585,3 +585,54 @@ def test_cod_has_no_tdwr_link():
     import nexrad_tools
     assert nexrad_tools.cod_link("TATL", "N0B") is None
     assert nexrad_tools.cod_link("KFFC", "N0B")
+
+
+def test_the_zone_and_the_arrivals_start_at_the_circulation():
+    """Evan, 2026-09-30: the MDA's ring sat 6 km off U9's centroid while
+    the cone started at the centroid. The zone and the arrivals start at
+    the cell's circulation -- FrostByte's detection first, then the
+    radar's TVS, then its mesocyclone -- and without one, at NST's
+    centroid as before."""
+    cell = dict(NE_CELL)
+    body = {"rot": [{"storm_id": "Q6", "x": 12.0, "y": 21.0, "kind": "rot"}],
+            "tvs": [{"storm_id": "Q6", "x": 13.0, "y": 22.0}],
+            "mesos": [{"id": "77", "storm_id": "Q6", "x": 14.0, "y": 23.0}]}
+    assert ns.circulation(cell, body) == (12.0, 21.0, "fb")
+    assert ns.circulation(cell, dict(body, rot=[])) == (13.0, 22.0, "ntv")
+    assert ns.circulation(cell, {"mesos": body["mesos"]}) == (14.0, 23.0, "mda")
+    # The MDA's own id ties a mesocyclone to its cell when its storm_id
+    # is blank.
+    loose = {"mesos": [dict(body["mesos"][0], storm_id="")]}
+    assert ns.circulation(dict(cell, meso_id="77"), loose) == (14.0, 23.0,
+                                                               "mda")
+    assert ns.circulation(cell, {"rot": [{"storm_id": "ZZ", "x": 0.0,
+                                          "y": 0.0}]}) is None
+    assert ns.circulation_text(cell, "mda") == "its mesocyclone (MDA)"
+    assert ns.circulation_text(dict(cell, rot={"kind": "rot"}), "fb") \
+        == "FrostByte's rotation"
+    assert ns.circulation_text(dict(cell, rot={"kind": "tvs"}), "fb") \
+        == "FrostByte's TVS"
+    z0 = ns.timing_zone(cell)
+    z1 = ns.timing_zone(cell, origin=(14.0, 23.0))
+    assert z0["axis"][0] == (10.0, 20.0) and z1["axis"][0] == (14.0, 23.0)
+    for (a, b), (c, d) in zip(z0["outline"], z1["outline"]):
+        assert (c, d) == pytest.approx((a + 4.0, b + 3.0), abs=1e-2)
+    # A town on the circulation's path, 10 km right of the centroid's:
+    # missed from the centroid, reached from the circulation.
+    kmmin = 30.0 * ns.KT_TO_KMMIN
+    ux = uy = math.sqrt(0.5)
+    rx, ry = uy, -ux
+    ox, oy = 10.0 + rx * 10.0, 20.0 + ry * 10.0
+    la, lo = ns.xy_to_latlon(35.23, -101.71, ox + ux * kmmin * 30,
+                             oy + uy * kmmin * 30)
+    lat0, lon0 = 35.23, -101.71
+    assert ns.arrivals(cell, lat0, lon0, ["T"], [float(la)], [float(lo)]) == []
+    got = ns.arrivals(cell, lat0, lon0, ["T"], [float(la)], [float(lo)],
+                      origin=(ox, oy))
+    assert [e["name"] for e in got] == ["T"]
+    assert got[0]["eta_min"] == pytest.approx(30, abs=0.5)
+    assert got[0]["miss_km"] < 0.1
+    towns = (["T"], [float(la)], [float(lo)], [9000])
+    assert ns.zone_towns(cell, lat0, lon0, towns) == []
+    assert [e["name"] for e in ns.zone_towns(cell, lat0, lon0, towns,
+                                             origin=(ox, oy))] == ["T"]

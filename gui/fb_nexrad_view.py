@@ -1407,9 +1407,10 @@ _ZONES = {}
 def storm_zones(body, selected=None):
     """The timing zones (nexrad_storms.timing_zone) of a volume's rotating
     cells -- a mesocyclone, the radar's TVS or FrostByte's -- and of the
-    picked one, each with its kind ("tvs", "meso", "pick") and the towns
-    inside it (zone_towns). Kept per volume and pick: a loop asks every
-    frame."""
+    picked one, each with its kind ("tvs", "meso", "pick"), what it starts
+    from ("origin": the cell's circulation, nexrad_storms.circulation, or
+    "cell") and the towns inside it (zone_towns). Kept per volume and
+    pick: a loop asks every frame."""
     import nexrad_storms as ns
     key = (body.get("icao"), body.get("valid"), selected,
            tuple((d.get("storm_id"), d.get("dv_kt"))
@@ -1429,15 +1430,19 @@ def storm_zones(body, selected=None):
         pick = c.get("id") == selected
         if not (pick or ns.rotating(c)):
             continue
-        z = ns.timing_zone(c, valid)
+        circ = ns.circulation(c, body)
+        origin = circ[:2] if circ else None
+        z = ns.timing_zone(c, valid, origin=origin)
         if z is None:
             continue
         kind = ("tvs" if c.get("tvs") or ns.fb_tvs(c)
                 else "meso" if (c.get("meso_rank") is not None
                                 or c.get("rot")) else "pick")
         z.update(id=c["id"], kind=kind, pick=pick,
+                 origin=circ[2] if circ else "cell",
                  towns=ns.zone_towns(c, lat, lon, towns, valid=valid,
-                                     limit=8 if pick else 5))
+                                     limit=8 if pick else 5,
+                                     origin=origin))
         out.append(z)
     if len(_ZONES) > 256:
         _ZONES.clear()
