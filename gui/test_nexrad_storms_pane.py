@@ -15,6 +15,7 @@ import fb_sources as _fb_sources
 _fb_sources.install()
 # --- end FrostByte paths ---
 import json
+from datetime import datetime, timedelta
 import os
 
 import pytest
@@ -269,3 +270,142 @@ def test_save_carries_the_storms(vol, frame, tmp_path):
     # Off, a saved frame has none.
     v.set_storms_enabled(False)
     assert "storms" not in v.export_plan(current=True)["frames"][0]["cells"][0]
+
+
+# --------------------------------------------------------------------------
+# The forecast timing zone, FrostByte's TVS and its trail (Evan, 2026-09-29:
+# "a forecast timing zone and a TVS icon to track supercells")
+# --------------------------------------------------------------------------
+def _with_fb(vol, dets):
+    body = json.loads(json.dumps(vol))
+    return ns.attach_rotation(body, dets)
+
+
+def test_rotating_cells_and_the_pick_get_timing_zones(vol, frame):
+    layer = nv.storm_layer(vol, frame, 1200, selected="R4")
+    zones = {z["id"]: z for z in layer["zones"]}
+    # K2 carries the radar's TVS; every zone is a rotating cell or the pick.
+    assert zones["K2"]["kind"] == "tvs"
+    assert zones["R4"]["pick"]
+    cells = {c["id"]: c for c in vol["cells"]}
+    for cid, z in zones.items():
+        assert ns.rotating(cells[cid]) or cid == "R4", cid
+        assert [t["min"] for t in z["ticks"]] == [15, 30, 45, 60]
+    assert [datetime.fromisoformat(t["at"]).strftime("%H:%MZ")
+            for t in zones["K2"]["ticks"]][0] == "01:07Z"
+    # Nothing turns a quiet cell into one: no pick, no zone for it.
+    quiet = [c["id"] for c in vol["cells"] if not ns.rotating(c)
+             and ns.motion(c) is not None]
+    plain = {z["id"] for z in nv.storm_layer(vol, frame, 1200)["zones"]}
+    assert quiet and not plain & set(quiet)
+
+
+def test_a_zone_is_rims_only(vol, frame):
+    """No fill: the echoes under a zone keep the colors they are read by
+    (Evan, the same evening, on the warning polygons)."""
+    layer = nv.storm_layer(vol, frame, 1200)
+    only_zone = dict(layer, cells=[], mesos=[], tvs=[], rot=[], trails={})
+    k2 = next(z for z in layer["zones"] if z["id"] == "K2")
+    img = _painted(only_zone)
+    # Inside the cone, halfway between the axis and the rim at 30 min:
+    # untouched black. On its rim: orange.
+    # Between the 15- and 30-minute slices, halfway from the axis to the
+    # right-hand rim: on no line at all.
+    t1, t2 = k2["ticks"][0], k2["ticks"][1]
+    mx = (t1["a"][0] + 3 * t1["b"][0] + t2["a"][0] + 3 * t2["b"][0]) / 8
+    my = (t1["a"][1] + 3 * t1["b"][1] + t2["a"][1] + 3 * t2["b"][1]) / 8
+    inside = QColor(img.pixel(int(600 + mx / 0.5), int(600 - my / 0.5)))
+    assert inside.name() == "#000000", inside.name()
+    ox, oy = k2["outline"][14]
+    got = [QColor(img.pixel(int(600 + ox / 0.5) + dx, int(600 - oy / 0.5) + dy))
+           for dx in (-1, 0, 1) for dy in (-1, 0, 1)]
+    assert any(c.red() > 200 and 100 < c.green() < 190 and c.blue() < 90
+               for c in got), [c.name() for c in got]
+
+
+def test_frostbytes_tvs_is_drawn_trailed_and_answers_for_its_cell(vol,
+                                                                  frame):
+    k2 = next(c for c in vol["cells"] if c["id"] == "K2")
+    here = {"kind": "tvs", "x": k2["x"] + 2.0, "y": k2["y"] - 1.0,
+            "dv_kt": 84, "low_dv_kt": 66, "tilts": 4, "base_kft": 1.1,
+            "top_kft": 7.9, "etvs": False}
+    body = _with_fb(vol, [here])
+    # Two earlier volumes, the TVS behind it along K2's track.
+    hist = []
+    for k, back in enumerate((5, 10), start=1):
+        old = _with_fb(vol, [dict(here, x=here["x"] - 2.0 * k,
+                                  y=here["y"] - 0.7 * k)])
+        # Only FrostByte's TVS back then: the radar's would be on the trail
+        # too, and nearer.
+        old["tvs"] = []
+        for m in old["mesos"]:
+            m["tvs"] = False
+        old["valid"] = (datetime.fromisoformat(vol["valid"])
+                        - timedelta(minutes=back)).isoformat()
+        hist.append(old)
+    layer = nv.storm_layer(body, frame, 1200, history=hist)
+    assert layer["trails"]["K2"] == [(here["x"] - 2.0, here["y"] - 0.7),
+                                     (here["x"] - 4.0, here["y"] - 1.4)]
+    img = _painted(dict(layer, zones=[]))
+    px, py = 600 + here["x"] / 0.5, 600 - here["y"] / 0.5
+    # The triangle's lower half (its top is under K2's own marker, drawn
+    # last): red.
+    tri = [QColor(img.pixel(int(px) + dx, int(py) + dy))
+           for dx in (-1, 0, 1) for dy in (3, 4, 5)]
+    assert any(c.red() > 200 and c.green() < 80 for c in tri), \
+        [c.name() for c in tri]
+    # A trail dot ten minutes back.
+    tx, ty = 600 + (here["x"] - 4.0) / 0.5, 600 - (here["y"] - 1.4) / 0.5
+    dot = QColor(img.pixel(int(round(tx)), int(round(ty))))
+    assert dot.red() > 200 and dot.green() < 80, dot.name()
+    pl = (1.0, 0.0, 0.0, 1200.0, 1300.0)
+    c = nv.storm_at(layer, pl, QPointF(px, py + 1))
+    assert c is not None and c["id"] == "K2"
+    tip = nv.storm_tip(c)
+    assert "FrostByte TVS: ΔV 84 kt" in tip and "4 tilts" in tip
+    # The table says so too.
+    p = StormPanel()
+    _kept.append(p)
+    p.set_volume(body)
+    row = next(r for r in range(p.table.rowCount())
+               if p.table.item(r, 0).text() == "K2")
+    assert p.table.item(row, _col("TVS")).text() == "TVS"   # the radar's
+
+
+def test_a_click_on_a_cell_picks_it_and_brings_up_its_zone(vol, frame,
+                                                           tmp_path):
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtTest import QTest
+    v = _viewer()
+    v.begin("KTLX · test", depth=6, code="N0B")
+    v.add_frames([("2022-05-03T00:52:31+00:00", frame)])
+    v.set_storms_enabled(True)
+    v.add_storm_volumes([("2022-05-03T00:52:31+00:00",
+                          _write_volume(tmp_path, vol))])
+    v.show()
+    app.processEvents()
+    img = v._img
+    r4 = next(c for c in vol["cells"] if c["id"] == "R4")
+    q = nv._storm_xy(img.storms(), img._placement(), r4["x"], r4["y"])
+    QTest.mouseClick(img, Qt.MouseButton.LeftButton, pos=QPoint(
+        int(round(q.x())), int(round(q.y()))))
+    assert v.storm_panel().selected() == "R4"
+    assert any(z["id"] == "R4" and z["pick"] for z in img.storms()["zones"])
+
+
+def test_a_volume_spoken_again_is_read_again(vol, frame, tmp_path):
+    """The lane's Level II pass rewrites a volume with FrostByte's TVSs and
+    says its path again: the pane must not keep the first reading."""
+    v = _viewer()
+    v.begin("KTLX · test", depth=6, code="N0B")
+    v.add_frames([("2022-05-03T00:52:31+00:00", frame)])
+    v.set_storms_enabled(True)
+    path = _write_volume(tmp_path, vol)
+    v.add_storm_volumes([("2022-05-03T00:52:31+00:00", path)])
+    assert not v._img.storms()["rot"]
+    k2 = next(c for c in vol["cells"] if c["id"] == "K2")
+    with open(path, "w") as f:
+        json.dump(_with_fb(vol, [{"kind": "tvs", "x": k2["x"], "y": k2["y"],
+                                  "dv_kt": 80}]), f)
+    v.add_storm_volumes([("2022-05-03T00:52:31+00:00", path)])
+    assert [d["storm_id"] for d in v._img.storms()["rot"]] == ["K2"]

@@ -27,6 +27,8 @@ of the cell's centroid.
     decode(path)        one NST / NMD / NHI / NTV file -> plain dict
     volume(parts, ...)  one volume's products -> the cells, mesos and TVSs
     arrivals(...)       a cell's NST motion -> ETAs to the places ahead of it
+    timing_zone(cell)   the cone its motion carries it through, sliced by time
+    zone_towns(...)     the towns inside that cone, with their ETAs
     frame_geo(...)      where the radar and a kilometre are on a panel frame
 
 Panel mode (the GUI's storms lane), the storm twin of radar_nexrad --panel:
@@ -35,6 +37,11 @@ Panel mode (the GUI's storms lane), the storm twin of radar_nexrad --panel:
         STORMS_VOLUME <valid-iso> <abs path of the volume's json>
         STORMS_NOTE <text> / STORMS_ERROR <text>
         STORMS_DONE <count>
+
+A second pass then looks for FrostByte's own TVSs (nexrad_tvs) in the
+newest ROT_VOLUMES volumes' Level II and adds them to each json as "rot",
+speaking STORMS_VOLUME for it again (the pane re-reads a path it hears
+twice).
 
 Qt-free, and light at import (numpy only): the pane reads the volumes and
 works out arrivals itself. MetPy and the render stack load only in the lane.
@@ -82,6 +89,16 @@ EARTH_KM = 6371.0
 CORRIDOR_KM = 8.0
 # NST forecasts out to an hour; extrapolating a cell past that is a guess.
 HORIZON_MIN = 60.0
+# The forecast timing zone (timing_zone): slices every ZONE_STEP_MIN out to
+# HORIZON_MIN, ZONE_START_KM either side of the cell where it is now,
+# widening at ZONE_SPREAD_DEG either side of its track -- the direction
+# NST's straight-line motion is least sure of.
+ZONE_STEP_MIN = 15.0
+ZONE_START_KM = 4.0
+ZONE_SPREAD_DEG = 12.0
+# FrostByte's own TVSs (nexrad_tvs) on the newest this-many volumes: each is
+# ~8-10 MB of Level II front and a few seconds.
+ROT_VOLUMES = 12
 # How far from its centroid a cell's echo top is looked for.
 TOP_RADIUS_KM = 5.0
 
@@ -483,9 +500,29 @@ def cell_row(c):
             num(c.get("poh"), "{:d}"),
             ((c.get("hail_text") or "—"), c.get("hail_in")),
             (meso_t, float(meso) if meso is not None else None),
-            ("TVS" if c.get("tvs") else "", 1.0 if c.get("tvs") else 0.0),
+            _tvs_cell(c),
             (mv or "—", c.get("spd_kt")),
             (f"{az:03.0f}°/{ran:.0f} nm", ran)]
+
+
+def fb_tvs(cell):
+    """FrostByte's TVS on a cell (nexrad_tvs), not its rotation tier."""
+    rot = cell.get("rot") or {}
+    return rot.get("kind", "tvs") == "tvs" and bool(rot)
+
+
+def _tvs_cell(c):
+    """The TVS column: the radar's ("TVS"), FrostByte's ("TVS FB", "ETVS
+    FB"), FrostByte's rotation tier ("rot FB"), or blank. Sorts radar,
+    FrostByte TVS, rotation, nothing."""
+    if c.get("tvs"):
+        return "TVS", 3.0
+    rot = c.get("rot")
+    if rot and fb_tvs(c):
+        return ("ETVS FB" if rot.get("etvs") else "TVS FB"), 2.0
+    if rot:
+        return "rot FB", 1.0
+    return "", 0.0
 
 
 def table_rows(body):
@@ -546,7 +583,8 @@ def arrivals(cell, radar_lat, radar_lon, names, lats, lons, kinds=None,
         e = {"name": str(names[i]),
              "kind": (kinds[i] if kinds is not None else "town"),
              "eta_min": round(eta, 1), "miss_km": round(float(cross[i]), 1),
-             "hit": bool(hit[i])}
+             "hit": bool(hit[i]), "x": round(float(px[i]), 2),
+             "y": round(float(py[i]), 2)}
         if t0 is not None:
             e["at"] = (t0 + timedelta(minutes=eta)).isoformat()
         out.append(e)
@@ -607,6 +645,139 @@ def eta_text(e):
     if not e["hit"]:
         head = f"passes {e['miss_km']:.0f} km off, closest {head}"
     return head
+
+
+# --------------------------------------------------------------------------
+# The forecast timing zone
+# --------------------------------------------------------------------------
+def _zone_half_km(t_min, kmmin, start_km, spread_deg):
+    return start_km + kmmin * t_min * math.tan(math.radians(spread_deg))
+
+
+def timing_zone(cell, valid=None, horizon_min=HORIZON_MIN,
+                step_min=ZONE_STEP_MIN, start_km=ZONE_START_KM,
+                spread_deg=ZONE_SPREAD_DEG):
+    """Where `cell`'s NST motion carries it over the next `horizon_min`, as
+    a cone: `start_km` either side of it now, widening `spread_deg` either
+    side of its track, cut across every `step_min` -- the broadcast storm
+    tracker's "timing zone". None for a cell with no motion (a new one).
+
+    Returns, in km east/north of the radar:
+      outline  the cone's edge, closed: a half-disc behind the cell, down
+               the left side, across the far end, back up the right
+      ticks    [{min, at (iso or None), a, b, label}] one per slice: its two
+               ends and where its time goes, just off the right-hand end
+      axis     the track itself, now -> horizon"""
+    mv = motion(cell)
+    if mv is None:
+        return None
+    bearing, kmmin = mv
+    ux, uy = math.sin(math.radians(bearing)), math.cos(math.radians(bearing))
+    rx, ry = uy, -ux                         # the track's right-hand side
+    x0, y0 = float(cell["x"]), float(cell["y"])
+
+    def at(t, side):
+        h = _zone_half_km(t, kmmin, start_km, spread_deg) * side
+        return (round(x0 + ux * kmmin * t + rx * h, 3),
+                round(y0 + uy * kmmin * t + ry * h, 3))
+    T = float(horizon_min)
+    back = [(round(x0 - start_km * (ux * math.sin(a) - rx * math.cos(a)), 3),
+             round(y0 - start_km * (uy * math.sin(a) - ry * math.cos(a)), 3))
+            for a in np.linspace(0.0, math.pi, 13)]
+    outline = back + [at(0.0, -1), at(T, -1), at(T, 1), at(0.0, 1)]
+    t0 = None
+    if valid:
+        with contextlib.suppress(TypeError, ValueError):
+            t0 = (valid if isinstance(valid, datetime)
+                  else datetime.fromisoformat(str(valid)))
+    ticks = []
+    t = float(step_min)
+    while t <= T + 1e-6:
+        h = _zone_half_km(t, kmmin, start_km, spread_deg)
+        cx, cy = x0 + ux * kmmin * t, y0 + uy * kmmin * t
+        ticks.append({
+            "min": int(round(t)),
+            "at": (t0 + timedelta(minutes=t)).isoformat() if t0 else None,
+            "a": at(t, -1), "b": at(t, 1),
+            "label": (round(cx + rx * (h + 2.0), 3),
+                      round(cy + ry * (h + 2.0), 3))})
+        t += float(step_min)
+    return {"outline": outline, "ticks": ticks,
+            "axis": [(x0, y0), (round(x0 + ux * kmmin * T, 3),
+                                round(y0 + uy * kmmin * T, 3))]}
+
+
+def zone_towns(cell, radar_lat, radar_lon, towns, valid=None, limit=6,
+               min_pop=2500, horizon_min=HORIZON_MIN,
+               start_km=ZONE_START_KM, spread_deg=ZONE_SPREAD_DEG):
+    """The towns inside `cell`'s timing zone, soonest first, biggest kept
+    when there are more than `limit`: arrivals() entries (with the town's
+    x, y) whose miss distance is inside the cone's half-width at their
+    ETA."""
+    mv = motion(cell)
+    if mv is None or not towns or radar_lat is None:
+        return []
+    _b, kmmin = mv
+    widest = _zone_half_km(horizon_min, kmmin, start_km, spread_deg)
+    names, lats, lons, pops = towns
+    lats = np.asarray(lats, float)
+    lons = np.asarray(lons, float)
+    pops = np.asarray(pops)
+    near = ((np.abs(lats - radar_lat) < 6.0)
+            & (np.abs(((lons - radar_lon) + 180.0) % 360.0 - 180.0) < 8.0)
+            & (pops >= min_pop))
+    idx = np.flatnonzero(near)
+    if not idx.size:
+        return []
+    got = arrivals(cell, radar_lat, radar_lon, np.asarray(names)[idx],
+                   lats[idx], lons[idx], valid=valid,
+                   horizon_min=horizon_min, corridor_km=widest,
+                   only_hits=False)
+    pop_of = dict(zip(np.asarray(names)[idx].tolist(), pops[idx].tolist()))
+    inside = [e for e in got
+              if e["miss_km"] <= _zone_half_km(e["eta_min"], kmmin, start_km,
+                                               spread_deg)]
+    if limit and len(inside) > limit:
+        keep = sorted(inside, key=lambda e: -float(pop_of.get(e["name"], 0)))
+        keep = {id(e) for e in keep[:limit]}
+        inside = [e for e in inside if id(e) in keep]
+    return inside
+
+
+def rotating(cell):
+    """Whether a cell carries rotation worth a timing zone: a mesocyclone
+    (NMD), the radar's TVS, or FrostByte's own TVS or rotation
+    (nexrad_tvs)."""
+    return bool(cell.get("meso_rank") is not None or cell.get("tvs")
+                or cell.get("rot"))
+
+
+def attach_rotation(body, dets):
+    """Put FrostByte's detections `dets` (nexrad_tvs: TVSs and rotation)
+    on volume json `body`: body["rot"], each tagged with its storm (the
+    nearest cell), and that cell's "rot" -- its strongest, a TVS first. In
+    place; returns body."""
+    import nexrad_tvs
+    cells = body.get("cells") or []
+    for c in cells:
+        c.pop("rot", None)
+    lat, lon = body.get("lat"), body.get("lon")
+    out = []
+    for d in sorted(dets or (), key=lambda d: (d.get("kind") != "tvs",
+                                               -d.get("dv_kt", 0))):
+        d = dict(d)
+        c = nexrad_tvs.nearest_cell(d, cells)
+        d["storm_id"] = c["id"] if c is not None else ""
+        if lat is not None and lon is not None:
+            la, lo = xy_to_latlon(lat, lon, d["x"], d["y"])
+            d["lat"], d["lon"] = round(float(la), 4), round(float(lo), 4)
+        if c is not None and "rot" not in c:
+            c["rot"] = {k: d.get(k) for k in ("kind", "dv_kt", "low_dv_kt",
+                                              "tilts", "base_kft", "top_kft",
+                                              "etvs")}
+        out.append(d)
+    body["rot"] = out
+    return body
 
 
 # --------------------------------------------------------------------------
@@ -748,10 +919,101 @@ def panel(icao, n):
         _say("STORMS_VOLUME", valid.isoformat() if valid else "?",
              os.path.abspath(out))
         served.append(out)
+    with contextlib.suppress(Exception):
+        rotation_pass(icao, served[:ROT_VOLUMES])
     rn._prune_cache(storms_dir(icao), keep=300, suffix=".json",
                     protect=served)
     _say("STORMS_DONE", len(served))
     return len(served)
+
+
+def _write_volume(path, body):
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(body, f)
+    os.replace(tmp, path)
+
+
+def _rot_key(body):
+    return [(d["x"], d["y"], d.get("dv_kt")) for d in body.get("rot") or ()]
+
+
+def _rot_order(n):
+    """The order the volumes (newest first) are searched in: the newest,
+    then the two STILL_MIN or so behind it -- the three that let the
+    newest's fixed targets be told at once -- then the rest."""
+    first = [i for i in (0, 2, 3) if i < n]
+    return first + [i for i in range(n) if i not in first]
+
+
+def rotation_pass(icao, paths):
+    """FrostByte's own TVSs (nexrad_tvs) for the volume jsons at `paths`
+    (newest first): each volume's candidates are found once and kept in
+    its json ("rot_cand"); the fixed-target check then runs over the whole
+    run and what survives is the volume's "rot". A volume whose "rot"
+    changed is written and spoken again. TDWRs have no Level II."""
+    import nexrad_l2
+    import nexrad_tvs
+    from nexrad_sites import is_tdwr
+    if not paths or is_tdwr(icao):
+        return
+    bodies = [(p, read_volume(p)) for p in paths]
+    bodies = [(p, b) for p, b in bodies if b and b.get("valid")]
+    need = [i for i in _rot_order(len(bodies))
+            if "rot_cand" not in bodies[i][1]]
+    vols = []
+    if need:
+        try:
+            vols = nexrad_l2.recent_volumes(icao, len(bodies) + 6)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("%s Level II listing for TVSs: %s", icao, e)
+            need = []
+        if need:
+            _say("STORMS_NOTE", f"looking for TVSs in {len(need)} Level II "
+                 "volumes…")
+
+    def settle():
+        run = [(datetime.fromisoformat(b["valid"]), b.get("rot_cand") or [],
+                {c["id"]: c for c in b.get("cells") or ()})
+               for _p, b in bodies]
+        kept = nexrad_tvs.drop_fixed(run)
+        for i, (p, b) in enumerate(bodies):
+            if "rot_cand" not in b:
+                continue
+            before = _rot_key(b) if "rot" in b else None
+            attach_rotation(b, kept[i])
+            if _rot_key(b) != before:
+                _write_volume(p, b)
+                _say("STORMS_VOLUME", b["valid"], os.path.abspath(p))
+
+    for n, i in enumerate(need):
+        p, b = bodies[i]
+        v = datetime.fromisoformat(b["valid"])
+        ref = min(vols, key=lambda r: abs((r.valid - v).total_seconds()),
+                  default=None)
+        if ref is None or abs((ref.valid - v).total_seconds()) > 180:
+            continue                 # not listed yet: the next run asks again
+        cells = b.get("cells") or []
+        if not any((c.get("dbz") or 0) >= 40 for c in cells):
+            cands = []               # nothing that could hold a tornado
+        else:
+            try:
+                cands = nexrad_tvs.detect(nexrad_l2.Volume(ref), cells)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("%s TVS search %s: %s", icao, ref.key, e)
+                continue
+        if cands is None:
+            continue                 # a live volume short of its tilts
+        b["rot_cand"] = cands
+        _write_volume(p, b)
+        if n >= 2 or n == len(need) - 1:
+            settle()
+    settle()
+    if vols:
+        # The Level II fronts it grew are the velocity pane's cache too:
+        # held to the same count and byte budget (nexrad_l2.prune).
+        with contextlib.suppress(Exception):
+            nexrad_l2.prune(icao, protect={r.key for r in vols})
 
 
 def main(argv=None):

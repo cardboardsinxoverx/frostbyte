@@ -68,8 +68,10 @@ class StormPanel(QWidget):
         "Hail in": "Maximum expected hail size, inches (NHI)",
         "Meso": "Strongest mesocyclone (MDA) on the cell: its strength rank, "
                 "L = low-level (NMD)",
-        "TVS": "A tornado vortex signature goes with the cell (NMD's TVS "
-               "column, or NTV where the feed has it)",
+        "TVS": "A tornado vortex signature goes with the cell: TVS = the "
+               "radar's own (NMD's TVS column, or NTV where the feed has "
+               "it); TVS FB = FrostByte's, off Level II velocity; rot FB = "
+               "a deep rotation couplet short of TVS strength (FrostByte)",
         "Motion": "Where the cell moves FROM and how fast (NST)",
         "Az/Ran": "Azimuth and range from the radar",
     }
@@ -146,7 +148,8 @@ class StormPanel(QWidget):
         t.blockSignals(True)
         t.setSortingEnabled(False)
         cells = sorted((body or {}).get("cells") or (),
-                       key=lambda c: (bool(c.get("tvs")),
+                       key=lambda c: (bool(c.get("tvs")) or ns.fb_tvs(c),
+                                      bool(c.get("rot")),
                                       c.get("meso_rank") or 0,
                                       c.get("posh") or 0, c.get("dbz") or 0),
                        reverse=True)
@@ -159,7 +162,7 @@ class StormPanel(QWidget):
                 if k > 0:
                     it.setTextAlignment(int(Qt.AlignmentFlag.AlignRight
                                             | Qt.AlignmentFlag.AlignVCenter))
-                if c.get("tvs"):
+                if c.get("tvs") or ns.fb_tvs(c):
                     it.setForeground(Qt.GlobalColor.red)
                 t.setItem(r, k, it)
             if c["id"] == self._sel:
@@ -244,6 +247,14 @@ class StormPanel(QWidget):
             return (head + " — a new cell: the radar has no track for it "
                     "yet, so no arrival times.")
         head += f" — moving from {html.escape(mv)}"
+        rot = c.get("rot")
+        if rot:
+            kind = ("ETVS" if rot.get("etvs") else "TVS") if ns.fb_tvs(c) \
+                else "rotation"
+            head += (f"<br><span style='color:#ff5a5a'>FrostByte {kind}"
+                     f"</span>: ΔV {rot.get('dv_kt')} kt, "
+                     f"{rot.get('low_dv_kt')} kt at its base, "
+                     f"{rot.get('tilts')} tilts")
         rows = [head]
         saved = ns.saved_places() if saved is None else saved
         if saved:

@@ -38,6 +38,7 @@ import json
 import math
 import os
 import threading
+from datetime import datetime
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage,
@@ -1249,6 +1250,14 @@ def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
 # as a yellow circle (thick from strength rank 5, spiked when low-level,
 # dashed when elevated), a TVS as a red inverted triangle (hollow for an
 # ETVS) and hail as a green triangle, filled for probable SEVERE hail.
+#
+# On top of the radar's own: FrostByte's TVSs (nexrad_tvs, off Level II) as
+# the same red triangle rimmed white, each storm's TVS trail back through
+# the last hour's volumes, and the forecast TIMING ZONE -- the cone a
+# rotating cell's motion carries it through, cut every 15 minutes with the
+# clock time, the towns inside it named with theirs (Evan, 2026-09-29: "a
+# forecast timing zone and a TVS icon to track supercells"). Rims only, no
+# fill: nothing over the echoes shifts the colors they are read by.
 # --------------------------------------------------------------------------
 STORM_TRACK = "#e8eef2"
 STORM_FCST = "#7fd4ff"
@@ -1258,11 +1267,16 @@ STORM_HAIL = "#35d04a"
 STORM_PICK = "#ff4fd8"
 
 
-def storm_layer(body, frame, width_px, selected=None):
+TRAIL_MIN = 60.0          # how far back a storm's TVS trail reaches
+TRAIL_GAP_KM = 15.0       # one volume's TVS to the next along a trail
+
+
+def storm_layer(body, frame, width_px, selected=None, history=()):
     """What paint_storms draws for one frame: the volume json `body`
     placed on `frame` (a panel frame `width_px` wide), or None when the
-    frame's window is unknown or there is no volume. Plain data -- Save
-    carries it to its worker thread."""
+    frame's window is unknown or there is no volume. `history` is the
+    volumes before this one, newest first -- each storm's TVS trail comes
+    from them. Plain data -- Save carries it to its worker thread."""
     if not body or not width_px:
         return None
     import nexrad_storms
@@ -1271,7 +1285,105 @@ def storm_layer(body, frame, width_px, selected=None):
         return None
     return {"geo": geo, "cells": body.get("cells") or (),
             "mesos": body.get("mesos") or (), "tvs": body.get("tvs") or (),
-            "sel": selected}
+            "rot": body.get("rot") or (), "sel": selected,
+            "zones": storm_zones(body, selected),
+            "trails": tvs_trails(body, history)}
+
+
+_ZONES = {}
+
+
+def storm_zones(body, selected=None):
+    """The timing zones (nexrad_storms.timing_zone) of a volume's rotating
+    cells -- a mesocyclone, the radar's TVS or FrostByte's -- and of the
+    picked one, each with its kind ("tvs", "meso", "pick") and the towns
+    inside it (zone_towns). Kept per volume and pick: a loop asks every
+    frame."""
+    import nexrad_storms as ns
+    key = (body.get("icao"), body.get("valid"), selected,
+           tuple((d.get("storm_id"), d.get("dv_kt"))
+                 for d in body.get("rot") or ()))
+    got = _ZONES.get(key)
+    if got is not None:
+        return got
+    towns = None
+    try:
+        import nexrad_overlay
+        towns = nexrad_overlay.gazetteer()
+    except Exception:                                    # noqa: BLE001
+        pass
+    lat, lon, valid = body.get("lat"), body.get("lon"), body.get("valid")
+    out = []
+    for c in body.get("cells") or ():
+        pick = c.get("id") == selected
+        if not (pick or ns.rotating(c)):
+            continue
+        z = ns.timing_zone(c, valid)
+        if z is None:
+            continue
+        kind = ("tvs" if c.get("tvs") or ns.fb_tvs(c)
+                else "meso" if (c.get("meso_rank") is not None
+                                or c.get("rot")) else "pick")
+        z.update(id=c["id"], kind=kind, pick=pick,
+                 towns=ns.zone_towns(c, lat, lon, towns, valid=valid,
+                                     limit=8 if pick else 5))
+        out.append(z)
+    if len(_ZONES) > 256:
+        _ZONES.clear()
+    _ZONES[key] = out
+    return out
+
+
+def _tvs_points(body):
+    """[(storm id, x, y, src)] every TVS in a volume -- FrostByte's ("fb"),
+    the MDA's flag ("mda"), NTV's ("ntv") -- and FrostByte's rotation
+    ("fbrot"), which keeps a supercell's trail going between its TVSs."""
+    out = [(d.get("storm_id") or "", d["x"], d["y"],
+            "fb" if d.get("kind", "tvs") == "tvs" else "fbrot")
+           for d in body.get("rot") or ()]
+    out += [(m.get("storm_id") or "", m["x"], m["y"], "mda")
+            for m in body.get("mesos") or () if m.get("tvs")]
+    out += [(t.get("storm_id") or "", t["x"], t["y"], "ntv")
+            for t in body.get("tvs") or ()]
+    return out
+
+
+def tvs_trails(body, history=()):
+    """{storm id: [(x, y), ...]} where each storm with a TVS now had one in
+    the volumes before (`history`, newest first) over the last TRAIL_MIN,
+    newest first: the same storm's TVS nearest the trail's last point,
+    within TRAIL_GAP_KM (a volume without one is stepped over)."""
+    now = {}
+    for sid, x, y, _src in _tvs_points(body):
+        if sid and sid not in now:
+            now[sid] = (x, y)
+    if not now or not history:
+        return {}
+    try:
+        t0 = datetime.fromisoformat(body.get("valid"))
+    except (TypeError, ValueError):
+        return {}
+    trails = {sid: [] for sid in now}
+    last = dict(now)
+    for old in history:
+        try:
+            age = (t0 - datetime.fromisoformat(old.get("valid"))
+                   ).total_seconds() / 60.0
+        except (TypeError, ValueError):
+            continue
+        if age <= 0 or age > TRAIL_MIN:
+            continue
+        pts = _tvs_points(old)
+        for sid in trails:
+            lx, ly = last[sid]
+            near = [(math.hypot(x - lx, y - ly), x, y)
+                    for s2, x, y, _src in pts if s2 == sid]
+            near = [n for n in near if n[0] <= TRAIL_GAP_KM]
+            if near:
+                _d, x, y = min(near)
+                trails[sid].append((x, y))
+                last[sid] = (x, y)
+    return {sid: t for sid, t in trails.items() if t}
 
 
 def _storm_xy(layer, pl, x, y):
@@ -1320,6 +1432,114 @@ def _id_spot(c, here, size_pt=8.0):
     return QPointF(cx - w / 2.0, cy + h / 2.0)
 
 
+TVS_ICON_R = 9.0
+
+
+def _tvs_icon(p, c, etvs=False, fb=False, r=TVS_ICON_R):
+    """The TVS triangle, point down: filled red, hollow for an ETVS; the
+    radar's cased black, FrostByte's (nexrad_tvs) rimmed white."""
+    tri = _tri(c, r, down=True)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(QColor("#ffffff") if fb else QColor(0, 0, 0), 3.2))
+    p.drawPath(tri)
+    p.setPen(_pen(QColor(STORM_TVS), 1.6))
+    p.setBrush(Qt.BrushStyle.NoBrush if etvs else QBrush(QColor(STORM_TVS)))
+    p.drawPath(tri)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+
+def _rot_icon(p, c, r=7.0):
+    """FrostByte's rotation tier: the MDA's yellow ring, rimmed white."""
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(QColor("#ffffff"), 3.4))
+    p.drawEllipse(c, r, r)
+    p.setPen(_pen(QColor(STORM_MESO), 1.8))
+    p.drawEllipse(c, r, r)
+
+
+# Orange, not the TVS red: a tornado warning's polygon is red, and a red
+# zone over it read as one more rim of the warning.
+STORM_ZONE_TVS = "#ff9a1f"
+ZONE_COLORS = {"tvs": STORM_ZONE_TVS, "meso": STORM_MESO, "pick": STORM_FCST}
+
+
+def _paint_zone(p, z, at):
+    """One timing zone: its rim, the slices with their times, its axis,
+    and the towns inside it with theirs. Cased black under every line so
+    it reads over any echo; no fill."""
+    color = QColor(ZONE_COLORS.get(z.get("kind"), STORM_FCST))
+    casing = QColor(0, 0, 0, 200)
+    rim = QPainterPath()
+    pts = [at(x, y) for x, y in z["outline"]]
+    rim.moveTo(pts[0])
+    for q in pts[1:]:
+        rim.lineTo(q)
+    rim.closeSubpath()
+    lw = 2.2 if z.get("pick") else 1.8
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(casing, lw + 1.8))
+    p.drawPath(rim)
+    p.setPen(_pen(color, lw))
+    p.drawPath(rim)
+    a, b = (at(x, y) for x, y in z["axis"])
+    p.setPen(_pen(color, 0.9, dash_pt=(2.0, 3.0)))
+    p.drawLine(a, b)
+    for t in z["ticks"]:
+        qa, qb = at(*t["a"]), at(*t["b"])
+        p.setPen(_pen(casing, 2.6, dash_pt=(4.0, 2.5)))
+        p.drawLine(qa, qb)
+        p.setPen(_pen(color, 1.0, dash_pt=(4.0, 2.5)))
+        p.drawLine(qa, qb)
+        when = _hhmmz(t.get("at")) or f"+{t['min']}m"
+        lq = at(*t["label"])
+        _halo_text(p, QPointF(lq.x() - 2, lq.y() + 4), when,
+                   color.name(), 8.0)
+    for e in z.get("towns") or ():
+        q = at(e["x"], e["y"])
+        p.setPen(_pen(QColor(0, 0, 0), 1.0))
+        p.setBrush(QBrush(QColor("#ffffff")))
+        p.drawEllipse(q, 2.6, 2.6)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        when = _hhmmz(e.get("at")) or f"{e['eta_min']:.0f}m"
+        _halo_text(p, QPointF(q.x() + 5, q.y() - 3),
+                   f"{e['name']} {when}", "#ffffff", 7.5)
+
+
+def _hhmmz(iso):
+    try:
+        return datetime.fromisoformat(iso).strftime("%H:%MZ")
+    except (TypeError, ValueError):
+        return ""
+
+
+def _paint_trail(p, layer, sid, trail, at):
+    """A storm's TVS trail: where its TVS (or FrostByte's rotation) was in
+    the last hour's volumes, red dots joined back from the one it has now."""
+    here = None
+    for s2, x, y, _src in _tvs_points({"rot": layer.get("rot"),
+                                       "mesos": layer.get("mesos"),
+                                       "tvs": layer.get("tvs")}):
+        if s2 == sid:
+            here = at(x, y)
+            break
+    pts = [at(x, y) for x, y in trail]
+    if here is not None:
+        pts = [here] + pts
+    if len(pts) >= 2:
+        path = QPainterPath(pts[0])
+        for q in pts[1:]:
+            path.lineTo(q)
+        p.setPen(_pen(QColor(0, 0, 0, 220), 3.6))
+        p.drawPath(path)
+        p.setPen(_pen(QColor(STORM_TVS), 1.8))
+        p.drawPath(path)
+    for q in pts[1 if here is not None else 0:]:
+        p.setPen(_pen(QColor(0, 0, 0), 1.0))
+        p.setBrush(QBrush(QColor(STORM_TVS)))
+        p.drawEllipse(q, 3.0, 3.0)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+
 def paint_storms(p, layer, pl):
     """Draw a storm_layer over a frame placed at `pl` (paint()'s return)."""
     if not layer or pl is None:
@@ -1330,6 +1550,10 @@ def paint_storms(p, layer, pl):
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setBrush(Qt.BrushStyle.NoBrush)
+    for z in layer.get("zones") or ():
+        _paint_zone(p, z, at)
+    for sid, trail in (layer.get("trails") or {}).items():
+        _paint_trail(p, layer, sid, trail, at)
     for c in layer["cells"]:
         here = at(c["x"], c["y"])
         past = [at(x, y) for x, y in c.get("past") or ()]
@@ -1371,18 +1595,17 @@ def paint_storms(p, layer, pl):
                            QPointF(c.x() + (r + 5) * math.cos(a),
                                    c.y() + (r + 5) * math.sin(a)))
         if m.get("tvs"):
-            # The MDA's own TVS flag: a TVS goes with this circulation.
-            p.setPen(_pen(QColor(0, 0, 0), 0.8))
-            p.setBrush(QBrush(QColor(STORM_TVS)))
-            p.drawPath(_tri(QPointF(c.x(), c.y()), 7.0, down=True))
-            p.setBrush(Qt.BrushStyle.NoBrush)
+            # The MDA's own TVS flag: a TVS goes with this circulation --
+            # inside its ring, which stays in sight round it.
+            _tvs_icon(p, QPointF(c.x(), c.y()),
+                      r=max(5.0, min(TVS_ICON_R, r - 2.5)))
     for t in layer["tvs"]:
-        c = at(t["x"], t["y"])
-        p.setPen(_pen(QColor(STORM_TVS), 1.4))
-        p.setBrush(Qt.BrushStyle.NoBrush if t.get("etvs")
-                   else QBrush(QColor(STORM_TVS)))
-        p.drawPath(_tri(c, 7.0, down=True))
-        p.setBrush(Qt.BrushStyle.NoBrush)
+        _tvs_icon(p, at(t["x"], t["y"]), etvs=t.get("etvs"))
+    for d in layer.get("rot") or ():
+        if d.get("kind", "tvs") == "tvs":
+            _tvs_icon(p, at(d["x"], d["y"]), etvs=d.get("etvs"), fb=True)
+        else:
+            _rot_icon(p, at(d["x"], d["y"]))
     for c in layer["cells"]:
         here = at(c["x"], c["y"])
         posh, poh = c.get("posh") or 0, c.get("poh") or 0
@@ -1411,8 +1634,15 @@ def storm_at(layer, pl, pos, slop=14.0):
     if not layer or pl is None:
         return None
     best, gap = None, slop
-    for c in layer["cells"]:
-        q = _storm_xy(layer, pl, c["x"], c["y"])
+    by_id = {c["id"]: c for c in layer["cells"]}
+    marks = [(c["x"], c["y"], c) for c in layer["cells"]]
+    # A TVS icon answers for its storm too: it can sit a few km off the
+    # cell's centroid, and it is what the reader points at.
+    marks += [(x, y, by_id[sid]) for sid, x, y, _src in _tvs_points(
+        {"rot": layer.get("rot"), "mesos": layer.get("mesos"),
+         "tvs": layer.get("tvs")}) if sid in by_id]
+    for x, y, c in marks:
+        q = _storm_xy(layer, pl, x, y)
         d = math.hypot(q.x() - pos.x(), q.y() - pos.y())
         if d <= gap:
             best, gap = c, d
@@ -1425,7 +1655,17 @@ def storm_tip(c):
     row = dict(zip(ns.TABLE_COLUMNS, (t for t, _k in ns.cell_row(c))))
     bits = [f"<b>Cell {html.escape(c['id'])}</b>"]
     if c.get("tvs"):
-        bits[0] += " · <span style='color:#ff5a5a'>TVS</span>"
+        bits[0] += " · <span style='color:#ff5a5a'>TVS</span> (radar)"
+    rot = c.get("rot")
+    if rot:
+        import nexrad_storms as ns
+        kind = (("ETVS" if rot.get("etvs") else "TVS") if ns.fb_tvs(c)
+                else "rotation")
+        bits[0] += f" · <span style='color:#ff5a5a'>{kind}</span> (FrostByte)"
+        bits.append(f"FrostByte {kind}: ΔV {rot.get('dv_kt')} kt, "
+                    f"{rot.get('low_dv_kt')} kt at its base · "
+                    f"{rot.get('tilts')} tilts, "
+                    f"{rot.get('base_kft')}–{rot.get('top_kft')} kft ARL")
     bits.append(f"max {row['dBZ max']} dBZ at {row['Hgt kft']} kft · "
                 f"top {row['Top kft']} kft")
     if row["Meso"] != "—":
@@ -1511,7 +1751,8 @@ def frame_image(frame, size, k=1.0, sprites=None):
                       bool(c.get("fill", True)), c.get("glm"),
                       c.get("places"),
                       storm_layer(c.get("storms"), c["path"], base.width(),
-                                  c.get("storm_sel"))))
+                                  c.get("storm_sel"),
+                                  history=c.get("storm_hist") or ())))
     if not cells:
         return None
     return compose(cells, size, k, sprites)

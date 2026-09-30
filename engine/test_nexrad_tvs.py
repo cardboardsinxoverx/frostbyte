@@ -1,0 +1,210 @@
+"""FrostByte's own TVSs off Level II velocity (nexrad_tvs).
+
+WHAT THIS PINS. The radar's TVS has left the public feed (NTV, 2022) and the
+MDA's TVS column fires rarely -- one TVS at KAMA in half an hour on the
+evening of 2026-09-29 with twenty-odd tornado warnings out -- so Evan's "TVS
+icon to track supercells" needed a detector of FrostByte's own. Tuned on that
+evening's KAMA volumes, where the rules below took the candidates from a
+field of near-radar clutter and a wind farm down to 17 detections, 15 of them
+inside a tornado warning in effect at that volume:
+
+- a couplet is the strongest outbound clockwise of the strongest inbound,
+  across a TVS-sized window, on dealiased and despeckled velocity;
+- a circulation is deep (three cuts, or 1.5 km) and in rain (a CC that says
+  precipitation, or three cuts -- clutter does not reach the third);
+- 70 kt with 50 kt at its base is a TVS (the TDA's own thresholds); a deep
+  40 kt couplet is ROTATION, which keeps a supercell tracked between TVSs;
+- a couplet that stays put while its storm moves is a fixed target.
+
+Synthetic Rankine vortices in real nexrad_l2 Sweeps: no network.
+"""
+# --- FrostByte portable paths (auto-added) ---
+import os as _os, sys as _sys
+_fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
+while not _os.path.isfile(_os.path.join(_fb_root, 'fb_sources.py')) and _fb_root != _os.path.dirname(_fb_root):
+    _fb_root = _os.path.dirname(_fb_root)
+if _fb_root not in _sys.path:
+    _sys.path.insert(0, _fb_root)
+import fb_sources as _fb_sources
+_fb_sources.install()
+# --- end FrostByte paths ---
+import math
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pytest
+
+import nexrad_l2
+import nexrad_tvs as T
+
+T0 = datetime(2026, 9, 30, 1, 22, tzinfo=timezone.utc)
+ROWS, GATES, GATE_KM, FIRST_KM = 720, 560, 0.25, 2.125
+VORTEX = (0.0, 40.0)                 # km east/north: 40 km due north
+CELL = {"id": "Q6", "x": 0.0, "y": 40.0, "spd_kt": 30.0, "dbz": 60}
+
+
+def _grid(el):
+    az = (np.arange(ROWS) + 0.5) * 0.5
+    rng = FIRST_KM + np.arange(GATES) * GATE_KM
+    ground = rng * math.cos(math.radians(el))
+    a = np.radians(az)[:, None]
+    return ground[None, :] * np.sin(a), ground[None, :] * np.cos(a)
+
+
+def _vortex(el, vmax, center=VORTEX, core_km=0.6, env=(8.0, 4.0)):
+    """Radial velocity (m/s): a cyclonic Rankine vortex at `center` in a
+    uniform wind `env` (u, v)."""
+    gx, gy = _grid(el)
+    dx, dy = gx - center[0], gy - center[1]
+    r = np.hypot(dx, dy)
+    vt = np.where(r <= core_km, vmax * r / core_km,
+                  vmax * core_km / np.maximum(r, 1e-6))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        u = env[0] - vt * dy / np.where(r > 0, r, 1.0)
+        v = env[1] + vt * dx / np.where(r > 0, r, 1.0)
+    ground = np.hypot(gx, gy)
+    return ((u * gx + v * gy) / np.maximum(ground, 1e-6)).astype(np.float32)
+
+
+def _sweep(moment, el, data, el_num=1, nyq=60.0):
+    return nexrad_l2.Sweep(
+        icao="KAMA", moment=moment, el_num=el_num, tilt=el, az_spacing=0.5,
+        first_gate_km=FIRST_KM, gate_km=GATE_KM,
+        az=((np.arange(ROWS) + 0.5) * 0.5).astype(np.float32),
+        elev=np.full(ROWS, el, np.float32), dt_s=np.zeros(ROWS, np.float32),
+        t0=T0, t1=T0, data=np.asarray(data, np.float32), nyquist_ms=nyq,
+        alt_m=1100.0)
+
+
+def _field(value):
+    return np.full((ROWS, GATES), value, np.float32)
+
+
+PLAN = [[0.5, "S"], [0.5, "D"], [0.9, "S"], [0.9, "D"], [1.3, "B"],
+        [1.8, "B"], [2.4, "B"]]
+
+
+class _Volume:
+    """A volume that hands back synthetic cuts by (el_num, moment)."""
+
+    def __init__(self, vmax_by_tilt, cc=0.98, center=VORTEX):
+        self.idx = {"plan": PLAN, "cuts": {}}
+        self.cuts = {}
+        for el_num, (angle, kind) in enumerate(PLAN, start=1):
+            if kind in ("S", "B"):
+                self.cuts[(el_num, "REF")] = _sweep("REF", angle,
+                                                    _field(50.0), el_num)
+                self.cuts[(el_num, "RHO")] = _sweep("RHO", angle,
+                                                    _field(cc), el_num)
+            if kind in ("D", "B"):
+                vmax = vmax_by_tilt.get(angle, 0.0)
+                self.cuts[(el_num, "VEL")] = _sweep(
+                    "VEL", angle, _vortex(angle, vmax, center), el_num)
+
+    def ensure_cut(self, moment, tilt, session=None):
+        return len(PLAN), self.idx
+
+    def read_cut(self, el, moment, idx=None):
+        return self.cuts.get((el, moment))
+
+
+def test_the_couplet_is_twice_the_vortex_across_its_core():
+    dv = _sweep("VEL", 0.5, _vortex(0.5, 25.0))
+    f = T.features(dv, cells=[CELL])
+    assert f, "the vortex was not found"
+    top = f[0]
+    assert math.hypot(top["x"] - VORTEX[0], top["y"] - VORTEX[1]) < 1.0
+    assert 2 * 25.0 * 0.8 <= top["dv_ms"] <= 2 * 25.0 + 1.0
+
+
+def test_nothing_is_looked_for_away_from_the_radars_storms():
+    dv = _sweep("VEL", 0.5, _vortex(0.5, 25.0))
+    far = {"id": "Z9", "x": 60.0, "y": -60.0}
+    assert T.features(dv, cells=[far]) == []
+    assert T.features(dv, cells=[]) == []
+
+
+def test_a_dealiasing_slip_is_not_a_couplet():
+    """One gate two Nyquists off, in a smooth wind: the despeckle drops it,
+    and no feature is left."""
+    v = _vortex(0.5, 0.0)
+    v[10, 150] -= 2 * 26.0                # az 5 deg, 40 km: near a cell
+    cell = {"id": "S1", "x": 40.0 * math.sin(math.radians(5.25)),
+            "y": 40.0 * math.cos(math.radians(5.25))}
+    dv = _sweep("VEL", 0.5, v, nyq=26.0)
+    assert T.features(dv, cells=[cell]) == []
+
+
+def test_a_deep_strong_couplet_is_a_tvs_and_a_weaker_one_rotation():
+    tvs = T.detect(_Volume({0.5: 26.0, 0.9: 24.0, 1.3: 22.0, 1.8: 20.0}),
+                   [CELL])
+    assert [d["kind"] for d in tvs] == ["tvs"]
+    d = tvs[0]
+    assert d["dv_kt"] >= 70 and d["low_dv_kt"] >= 50 and not d["etvs"]
+    assert d["tilts"] >= 3 and d["src"] == "fb"
+    assert math.hypot(d["x"] - VORTEX[0], d["y"] - VORTEX[1]) < 1.0
+    rot = T.detect(_Volume({0.5: 13.0, 0.9: 13.0, 1.3: 12.0}), [CELL])
+    assert [d["kind"] for d in rot] == ["rot"]
+    assert 40 <= rot[0]["dv_kt"] < 70
+    # Shallow -- two cuts at 40 km, a few hundred metres -- is neither.
+    assert T.detect(_Volume({0.5: 26.0, 0.9: 24.0}), [CELL]) == []
+
+
+def test_one_cut_without_it_is_stepped_over():
+    """KAMA 01:28Z: 95 kt at 0.5, 65 at 0.9, nothing at 1.3 (range
+    folded), 40 at 1.8 -- one circulation, three cuts deep."""
+    got = T.detect(_Volume({0.5: 26.0, 0.9: 20.0, 1.3: 0.0, 1.8: 12.0}),
+                   [CELL])
+    assert [d["kind"] for d in got] == ["tvs"] and got[0]["tilts"] == 3
+
+
+def test_clutter_shallow_and_out_of_rain_is_dropped_but_debris_is_not():
+    """Two cuts 1.6 km apart at 115 km are deep enough -- unless the CC
+    says the couplet is not in precipitation. Three cuts deep, a CC blanked
+    by debris does not stop it."""
+    far = (0.0, 115.0)
+    cell = dict(CELL, x=far[0], y=far[1])
+    v = {0.5: 26.0, 1.3: 24.0}
+    got = T.detect(_Volume(v, center=far), [cell])
+    assert got and got[0]["tilts"] == 2 and got[0]["kind"] == "tvs"
+    assert T.detect(_Volume(v, cc=0.5, center=far), [cell]) == []
+    deep = {0.5: 26.0, 0.9: 24.0, 1.3: 22.0}
+    assert T.detect(_Volume(deep, cc=0.5), [CELL])
+
+
+def test_a_debris_core_inside_rain_is_still_rain():
+    cc = np.full((40, 40), 0.98, np.float32)
+    assert T.precip_at(cc, 20, 20)
+    cc[19:22, 18:23] = 0.55                 # a compact debris signature
+    assert T.precip_at(cc, 20, 20)
+    assert not T.precip_at(np.full((40, 40), 0.6, np.float32), 20, 20)
+
+
+def test_a_fixed_couplet_under_a_moving_storm_is_dropped():
+    """KAMA's wind farm east of Amarillo made a 74-120 kt 'couplet' in
+    every volume at 95 deg / 15 km while the storms went past."""
+    fixed = {"x": 14.9, "y": -1.3, "dv_kt": 81}
+    moving = [{"x": -8.0 + k * 1.3, "y": -30.0 + k * 3.0, "dv_kt": 60}
+              for k in range(4)]
+    storm = {"id": "Q6", "x": 10.0, "y": -5.0, "spd_kt": 25.0}
+    run = [(T0 + timedelta(minutes=6 * k), [dict(fixed), moving[k]],
+            {"Q6": dict(storm)}) for k in range(4)]
+    kept = T.drop_fixed(run)
+    for k in range(4):
+        assert kept[k] == [moving[k]], k
+    # Under a storm that barely moves, still is what a slow tornado looks
+    # like too: kept.
+    slow = [(t, c, {"Q6": dict(storm, spd_kt=4.0)}) for t, c, _ in run]
+    assert all(len(v) == 2 for v in T.drop_fixed(slow).values())
+    # Two volumes five minutes apart are not enough to call it fixed.
+    near = [(T0, [dict(fixed)], {"Q6": storm}),
+            (T0 + timedelta(minutes=5), [dict(fixed)], {"Q6": storm})]
+    assert all(len(v) == 1 for v in T.drop_fixed(near).values())
+
+
+def test_a_volume_without_velocity_says_so():
+    class Empty(_Volume):
+        def ensure_cut(self, moment, tilt, session=None):
+            return None, self.idx
+    assert T.detect(Empty({}), [CELL]) is None
+    assert T.detect(_Volume({0.5: 26.0}), []) == []

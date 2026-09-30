@@ -15380,6 +15380,9 @@ class ZoomPanImage(QWidget):
         self._line = None
         self._line_press = None
         self.on_line = None
+        # A click (not a drag) on a storm cell's marker or its TVS picks it
+        # in the storm table: on_storm_pick(cell id).
+        self.on_storm_pick = None
         # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
         # notch at a time; `moving` tells the painter to reuse what it drew
         # a moment ago for the map's lines while the view is on the way.
@@ -15929,6 +15932,11 @@ class ZoomPanImage(QWidget):
             self.moving = False
             self.update()                # let go: the map drawn sharp
             self._moved()
+        elif self._storms is not None and callable(self.on_storm_pick):
+            cell = _nexrad_view().storm_at(self._storms, self._placement(),
+                                           QPointF(ev.position()))
+            if cell is not None:
+                self.on_storm_pick(cell["id"])
         ev.accept()
 
     def mouseDoubleClickEvent(self, ev):
@@ -17163,6 +17171,7 @@ class NexradSiteViewer(QWidget):
                     # picked cell ringed (fb_nexrad_view.frame_image).
                     cell["storms"] = self.storm_volume_at(fvalid)
                     cell["storm_sel"] = self._storm_panel.selected()
+                    cell["storm_hist"] = self.storm_history_at(fvalid)
                 cells.append(cell)
             try:
                 stamp = datetime.fromisoformat(valid).strftime("%Y%m%d_%H%M")
@@ -17431,10 +17440,17 @@ class NexradSiteViewer(QWidget):
         self._apply_storms()
 
     def add_storm_volumes(self, vols):
-        """[(valid_iso, path)] the storms lane spoke."""
+        """[(valid_iso, path)] the storms lane spoke. A path spoken again
+        was rewritten -- its second pass added FrostByte's TVSs
+        (nexrad_storms.rotation_pass) -- and is read afresh."""
         have = {p for _v, p in self._storm_vols}
+        again = [p for _v, p in vols if p in have]
+        for p in again:
+            self._storm_bodies.pop(p, None)
         new = [(v or "", p) for v, p in vols if p not in have]
         if not new:
+            if again:
+                self._apply_storms()
             return
         self._storm_vols.extend(new)
         self._storm_vols.sort(key=lambda vp: vp[0])
@@ -17479,21 +17495,57 @@ class NexradSiteViewer(QWidget):
             return None
         return self._storm_body(pick[1])
 
+    def storm_history_at(self, valid_iso):
+        """The volumes before the one that goes with a scan valid at
+        `valid_iso`, newest first, over the storm TVS trail's reach
+        (fb_nexrad_view.TRAIL_MIN)."""
+        body = self.storm_volume_at(valid_iso)
+        if body is None:
+            return []
+        try:
+            t0 = datetime.fromisoformat(body.get("valid"))
+        except (TypeError, ValueError):
+            return []
+        reach = _nexrad_view().TRAIL_MIN * 60.0
+        out = []
+        for v, p in reversed(self._storm_vols):
+            try:
+                age = (t0 - datetime.fromisoformat(v)).total_seconds()
+            except (TypeError, ValueError):
+                continue
+            if age <= 0:
+                continue
+            if age > reach:
+                break
+            b = self._storm_body(p)
+            if b:
+                out.append(b)
+        return out
+
     def _storm_layer(self, img, frame):
         if not self._storms_on or frame is None or img._pix is None \
                 or img._pix.isNull():
             return None
         return _nexrad_view().storm_layer(
             self.storm_volume_at(frame[0]), frame[1], img._pix.width(),
-            self._storm_panel.selected())
+            self._storm_panel.selected(),
+            history=self.storm_history_at(frame[0]))
+
+    def _storm_pick(self, cell_id):
+        """A click on a cell (or its TVS) on any pane picks it in the
+        table -- its timing zone and arrivals come up."""
+        if self._storms_on:
+            self._storm_panel.select(cell_id)
 
     def _apply_storms(self):
         """Put each pane's volume over its scan, and the main pane's in the
         table."""
         cur = self.current_frame()
+        self._img.on_storm_pick = self._storm_pick
         self._img.set_storms(self._storm_layer(self._img, cur))
         for p in self._panes[:self._pane_count - 1]:
             got = p.frame_at(cur[0] if cur else "") if p.shown else None
+            p.img.on_storm_pick = self._storm_pick
             p.img.set_storms(self._storm_layer(p.img, got))
         if not self._storms_on:
             return

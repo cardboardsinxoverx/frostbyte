@@ -280,6 +280,8 @@ def test_the_lane_writes_a_volume_per_scan_and_replays_them(monkeypatch,
     monkeypatch.setattr(rn, "recent_nexrad_files", fake_list)
     monkeypatch.setattr(rn, "download_nids", fake_download)
     monkeypatch.setattr(rn, "_prune_cache", lambda *a, **k: None)
+    # The Level II pass has its own test below; here it would go online.
+    monkeypatch.setattr(ns, "rotation_pass", lambda *a, **k: None)
 
     assert ns.panel("KTLX", 6) == 1
     tag, text = said[0]
@@ -310,6 +312,158 @@ def test_the_lane_says_when_there_is_nothing(monkeypatch):
     said.clear()
     assert ns.panel("KTLX", 6) == 0
     assert "not answering" in said[0][1] and said[-1] == ("STORMS_DONE", "0")
+
+
+# --------------------------------------------------------------------------
+# The forecast timing zone (Evan, 2026-09-29)
+# --------------------------------------------------------------------------
+NE_CELL = {"id": "Q6", "x": 10.0, "y": 20.0, "dir_from": 225.0, "spd_kt": 30.0}
+
+
+def test_the_timing_zone_is_the_cells_motion_widening_to_the_hour():
+    z = ns.timing_zone(NE_CELL, valid="2026-09-30T01:22:00+00:00")
+    kmmin = 30.0 * ns.KT_TO_KMMIN
+    reach = kmmin * ns.HORIZON_MIN
+    (x0, y0), (x1, y1) = z["axis"]
+    assert (x0, y0) == (10.0, 20.0)
+    assert x1 == pytest.approx(10 + reach * math.sin(math.radians(45)), abs=1e-2)
+    assert y1 == pytest.approx(20 + reach * math.cos(math.radians(45)), abs=1e-2)
+    assert [t["min"] for t in z["ticks"]] == [15, 30, 45, 60]
+    assert [datetime.fromisoformat(t["at"]).strftime("%H:%MZ")
+            for t in z["ticks"]] == ["01:37Z", "01:52Z", "02:07Z", "02:22Z"]
+    for t in z["ticks"]:
+        half = ns.ZONE_START_KM + kmmin * t["min"] * math.tan(
+            math.radians(ns.ZONE_SPREAD_DEG))
+        (ax, ay), (bx, by) = t["a"], t["b"]
+        assert math.hypot(bx - ax, by - ay) == pytest.approx(2 * half,
+                                                             abs=1e-2)
+        # The time goes off the right-hand end: southeast of a cell
+        # heading northeast.
+        lx, ly = t["label"]
+        cx, cy = (ax + bx) / 2, (ay + by) / 2
+        assert (lx - cx) > 0 and (ly - cy) < 0
+    out = z["outline"]
+    assert out[0] == pytest.approx(out[-1], abs=1e-2)       # closed
+    # The rounded back reaches ZONE_START_KM behind the cell.
+    behind = min(out, key=lambda q: (q[0] - 10) + (q[1] - 20))
+    assert math.hypot(behind[0] - 10, behind[1] - 20) == pytest.approx(
+        ns.ZONE_START_KM, abs=0.05)
+    assert ns.timing_zone({"id": "N1", "x": 0, "y": 0, "new": True}) is None
+
+
+def test_the_zone_names_the_towns_inside_it():
+    kmmin = 30.0 * ns.KT_TO_KMMIN
+    lat0, lon0 = 35.23, -101.71
+    ux = uy = math.sqrt(0.5)                 # heading NE
+    rx, ry = uy, -ux
+
+    def place(t_min, off_km):
+        x = 10 + ux * kmmin * t_min + rx * off_km
+        y = 20 + uy * kmmin * t_min + ry * off_km
+        la, lo = ns.xy_to_latlon(lat0, lon0, x, y)
+        return float(la), float(lo)
+    spots = {"Onpath": (30, 0.0, 9000), "Edge": (45, 10.0, 5000),
+             "Outside": (20, 20.0, 50000), "Behind": (-20, 0.0, 80000),
+             "Tiny": (30, 1.0, 300)}
+    names = list(spots)
+    lats, lons = zip(*(place(t, off) for t, off, _p in spots.values()))
+    pops = [p for _t, _o, p in spots.values()]
+    got = ns.zone_towns(NE_CELL, lat0, lon0, (names, lats, lons, pops),
+                        valid="2026-09-30T01:22:00+00:00")
+    assert [e["name"] for e in got] == ["Onpath", "Edge"]
+    assert got[0]["eta_min"] == pytest.approx(30, abs=0.5)
+    assert datetime.fromisoformat(got[0]["at"]).strftime("%H:%MZ") == "01:52Z"
+    x, y = ns.latlon_to_xy(lat0, lon0, lats[0], lons[0])
+    assert (got[0]["x"], got[0]["y"]) == pytest.approx((float(x), float(y)),
+                                                       abs=0.01)
+    one = ns.zone_towns(NE_CELL, lat0, lon0, (names, lats, lons, pops),
+                        limit=1)
+    assert [e["name"] for e in one] == ["Onpath"]          # the bigger
+
+
+def test_frostbytes_detections_go_on_their_storms():
+    body = {"lat": 35.23, "lon": -101.71,
+            "cells": [{"id": "Q6", "x": 0.0, "y": -20.0},
+                      {"id": "U9", "x": -45.0, "y": -46.0}]}
+    dets = [{"kind": "rot", "x": 1.0, "y": -19.0, "dv_kt": 66},
+            {"kind": "tvs", "x": 0.5, "y": -19.5, "dv_kt": 71, "etvs": False,
+             "low_dv_kt": 70, "tilts": 5, "base_kft": 0.6, "top_kft": 2.8},
+            {"kind": "rot", "x": -44.0, "y": -45.0, "dv_kt": 48}]
+    ns.attach_rotation(body, dets)
+    assert [d["storm_id"] for d in body["rot"]] == ["Q6", "Q6", "U9"]
+    q6, u9 = body["cells"]
+    assert q6["rot"]["kind"] == "tvs" and q6["rot"]["dv_kt"] == 71
+    assert u9["rot"]["kind"] == "rot"
+    assert ns.rotating(q6) and ns.rotating(u9)
+    assert ns.fb_tvs(q6) and not ns.fb_tvs(u9)
+    assert ns._tvs_cell(q6) == ("TVS FB", 2.0)
+    assert ns._tvs_cell(u9) == ("rot FB", 1.0)
+    assert ns._tvs_cell({"tvs": True, "rot": u9["rot"]}) == ("TVS", 3.0)
+    assert "lat" in body["rot"][0]
+    # Again, with nothing: the cells' marks go.
+    ns.attach_rotation(body, [])
+    assert body["rot"] == [] and "rot" not in q6
+
+
+def test_the_lane_adds_frostbytes_tvss_in_a_second_pass(monkeypatch,
+                                                        tmp_path):
+    """The Level III pass speaks each volume; the Level II pass then finds
+    the candidates once per volume (kept in its json), drops the fixed
+    ones over the run, and speaks a volume again when its TVSs changed."""
+    import nexrad_l2
+    import nexrad_tvs
+    from datetime import timedelta
+    said = []
+    monkeypatch.setattr(ns, "_say", lambda tag, *p: said.append(
+        (tag, " ".join(map(str, p)))))
+    monkeypatch.setattr(ns, "storms_dir", lambda icao: str(tmp_path))
+    t0 = datetime(2026, 9, 30, 1, 4, tzinfo=timezone.utc)
+    paths = []
+    for k in range(4):
+        v = t0 + timedelta(minutes=6 * k)
+        body = {"v": ns.VERSION, "icao": "KAMA", "valid": v.isoformat(),
+                "lat": 35.23, "lon": -101.71, "mesos": [], "tvs": [],
+                "cells": [{"id": "Q6", "x": -8.0 + k, "y": -30.0 + 3 * k,
+                           "dbz": 62, "spd_kt": 25.0}]}
+        p = ns.volume_path("KAMA", v)
+        ns._write_volume(p, body)
+        paths.insert(0, p)                      # newest first
+
+    class Ref:
+        def __init__(self, v):
+            self.valid, self.key = v, v.strftime("%H%M")
+    refs = [Ref(t0 + timedelta(minutes=6 * k, seconds=20)) for k in range(4)]
+    monkeypatch.setattr(nexrad_l2, "recent_volumes", lambda icao, n: refs)
+    monkeypatch.setattr(nexrad_l2, "Volume", lambda ref: ref)
+    asked = []
+
+    def fake_detect(vol, cells):
+        asked.append(vol.key)
+        k = refs.index(vol)
+        moving = {"kind": "tvs", "x": -8.0 + k, "y": -29.0 + 3 * k,
+                  "dv_kt": 80}
+        farm = {"kind": "rot", "x": 0.0, "y": -18.0, "dv_kt": 90}
+        return [moving, farm]
+    monkeypatch.setattr(nexrad_tvs, "detect", fake_detect)
+
+    ns.rotation_pass("KAMA", paths)
+    # The newest first, then the two ten-odd minutes behind it.
+    assert asked[:3] == ["0122", "0110", "0104"]
+    for p in paths:
+        body = ns.read_volume(p)
+        assert [d["kind"] for d in body["rot"]] == ["tvs"], p
+        assert body["cells"][0]["rot"]["dv_kt"] == 80
+        assert len(body["rot_cand"]) == 2
+    spoken = [t for tag, t in said if tag == "STORMS_VOLUME"]
+    assert {t.split(" ", 1)[1] for t in spoken} == set(paths)
+    # A second run finds nothing new to fetch and says nothing new.
+    asked.clear()
+    said.clear()
+    ns.rotation_pass("KAMA", paths)
+    assert asked == [] and not [s for s in said if s[0] == "STORMS_VOLUME"]
+    # A TDWR has no Level II.
+    ns.rotation_pass("TATL", paths)
+    assert asked == []
 
 
 # --------------------------------------------------------------------------
