@@ -15383,6 +15383,7 @@ class ZoomPanImage(QWidget):
         # A click (not a drag) on a storm cell's marker or its TVS picks it
         # in the storm table: on_storm_pick(cell id).
         self.on_storm_pick = None
+        self.on_probe = None             # the ⌖ tool: cb(at, pos) on a click
         # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
         # notch at a time; `moving` tells the painter to reuse what it drew
         # a moment ago for the map's lines while the view is on the way.
@@ -15677,6 +15678,16 @@ class ZoomPanImage(QWidget):
             self._line_press = None
             self._sync_cursor()
 
+    def arm_probe(self, cb):
+        """The ⌖ tool: while armed, a click (not a drag) calls cb(at, pos)
+        with the frame point in 0..1 terms and the pane point; a drag
+        still pans. None disarms."""
+        self.on_probe = cb
+        if cb is not None:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self._sync_cursor()
+
     def set_line(self, line):
         """Show (or, with None, take off) a cross-section's line."""
         self._line = line
@@ -15939,6 +15950,10 @@ class ZoomPanImage(QWidget):
             self.moving = False
             self.update()                # let go: the map drawn sharp
             self._moved()
+        elif callable(self.on_probe):
+            at = self.image_at(ev.position())
+            if at is not None:
+                self.on_probe(at, QPointF(ev.position()))
         elif self._storms is not None and callable(self.on_storm_pick):
             cell = _nexrad_view().storm_at(self._storms, self._placement(),
                                            QPointF(ev.position()))
@@ -16578,6 +16593,9 @@ class NexradSiteViewer(QWidget):
         self._key = StormKey(self._img, on_hide=lambda: (
             self._tools.set_lit("key", False),
             self.on_key_hidden() if self.on_key_hidden is not None else None))
+        # The ⌖ probe's readout, put where the reader clicked.
+        from fb_nexrad_tools_gui import ProbePanel
+        self._probe = ProbePanel(self._img)
         self._img.installEventFilter(self)
         self._place_tools()
 
@@ -16950,6 +16968,34 @@ class NexradSiteViewer(QWidget):
         if key is not None:
             key.move(int(x) + self._tools.width() + 8, int(y))
             key.raise_()
+
+    def probe_panel(self):
+        return getattr(self, "_probe", None)
+
+    def arm_probe(self, cb):
+        """The ⌖ tool on the main pane (ZoomPanImage.arm_probe); None
+        disarms and takes the readout down."""
+        self._img.arm_probe(cb)
+        self._tools.set_lit("probe", cb is not None)
+        if cb is None and getattr(self, "_probe", None) is not None:
+            self._probe.hide()
+
+    def probe_armed(self):
+        return self._img.on_probe is not None
+
+    def show_probe(self, pos, head, rows=None, moments=(), note=""):
+        """Put the readout up at pane point `pos` (clamped inside)."""
+        pn = getattr(self, "_probe", None)
+        if pn is None:
+            return
+        pn.set_result(head, rows, moments, note)
+        x = int(pos.x()) + 14
+        y = int(pos.y()) + 14
+        x = max(0, min(x, self._img.width() - pn.width()))
+        y = max(0, min(y, self._img.height() - pn.height()))
+        pn.move(x, y)
+        pn.show()
+        pn.raise_()
 
     def set_key_visible(self, on):
         """Show or hide the key to the storm symbols (StormKey)."""
@@ -46350,6 +46396,9 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             viewer.set_key_visible(on)
             self._nexrad_key_remember(on)
             return
+        if name == "probe":
+            self._nexrad_arm_probe()
+            return
         if name == "map":
             from sector_map import NexradSiteMapDialog
             dlg = NexradSiteMapDialog(self, current=icao)
@@ -46409,6 +46458,77 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 viewer.set_status("COD link copied to the clipboard")
         elif name == "save":
             self._nexrad_save(icao, code, label)
+
+    def _nexrad_arm_probe(self):
+        """The ⌖ tool: the next click on the main pane reads every moment
+        at every tilt over that spot off the Level II volume nearest the
+        scan on screen (nexrad_l2_analysis.probe), from the cache only;
+        ⌖ again puts the tool away."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None:
+            return
+        if viewer.probe_armed():
+            viewer.arm_probe(None)
+            self._flash_status("Probe put away")
+            return
+        icao = self._nexrad_site_now()
+        import nexrad_sites
+        if icao not in NEXRAD_SITES or nexrad_sites.is_tdwr(icao):
+            self._flash_status("The probe reads Level II: a WSR-88D, not "
+                               "a TDWR")
+            return
+
+        def clicked(at, pos):
+            import fb_nexrad_tools_gui as ntg
+            import nexrad_storms
+            import nexrad_l2
+            import nexrad_l2_analysis as A
+            cur = viewer.current_frame()
+            img = viewer._img
+            ov = getattr(img, "_ov", None)
+            if cur is None or ov is None:
+                self._flash_status("Load a scan first")
+                return
+            geo = nexrad_storms.frame_geo(ov.frame, ov.W)
+            if geo is None:
+                self._flash_status("This scan does not say where the "
+                                   "ground is")
+                return
+            kpp, x0, y0 = geo
+            x_km = (at[0] * ov.W - x0) * kpp
+            y_km = (y0 - at[1] * ov.H) * kpp
+            az = math.degrees(math.atan2(x_km, y_km)) % 360.0
+            rng = math.hypot(x_km, y_km)
+            head = f"{icao} · {az:03.0f}° / {rng:.1f} km"
+            try:
+                when = datetime.fromisoformat(cur[0])
+            except (TypeError, ValueError):
+                when = None
+            vol = nexrad_l2.cached_volume_at(icao, when) if when else None
+            if vol is None:
+                viewer.show_probe(pos, head, note=(
+                    "no Level II volume cached within 8 min of this scan "
+                    "-- load a Level II product first"))
+                return
+            stamp = os.path.basename(vol.path)[-6:]
+            head += f" · volume {stamp[:2]}:{stamp[2:4]}:{stamp[4:]}Z"
+            viewer.show_probe(pos, head, note="reading the volume…")
+
+            def done(got):
+                if isinstance(got, Exception):
+                    viewer.show_probe(pos, head, note=f"could not read it: "
+                                      f"{type(got).__name__}: {got}")
+                    return
+                viewer.show_probe(pos, head, got["rows"], got["moments"],
+                                  "" if got["rows"] else
+                                  "nothing over this spot in the cuts on "
+                                  "disk")
+            viewer._probe_relay = ntg.run_off_thread(
+                viewer, lambda: A.probe(vol, x_km, y_km), done)
+
+        viewer.arm_probe(clicked)
+        self._flash_status("Click a spot on the scan for every moment at "
+                           "every tilt there (⌖ again puts it away)")
 
     def _nexrad_key_remember(self, on):
         """Whether the storm-symbol key is up survives a relaunch."""

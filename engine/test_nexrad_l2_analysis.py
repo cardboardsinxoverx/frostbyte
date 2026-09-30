@@ -410,3 +410,56 @@ def test_the_rail_offers_every_analysis_product():
     for m, fam in got["_NEXRAD_L2_FAMILY"].items():
         assert radar_nexrad.L2_PRODUCTS[m][2] == fam, m
 
+
+
+def test_the_probe_reads_every_moment_over_a_spot_from_the_cache_only():
+    """One row per elevation the cuts on disk cover, every moment the
+    cut carries at that gate, velocity in knots, RF where it folded, the
+    beam's height; a spot past the last gate reads nothing; and the
+    cached volumes are found by name, nearest one to a time."""
+    import math
+    import os
+    import numpy as np
+    fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "testdata", "nexrad_l2_trim.ar2")
+    vol = L.Volume(path=fixture)
+    sw = vol.read_cut(1, "REF")
+    vals = sw.values()
+    r, g = np.unravel_index(int(np.nanargmax(np.nan_to_num(vals, nan=-99.0))),
+                            vals.shape)
+    az = (r + 0.5) * sw.az_spacing
+    rng = sw.first_gate_km + g * sw.gate_km
+    x, y = rng * math.sin(math.radians(az)), rng * math.cos(math.radians(az))
+    got = A.probe(vol, x, y)
+    assert got["az"] == pytest.approx(az, abs=0.3)
+    assert got["rng_km"] == pytest.approx(rng, abs=0.3)
+    assert [row["tilt"] for row in got["rows"]] == [0.5]
+    row = got["rows"][0]
+    assert row["vals"]["REF"] == pytest.approx(float(vals[r, g]), abs=0.6)
+    assert row["vals"]["VEL"] == "RF" and row["vals"]["SW"] == "RF"
+    assert 0.9 <= row["vals"]["RHO"] <= 1.05
+    assert row["h_kft"] > 5.0                     # 163 km out at 0.5 deg
+    assert got["moments"] == ["REF", "VEL", "SW", "ZDR", "RHO", "KDP"]
+    far = A.probe(vol, 0.0, 600.0)
+    assert all(v is None for v in far["rows"][0]["vals"].values())
+    assert far["moments"] == []
+    # The cache lister: names alone, an index beside each, nearest in time.
+    import tempfile
+    from datetime import datetime, timedelta, timezone
+    with tempfile.TemporaryDirectory() as root:
+        d = os.path.join(root, "KAMA")
+        os.makedirs(d)
+        for key in ("KAMA20260930_031200", "KAMA20260930_031800",
+                    "KAMA20260930_032400"):
+            open(os.path.join(d, key), "wb").close()
+            open(os.path.join(d, key + ".json"), "w").write("{}")
+        open(os.path.join(d, "KAMA20260930_033000"), "wb").close()  # no index
+        open(os.path.join(d, "junk.txt"), "w").close()
+        refs = L.cached_volumes("kama", root=root)
+        assert [r.key[-6:] for r in refs] == ["031200", "031800", "032400"]
+        t = datetime(2026, 9, 30, 3, 20, tzinfo=timezone.utc)
+        v = L.cached_volume_at("KAMA", t, root=root)
+        assert v is not None and v.path.endswith("031800") and v.ref is None
+        assert L.cached_volume_at("KAMA", t + timedelta(hours=2),
+                                          root=root) is None
+        assert L.cached_volumes("KTLX", root=root) == []

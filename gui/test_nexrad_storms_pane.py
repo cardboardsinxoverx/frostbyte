@@ -593,3 +593,58 @@ def test_the_panel_draws_the_picked_cells_trends(vol):
     t = CellTrends()
     t.set_trend("X", [])
     assert t.isHidden()
+
+
+def test_the_probe_tool_reads_a_click_and_puts_its_readout_in_the_pane(frame):
+    """⌖ armed: a click on the pane hands the frame point over (a drag
+    still pans); the readout sits inside the pane where the click was,
+    a row a tilt, a column a moment; ⌖ again takes it down."""
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtTest import QTest
+    from fb_nexrad_tools_gui import ProbePanel
+    import frostbyte_gui
+    v = frostbyte_gui.NexradSiteViewer()
+    _kept.append(v)
+    v.resize(900, 700)
+    v.show()
+    v.begin("KTLX · test", depth=6, code="N0B")
+    v.add_frames([("2022-05-03T00:52:31+00:00", frame)])
+    app.processEvents()
+    got = []
+    v.arm_probe(lambda at, pos: got.append((at, pos)))
+    assert v.probe_armed()
+    img = v._img
+    QTest.mouseClick(img, Qt.MouseButton.LeftButton,
+                     pos=QPoint(img.width() // 2, img.height() // 2))
+    assert len(got) == 1
+    at, pos = got[0]
+    assert 0.0 <= at[0] <= 1.0 and 0.0 <= at[1] <= 1.0
+    rows = [{"tilt": 0.5, "el": 1, "h_kft": 1.2, "t": None,
+             "vals": {"REF": 52.5, "VEL": -41.0, "SW": 9.0, "ZDR": 1.4,
+                      "RHO": 0.97, "KDP": None}},
+            {"tilt": 0.9, "el": 3, "h_kft": 2.0, "t": None,
+             "vals": {"REF": 48.0, "VEL": "RF", "SW": "RF", "ZDR": 2.6,
+                      "RHO": 0.61, "KDP": 1.1}}]
+    v.show_probe(pos, "KTLX · 234° / 31.0 km", rows,
+                 ["REF", "VEL", "SW", "ZDR", "RHO", "KDP"])
+    pn = v.probe_panel()
+    assert isinstance(pn, ProbePanel) and not pn.isHidden()
+    assert pn.rows() == rows
+    assert pn.x() >= 0 and pn.y() >= 0
+    assert pn.x() + pn.width() <= img.width()
+    assert pn.y() + pn.height() <= img.height()
+    shot = QImage(pn.width(), pn.height(), QImage.Format.Format_RGB32)
+    shot.fill(QColor("#000000"))
+    pn.render(shot)
+    inked = sum(1 for x in range(0, shot.width(), 4)
+                for y in range(0, shot.height(), 3)
+                if QColor(shot.pixel(x, y)).name() != "#000000")
+    assert inked > 100
+    v.show_probe(pos, "KTLX", note="no Level II volume cached")
+    assert pn.rows() == [] and pn.height() < 60
+    v.arm_probe(None)
+    assert not v.probe_armed() and pn.isHidden()
+    # A plain click with the tool away picks nothing and calls nobody.
+    QTest.mouseClick(img, Qt.MouseButton.LeftButton,
+                     pos=QPoint(img.width() // 2, img.height() // 2))
+    assert len(got) == 1

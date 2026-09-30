@@ -1243,3 +1243,69 @@ def xsect_endpoints_text(a, b):
 
 def now_utc():
     return datetime.now(timezone.utc)
+
+
+# --------------------------------------------------------------------------
+# The probe: one spot, every moment, every tilt (Evan, 2026-09-30: "click a
+# gate and read Z, V, SW, ZDR, CC, KDP and beam height at every tilt").
+# --------------------------------------------------------------------------
+PROBE_MOMENTS = ("REF", "VEL", "SW", "ZDR", "RHO", "KDP")
+PROBE_UNITS = {"REF": "dBZ", "VEL": "kt", "SW": "kt", "ZDR": "dB",
+               "RHO": "", "KDP": "°/km"}
+_MS_TO_KT = 1.0 / 0.514444
+
+
+def probe(volume, x_km, y_km, moments=PROBE_MOMENTS):
+    """What the Level II volume holds over the ground point (`x_km`,
+    `y_km` east/north of the radar): one row per elevation the cuts on
+    disk cover, lowest first, each with the beam's height there (kft
+    above the radar) and every moment the cut carries at that gate --
+    velocity and width in knots, NaN where the radar had nothing, "RF"
+    where it folded. Only cuts already in the cache file are read: a
+    probe never fetches. {az, rng_km, rows: [{tilt, el, h_kft, t, vals:
+    {moment: value | None | "RF"}}], moments: the ones any row had}."""
+    idx = volume.index()
+    rng = math.hypot(x_km, y_km)
+    az = math.degrees(math.atan2(x_km, y_km)) % 360.0
+    rows = {}
+    seen = set()
+    for mom in moments:
+        for el, angle in moment_cuts(idx, mom):
+            if not nexrad_l2.cut_done(idx, el):
+                continue
+            try:
+                sw = volume.read_cut(el, mom, idx)
+            except Exception:                            # noqa: BLE001
+                sw = None
+            if sw is None:
+                continue
+            key = round(float(angle), 1)
+            row = rows.get(key)
+            if row is None:
+                slant_m, h_m = ground_to_slant(rng * 1000.0, sw.elevation)
+                row = rows[key] = {"tilt": key, "el": int(el),
+                                   "h_kft": round(float(h_m) / 304.8, 1),
+                                   "t": sw.t0.isoformat() if sw.t0 else None,
+                                   "vals": {}}
+            slant_m, _h = ground_to_slant(rng * 1000.0, sw.elevation)
+            r = int(math.floor(az / float(sw.az_spacing))) % sw.shape[0]
+            g = int(round((float(slant_m) / 1000.0 - float(sw.first_gate_km))
+                          / float(sw.gate_km)))
+            if not (0 <= g < sw.shape[1]):
+                row["vals"][mom] = None
+                continue
+            if sw.codes is not None and sw.codes[r, g] == 1:
+                row["vals"][mom] = "RF"
+                seen.add(mom)
+                continue
+            v = float(sw.values()[r, g])
+            if not math.isfinite(v):
+                row["vals"][mom] = None
+                continue
+            if mom in ("VEL", "SW"):
+                v *= _MS_TO_KT
+            row["vals"][mom] = round(v, 2 if mom in ("RHO", "KDP") else 1)
+            seen.add(mom)
+    return {"az": round(az, 1), "rng_km": round(rng, 1),
+            "rows": [rows[k] for k in sorted(rows)],
+            "moments": [m for m in moments if m in seen]}

@@ -46,6 +46,10 @@ TOOLS = (
                    "all: pick how many scans, then GIF, MP4 or ZIP"),
     # FrostByte's own, past COD's six: the key to the storm symbols
     # (fb_nexrad_storms_gui.StormKey), then GR's vertical cross-section.
+    ("probe", "⌖", "Probe — then click a spot on the scan: every moment at "
+                   "every tilt over it (Z, V, SW, ZDR, CC, KDP and the "
+                   "beam's height), off the Level II volume in the cache. "
+                   "Click ⌖ again to put it away."),
     ("key", "🔑", "Key — what the storm symbols, zones and warning colors "
                   "on the scan mean. Click again to hide it."),
     ("xsect", "⟋", "Cross-section — then drag a line across the scan: the "
@@ -389,3 +393,120 @@ class SaveDialog(QDialog):
     def _pick(self, kind):
         self.kind = kind
         self.accept()
+
+
+# --------------------------------------------------------------------------
+# The ⌖ probe's readout: GR2Analyst's data probe, over the pane where the
+# reader clicked. One row a tilt, one column a moment, off
+# nexrad_l2_analysis.probe (the cache only, never a fetch).
+# --------------------------------------------------------------------------
+PROBE_HEADS = {"REF": "Z dBZ", "VEL": "V kt", "SW": "SW kt", "ZDR": "ZDR dB",
+               "RHO": "CC", "KDP": "KDP"}
+
+
+class ProbePanel(QWidget):
+    """A frameless readout inside the pane: header line, then a table of
+    tilts x moments. `set_result` fills it; its ✕ hides it."""
+
+    ROW = 17
+    PAD = 6
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._head = ""
+        self._rows = []
+        self._moments = []
+        self._note = ""
+        self._cols = []
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.hide()
+
+    def rows(self):
+        return list(self._rows)
+
+    def set_result(self, head, rows=None, moments=(), note=""):
+        self._head = head or ""
+        self._rows = list(rows or ())
+        self._moments = [m for m in moments if m in PROBE_HEADS]
+        self._note = note or ""
+        self._cols = ["tilt", "hgt kft"] + [PROBE_HEADS[m]
+                                            for m in self._moments]
+        w = 16 + 46 + 56 + 58 * len(self._moments)
+        if self._note:
+            w = max(w, 16 + min(360, 7 * len(self._note)))
+        w = max(w, 16 + 7 * len(self._head))
+        h = self.PAD + 20 + (self.ROW * (len(self._rows) + 1)
+                             if self._rows else 0) \
+            + (self.ROW if self._note else 0) + self.PAD
+        self.setFixedSize(int(w), int(h))
+        self.update()
+
+    def close_rect(self):
+        from PyQt6.QtCore import QRectF
+        return QRectF(self.width() - 20, 3, 16, 16)
+
+    def mousePressEvent(self, ev):                          # noqa: N802
+        if self.close_rect().contains(ev.position()):
+            self.hide()
+        ev.accept()
+
+    def paintEvent(self, _ev):                              # noqa: N802
+        from PyQt6.QtCore import QPointF, QRectF
+        from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(QColor("#9fb3c0"), 1.0))
+        p.setBrush(QBrush(QColor(8, 12, 16, 228)))
+        p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1,
+                                 self.height() - 1), 6.0, 6.0)
+        f = QFont()
+        f.setPixelSize(11)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QPen(QColor("#00BFFF")))
+        p.drawText(QRectF(8, 2, self.width() - 30, 20),
+                   int(Qt.AlignmentFlag.AlignVCenter), self._head)
+        cr = self.close_rect()
+        p.setPen(QPen(QColor("#9fb3c0"), 1.4))
+        p.drawLine(QPointF(cr.left() + 4, cr.top() + 4),
+                   QPointF(cr.right() - 4, cr.bottom() - 4))
+        p.drawLine(QPointF(cr.right() - 4, cr.top() + 4),
+                   QPointF(cr.left() + 4, cr.bottom() - 4))
+        f.setBold(False)
+        f.setFamily("monospace")
+        p.setFont(f)
+        y = self.PAD + 20
+        if self._rows:
+            xs = [8, 8 + 46, 8 + 46 + 56]
+            for k in range(1, len(self._moments)):
+                xs.append(xs[-1] + 58)
+            p.setPen(QPen(QColor("#9fb3c0")))
+            for x, name in zip(xs, self._cols):
+                p.drawText(QRectF(x, y, 56, self.ROW),
+                           int(Qt.AlignmentFlag.AlignVCenter), name)
+            y += self.ROW
+            for r in self._rows:
+                p.setPen(QPen(QColor("#e6f7ff")))
+                p.drawText(QRectF(xs[0], y, 46, self.ROW),
+                           int(Qt.AlignmentFlag.AlignVCenter),
+                           f"{r['tilt']:.1f}°")
+                p.drawText(QRectF(xs[1], y, 56, self.ROW),
+                           int(Qt.AlignmentFlag.AlignVCenter),
+                           f"{r['h_kft']:.1f}")
+                for x, m in zip(xs[2:], self._moments):
+                    v = (r.get("vals") or {}).get(m)
+                    if v is None:
+                        text, color = "·", "#5a6a75"
+                    elif v == "RF":
+                        text, color = "RF", "#c080ff"
+                    else:
+                        text, color = f"{v:g}", "#e6f7ff"
+                    p.setPen(QPen(QColor(color)))
+                    p.drawText(QRectF(x, y, 56, self.ROW),
+                               int(Qt.AlignmentFlag.AlignVCenter), text)
+                y += self.ROW
+        if self._note:
+            p.setPen(QPen(QColor("#ffd400")))
+            p.drawText(QRectF(8, y, self.width() - 16, self.ROW),
+                       int(Qt.AlignmentFlag.AlignVCenter), self._note)
+        p.end()

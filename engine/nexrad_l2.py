@@ -338,6 +338,43 @@ def recent_volumes(icao, n, now=None, max_days=3, live=True, session=None):
     return vols[-n:] if n else vols
 
 
+def cached_volumes(icao, root=None):
+    """[VolRef] of the volumes on disk for `icao` (the pane's Level II
+    cache), oldest first, from their file names alone: no listing, no
+    fetch. What a probe or a cross-section can read without waiting."""
+    d = os.path.join(root or cache_root(), icao.upper())
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for name in names:
+        m = re.fullmatch(rf"({icao.upper()})(\d{{8}})_(\d{{6}})", name)
+        if not m or not os.path.exists(os.path.join(d, name + ".json")):
+            continue
+        try:
+            valid = _stamp(m.group(2), m.group(3))
+        except ValueError:
+            continue
+        out.append(VolRef(icao.upper(), name, valid))
+    out.sort(key=lambda r: r.valid)
+    return out
+
+
+def cached_volume_at(icao, when, slop_s=8 * 60, root=None):
+    """The cached volume nearest `when` (a datetime), within `slop_s`, as a
+    Volume that reads its file and never fetches; None without one."""
+    best, gap = None, float(slop_s)
+    for ref in cached_volumes(icao, root=root):
+        g = abs((ref.valid - when).total_seconds())
+        if g <= gap:
+            best, gap = ref, g
+    if best is None:
+        return None
+    return Volume(path=os.path.join(root or cache_root(), icao.upper(),
+                                    best.key))
+
+
 def newest_volume(icao, now=None):
     """Start time of the newest volume either wire lists, or None when that
     cannot be told (the pane's catch-up asks this before it starts a lane)."""
