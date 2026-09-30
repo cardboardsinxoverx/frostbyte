@@ -30708,13 +30708,35 @@ class WeatherLauncherApp(QMainWindow):
         # (Evan: "a product like College of DuPage has it on their site,
         # not something that makes a file"). FPS paces the pane's ▶ loop;
         # Warnings re-renders the scans with the polygons baked on.
-        orow = _hrow(nv, flow=True)
-        orow.addWidget(QLabel("FPS"))
+        # FPS is a slider, like the threshold's (Evan, 2026-09-30: the 46 px
+        # box beside Warnings had stopped taking a number). The line edit
+        # stays, hidden and out of every layout, as the value's memory:
+        # picker state saves it by name, so a speed saved before comes back
+        # (and moves the slider), and _nexrad_fps_value reads it.
         self.radar_nexrad_fps = _entry(width=46, text="8")
-        self.radar_nexrad_fps.setToolTip(
-            "How fast the pane's ▶ loop plays, frames per second.")
+        self.radar_nexrad_fps.setParent(nex)
+        self.radar_nexrad_fps.hide()
         self.radar_nexrad_fps.textChanged.connect(self._on_nexrad_fps)
-        orow.addWidget(self.radar_nexrad_fps)
+        frow = _hrow(nv)
+        frow.addWidget(QLabel("FPS"))
+        self.radar_nexrad_fps_slider = QSlider(Qt.Orientation.Horizontal)
+        self.radar_nexrad_fps_slider.setRange(1, 30)
+        self.radar_nexrad_fps_slider.setSingleStep(1)
+        self.radar_nexrad_fps_slider.setPageStep(5)
+        self.radar_nexrad_fps_slider.setValue(8)
+        self.radar_nexrad_fps_slider.setMinimumWidth(120)
+        self.radar_nexrad_fps_slider.setToolTip(
+            "How fast the pane's ▶ loop plays, 1 to 30 frames per second. "
+            "It changes a playing loop at once.")
+        self.radar_nexrad_fps_slider.valueChanged.connect(
+            self._on_nexrad_fps_slider)
+        frow.addWidget(self.radar_nexrad_fps_slider, 1)
+        self.radar_nexrad_fps_lbl = QLabel("8 fps")
+        self.radar_nexrad_fps_lbl.setFixedWidth(48)
+        self.radar_nexrad_fps_lbl.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        frow.addWidget(self.radar_nexrad_fps_lbl)
+        orow = _hrow(nv, flow=True)
         self.radar_nexrad_wwa = _switch("Warnings", width=90)
         self.radar_nexrad_wwa.setChecked(True)
         self.radar_nexrad_wwa.setToolTip(
@@ -46463,10 +46485,26 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         except (ValueError, TypeError):
             return 8
 
+    def _on_nexrad_fps_slider(self, n):
+        """The FPS slider moved: its memory takes the number, and that
+        change sets the loop (_on_nexrad_fps)."""
+        self.radar_nexrad_fps.setText(str(int(n)))
+
     def _on_nexrad_fps(self, _text):
+        """The speed changed -- the slider, or a saved value restored into
+        its memory: the slider and its readout follow, the loop takes it."""
+        n = self._nexrad_fps_value()
+        slider = getattr(self, "radar_nexrad_fps_slider", None)
+        if slider is not None and slider.value() != n:
+            slider.blockSignals(True)
+            slider.setValue(n)
+            slider.blockSignals(False)
+        lbl = getattr(self, "radar_nexrad_fps_lbl", None)
+        if lbl is not None:
+            lbl.setText(f"{n} fps")
         viewer = getattr(self, "nexrad_viewer", None)
         if viewer is not None:
-            viewer.set_fps(self._nexrad_fps_value())
+            viewer.set_fps(n)
 
     def _nexrad_stop_proc(self):
         proc = getattr(self, "_nexrad_proc", None)

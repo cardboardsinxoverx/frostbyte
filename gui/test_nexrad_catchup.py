@@ -252,3 +252,41 @@ def test_the_pane_ticks_every_two_minutes():
     v = G.NexradSiteViewer()
     assert v._AUTO_REFRESH_S == 120.0 and v._auto_timer.interval() == 120_000
     assert v._STALE_S == 300.0
+
+
+def test_the_fps_slider_sets_the_loop_and_a_saved_speed_moves_it():
+    """FPS is a slider since 2026-09-30 (Evan: the box beside Warnings had
+    stopped taking a number). Its memory is the old line edit, hidden, which
+    picker state saves by name: a restored speed moves the slider and the
+    readout, and the slider sets a playing loop at once."""
+    from PyQt6.QtWidgets import QLabel, QLineEdit, QSlider
+
+    class Rail:
+        _on_nexrad_fps_slider = W._on_nexrad_fps_slider
+        _on_nexrad_fps = W._on_nexrad_fps
+        _nexrad_fps_value = W._nexrad_fps_value
+
+        def __init__(self):
+            self.nexrad_viewer = G.NexradSiteViewer()
+            self.radar_nexrad_fps = QLineEdit("8")
+            self.radar_nexrad_fps_slider = QSlider()
+            self.radar_nexrad_fps_slider.setRange(1, 30)
+            self.radar_nexrad_fps_slider.setValue(8)
+            self.radar_nexrad_fps_lbl = QLabel("8 fps")
+            self.radar_nexrad_fps.textChanged.connect(self._on_nexrad_fps)
+            self.radar_nexrad_fps_slider.valueChanged.connect(
+                self._on_nexrad_fps_slider)
+    r = Rail()
+    v = r.nexrad_viewer
+    v._playing = True
+    r.radar_nexrad_fps_slider.setValue(20)
+    assert r.radar_nexrad_fps.text() == "20" and v._fps == 20
+    assert v._timer.interval() == 50, "the playing loop kept its old pace"
+    assert r.radar_nexrad_fps_lbl.text() == "20 fps"
+    r.radar_nexrad_fps.setText("3")                   # a saved speed restored
+    assert r.radar_nexrad_fps_slider.value() == 3 and v._fps == 3
+    assert r.radar_nexrad_fps_lbl.text() == "3 fps"
+    r.radar_nexrad_fps.setText("99")                  # held to the range
+    assert r.radar_nexrad_fps_slider.value() == 30 and v._fps == 30
+    v._playing = False
+    v._timer.stop()
