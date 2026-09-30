@@ -41,7 +41,7 @@ import threading
 from datetime import datetime
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage,
+from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPixmap,
                          QPainter, QPainterPath, QPen, QTransform)
 
 import nexrad_overlay
@@ -570,9 +570,20 @@ def hit_text(infos):
 # --------------------------------------------------------------------------
 # Painting
 # --------------------------------------------------------------------------
+_PENS = {}
+
+
 def _pen(color, width_pt, dash_pt=None, cap=Qt.PenCapStyle.RoundCap):
+    """A pen, kept: a storm layer asks for ~200 a paint, and setPen copies
+    the pen it is given, so one per (color, width, dash) serves them all."""
+    c = color if isinstance(color, QColor) else QColor(color)
+    key = (c.rgba(), float(width_pt), tuple(dash_pt) if dash_pt else None,
+           cap)
+    pen = _PENS.get(key)
+    if pen is not None:
+        return pen
     w = max(0.1, float(width_pt) * PX_PER_PT)
-    pen = QPen(color, w)
+    pen = QPen(c, w)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     pen.setCapStyle(cap)
     if dash_pt:
@@ -580,6 +591,9 @@ def _pen(color, width_pt, dash_pt=None, cap=Qt.PenCapStyle.RoundCap):
         # drawn, the same length under a wide casing as on the line itself.
         pen.setDashPattern([max(0.05, float(d) / float(width_pt))
                             for d in dash_pt])
+    if len(_PENS) > 512:
+        _PENS.clear()
+    _PENS[key] = pen
     return pen
 
 
@@ -1397,8 +1411,61 @@ def storm_layer(body, frame, width_px, selected=None, history=()):
     return {"geo": geo, "cells": body.get("cells") or (),
             "mesos": body.get("mesos") or (), "tvs": body.get("tvs") or (),
             "rot": body.get("rot") or (), "sel": selected,
+            "icao": body.get("icao"), "valid": body.get("valid"),
             "zones": storm_zones(body, selected),
             "trails": tvs_trails(body, history)}
+
+
+# A frame's storm layer, drawn once per view and kept as a pixmap: a loop
+# replays the same 48 layers, and drawing one from its data (tracks, icons,
+# zones, ~50 haloed labels) was 10 ms a pane -- the loop's ceiling with
+# Storms on. Keyed by what the drawing depends on: the volume, the pick,
+# the frame's window, the view and the pane. Budgeted in bytes: past it the
+# oldest go, and a loop that does not fit just draws (the miss costs one
+# blit more than drawing straight to the pane).
+_SPRITES = {}
+_SPRITE_BYTES = [0]
+STORM_SPRITE_BUDGET = 128 << 20
+
+
+def _sprite_key(layer, pl, w, h, dpr):
+    return (layer.get("icao"), layer.get("valid"), layer.get("sel"),
+            tuple(layer["geo"]),
+            tuple((d.get("storm_id"), d.get("dv_kt"))
+                  for d in layer.get("rot") or ()),
+            round(pl[0], 5), round(pl[1], 2), round(pl[2], 2),
+            int(w), int(h), round(dpr, 3))
+
+
+def paint_storms_cached(p, layer, pl, w, h):
+    """paint_storms through the sprite cache: for the pane (Save draws each
+    frame once and uses paint_storms itself)."""
+    if not layer or pl is None or w <= 0 or h <= 0:
+        return
+    dpr = p.device().devicePixelRatioF() or 1.0
+    key = _sprite_key(layer, pl, w, h, dpr)
+    pm = _SPRITES.get(key)
+    if pm is None:
+        pm = QPixmap(max(1, int(math.ceil(w * dpr))),
+                     max(1, int(math.ceil(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        q = QPainter(pm)
+        paint_storms(q, layer, pl)
+        q.end()
+        size = pm.width() * pm.height() * 4
+        while _SPRITES and _SPRITE_BYTES[0] + size > STORM_SPRITE_BUDGET:
+            old = next(iter(_SPRITES))
+            gone = _SPRITES.pop(old)
+            _SPRITE_BYTES[0] -= gone.width() * gone.height() * 4
+        _SPRITES[key] = pm
+        _SPRITE_BYTES[0] += size
+    p.drawPixmap(0, 0, pm)
+
+
+def storm_sprites():
+    """(entries, bytes) held -- for tests and the diagnostics."""
+    return len(_SPRITES), _SPRITE_BYTES[0]
 
 
 _ZONES = {}
@@ -1519,14 +1586,44 @@ def _tri(c, r, down=False):
     return path
 
 
+_GLYPHS = {}
+_GLYPH_PAD = 4.0
+
+
 def _halo_text(p, pt, text, color, size_pt=8.0, bold=True):
-    f = QFont()
-    f.setPixelSize(max(1, int(round(size_pt * PX_PER_PT))))
-    f.setBold(bold)
-    path = QPainterPath()
-    path.addText(pt, f, text)
-    p.strokePath(path, _pen(QColor(0, 0, 0, 220), 2.2))
-    p.fillPath(path, QBrush(QColor(color)))
+    """Text with a black halo, baseline starting at `pt`. Rendered once per
+    (text, color, size, device ratio) into a small image and blitted after
+    that: a 55-cell volume puts ~50 of these on every paint of every pane,
+    and stroking each as a path was a third of a loop step."""
+    if not text:
+        return
+    dpr = p.device().devicePixelRatioF() or 1.0
+    key = (text, str(color), float(size_pt), bool(bold), round(dpr, 3))
+    hit = _GLYPHS.get(key)
+    if hit is None:
+        f = QFont()
+        f.setPixelSize(max(1, int(round(size_pt * PX_PER_PT))))
+        f.setBold(bold)
+        fm = QFontMetricsF(f)
+        asc, w = fm.ascent(), fm.horizontalAdvance(text)
+        lw, lh = w + 2 * _GLYPH_PAD, asc + fm.descent() + 2 * _GLYPH_PAD
+        img = QImage(max(1, int(math.ceil(lw * dpr))),
+                     max(1, int(math.ceil(lh * dpr))),
+                     QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
+        q = QPainter(img)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        path = QPainterPath()
+        path.addText(QPointF(_GLYPH_PAD, _GLYPH_PAD + asc), f, text)
+        q.strokePath(path, _pen(QColor(0, 0, 0, 220), 2.2))
+        q.fillPath(path, QBrush(QColor(color)))
+        q.end()
+        if len(_GLYPHS) > 1024:
+            _GLYPHS.clear()
+        hit = _GLYPHS[key] = (img, asc)
+    img, asc = hit
+    p.drawImage(QPointF(pt.x() - _GLYPH_PAD, pt.y() - asc - _GLYPH_PAD), img)
 
 
 def _id_spot(c, here, size_pt=8.0):

@@ -15703,7 +15703,14 @@ class ZoomPanImage(QWidget):
                 smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK,
                 moving=self.moving, glm=self._glm, places=self._places)
             if self._storms is not None:
-                _nexrad_view().paint_storms(painter, self._storms, pl)
+                # From the sprite cache once the view settles; drawn
+                # straight while a drag moves it every paint.
+                if self.moving:
+                    _nexrad_view().paint_storms(painter, self._storms, pl)
+                else:
+                    _nexrad_view().paint_storms_cached(
+                        painter, self._storms, pl, self.width(),
+                        self.height())
             if self._line is not None:
                 self._paint_line(painter)
             if self._hover_val is not None and self._ov is not None:
@@ -16033,15 +16040,17 @@ def _nexrad_frame_pixmap(path, floor):
 
 
 class _NexradDecode:
-    """The frames a playing loop is about to show, decoded ahead on two
-    worker threads, so a step on the GUI thread only turns a finished image
+    """The frames a playing loop is about to show, decoded ahead on a few
+    worker threads (WORKERS: a third of the cores, two to four, AHEAD
+    frames each pane), so a step on the GUI thread only turns a finished image
     into a pixmap (~6 ms) instead of decoding a 2400 x 1600 PNG (~25 ms,
     ~50 with a threshold) -- per pane, every step of a loop deeper than the
     decoded-frame cache (Evan, 2026-09-30: the FPS "doesn't change fps";
     a 48-scan dual loop spent ~36 ms a step here). One per pane."""
 
     _pool = None
-    AHEAD = 2
+    AHEAD = 3
+    WORKERS = max(2, min(4, (os.cpu_count() or 2) // 3))
 
     def __init__(self):
         self._jobs = {}                   # (path, floor) -> Future
@@ -16050,7 +16059,7 @@ class _NexradDecode:
     def _executor(cls):
         if cls._pool is None:
             from concurrent.futures import ThreadPoolExecutor
-            cls._pool = ThreadPoolExecutor(max_workers=2,
+            cls._pool = ThreadPoolExecutor(max_workers=cls.WORKERS,
                                            thread_name_prefix="nexrad-decode")
         return cls._pool
 

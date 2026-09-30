@@ -475,3 +475,52 @@ def test_the_key_draws_every_symbol_and_its_x_hides_it():
     v._key.on_hide()
     v.set_key_visible(False)
     assert not v.key_visible()
+
+
+def test_the_pane_paints_a_frames_storms_from_a_sprite(vol, frame):
+    """A loop replays the same layers: each is drawn once per view into a
+    pixmap and blitted after that, pixel for pixel what paint_storms
+    draws; another pick is another sprite; the budget bounds it."""
+    layer = nv.storm_layer(vol, frame, 1200, selected="R4")
+    pl = (1.0, 0.0, 0.0, 1200.0, 1300.0)
+    direct = _painted(layer)
+
+    def cached():
+        img = QImage(1200, 1300, QImage.Format.Format_RGB32)
+        img.fill(QColor("#000000"))
+        p = QPainter(img)
+        nv.paint_storms_cached(p, layer, pl, 1200, 1300)
+        p.end()
+        return img
+    nv._SPRITES.clear()
+    nv._SPRITE_BYTES[0] = 0
+    first = cached()
+    n, nbytes = nv.storm_sprites()
+    assert n == 1 and nbytes == 1200 * 1300 * 4
+    assert cached() == first and nv.storm_sprites()[0] == 1
+    # Same ink as drawing straight to the pane (a premultiplied blit can
+    # differ by a rounding step on the anti-aliased edges).
+    diff = 0
+    for x in range(0, 1200, 7):
+        for y in range(0, 1300, 7):
+            a, b = QColor(direct.pixel(x, y)), QColor(first.pixel(x, y))
+            if max(abs(a.red() - b.red()), abs(a.green() - b.green()),
+                   abs(a.blue() - b.blue())) > 8:
+                diff += 1
+    assert diff == 0, diff
+    other = nv.storm_layer(vol, frame, 1200, selected="K2")
+    img = QImage(1200, 1300, QImage.Format.Format_RGB32)
+    p = QPainter(img)
+    nv.paint_storms_cached(p, other, pl, 1200, 1300)
+    p.end()
+    assert nv.storm_sprites()[0] == 2
+    old = nv.STORM_SPRITE_BUDGET
+    try:
+        nv.STORM_SPRITE_BUDGET = 1200 * 1300 * 4 + 1
+        p = QPainter(img)
+        nv.paint_storms_cached(p, nv.storm_layer(vol, frame, 1200), pl,
+                               1200, 1300)
+        p.end()
+        assert nv.storm_sprites()[0] == 1
+    finally:
+        nv.STORM_SPRITE_BUDGET = old
