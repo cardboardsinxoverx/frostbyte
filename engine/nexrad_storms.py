@@ -920,6 +920,46 @@ def attach_threats(body, places=None):
     return body
 
 
+HAIL_MIN_IN = 0.75            # MESH for the hail swath
+HAIL_GRID_KM = 1.0
+HAIL_MAX_POINTS = 1500
+
+
+def hail_points(volume, min_in=HAIL_MIN_IN, grid_km=HAIL_GRID_KM,
+                max_points=HAIL_MAX_POINTS):
+    """The hail swath's points for one Level II volume, off the column
+    products already cached beside it (nexrad_l2_analysis.column_products
+    -- made when a MESH, VIL or echo-top pane or the 3D volume was
+    loaded; the lane never builds them): every column with MESH >=
+    `min_in`, binned to `grid_km`, the biggest a bin, `max_points` kept:
+    [[x km, y km, in]] biggest first. [] with no column cache, or no hail."""
+    import glob
+    import nexrad_l2_analysis as A
+    files = sorted(glob.glob(volume.path + ".col*.npz"), key=os.path.getmtime)
+    if not files:
+        return []
+    cols = A._load_columns(files[-1])
+    if not cols or cols.get("MESH") is None:
+        return []
+    mesh = cols["MESH"]
+    naz, ns_ = mesh.shape
+    hit = np.nan_to_num(mesh, nan=0.0) >= min_in
+    if not hit.any():
+        return []
+    rows, gates = np.nonzero(hit)
+    az = np.radians((rows + 0.5) * (360.0 / naz))
+    r = (gates + 0.5) * A.COLUMN_KM
+    x, y = r * np.sin(az), r * np.cos(az)
+    size = mesh[rows, gates]
+    best = {}
+    for i in range(len(size)):
+        key = (int(math.floor(x[i] / grid_km)), int(math.floor(y[i] / grid_km)))
+        if key not in best or size[i] > best[key][2]:
+            best[key] = (float(x[i]), float(y[i]), float(size[i]))
+    pts = sorted(best.values(), key=lambda p: -p[2])[:max_points]
+    return [[round(px, 2), round(py, 2), round(ps, 2)] for px, py, ps in pts]
+
+
 def rotating(cell):
     """Whether a cell carries rotation worth a timing zone: a mesocyclone
     (NMD), the radar's TVS, or FrostByte's own TVS or rotation
@@ -1183,6 +1223,19 @@ def rotation_pass(icao, paths, places=None):
 
     fixed = read_fixed(icao)
 
+    def hail_pass(b, p, ref):
+        """The hail swath off the column cache, when it has appeared since
+        the volume was last written."""
+        try:
+            pts = hail_points(nexrad_l2.Volume(ref))
+        except Exception as e:                           # noqa: BLE001
+            log.info("%s hail swath %s: %s", icao, ref.key, e)
+            pts = []
+        if "hail" in b and pts == (b.get("hail") or []):
+            return False
+        b["hail"] = pts
+        return True
+
     def settle():
         nonlocal fixed
         run = [(datetime.fromisoformat(b["valid"]), b.get("rot_cand") or [],
@@ -1211,21 +1264,38 @@ def rotation_pass(icao, paths, places=None):
         if ref is None or abs((ref.valid - v).total_seconds()) > 180:
             continue                 # not listed yet: the next run asks again
         cells = b.get("cells") or []
+        sw = {}
         if not any((c.get("dbz") or 0) >= 40 for c in cells):
             cands = []               # nothing that could hold a tornado
         else:
             try:
-                cands = nexrad_tvs.detect(nexrad_l2.Volume(ref), cells)
+                cands = nexrad_tvs.detect(nexrad_l2.Volume(ref), cells,
+                                          swath=sw)
             except Exception as e:                       # noqa: BLE001
                 log.warning("%s TVS search %s: %s", icao, ref.key, e)
                 continue
         if cands is None:
             continue                 # a live volume short of its tilts
         b["rot_cand"] = cands
+        b["shear"] = sw.get("shear") or []
+        hail_pass(b, p, ref)
         _write_volume(p, b)
         if n >= 2 or n == len(need) - 1:
             settle()
     settle()
+    # Hail swaths for the volumes already searched: the column cache can
+    # appear after (a MESH pane loaded later); a change is spoken again.
+    for i, (p, b) in enumerate(bodies):
+        if i in need or "rot_cand" not in b or not vols:
+            continue
+        v = datetime.fromisoformat(b["valid"])
+        ref = min(vols, key=lambda r: abs((r.valid - v).total_seconds()),
+                  default=None)
+        if ref is None or abs((ref.valid - v).total_seconds()) > 180:
+            continue
+        if hail_pass(b, p, ref):
+            _write_volume(p, b)
+            _say("STORMS_VOLUME", b["valid"], os.path.abspath(p))
     if vols:
         # The Level II fronts it grew are the velocity pane's cache too:
         # held to the same count and byte budget (nexrad_l2.prune).

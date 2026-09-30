@@ -115,6 +115,18 @@ class StormPanel(QWidget):
         self.follow.toggled.connect(
             lambda on: self.on_follow(on) if self.on_follow else None)
         top.addWidget(self.follow, 0)
+        # Swaths: the hour's rotation track and hail swath under the icons.
+        self.swaths = QCheckBox("Swaths")
+        self.swaths.setToolTip("The last hour's rotation track (40 kt+ "
+                               "couplets on the lowest tilt, FrostByte's) "
+                               "and hail swath (MESH ¾ in and up, where a "
+                               "column product has been loaded), under the "
+                               "icons")
+        self.swaths.setStyleSheet("color:#e6f7ff; font-size:11px;")
+        self.on_swaths = None
+        self.swaths.toggled.connect(
+            lambda on: self.on_swaths(on) if self.on_swaths else None)
+        top.addWidget(self.swaths, 0)
         v.addLayout(top)
         self.table = QTableWidget(0, len(ns.TABLE_COLUMNS))
         self.table.setHorizontalHeaderLabels(ns.TABLE_COLUMNS)
@@ -348,6 +360,8 @@ KEY_ROWS = (
     ("tvs_fb", "TVS (FrostByte, off Level II velocity)"),
     ("tds", "TDS (FrostByte): debris in the couplet, tornado on the ground"),
     ("trail", "Where its TVS has been this past hour"),
+    ("swath_rot", "Rotation track: 40+ kt couplets this past hour"),
+    ("swath_hail", "Hail swath: MESH ¾ in+ this hour (column product loaded)"),
     ("hail", "Hail: filled = severe likely (POSH 50%+), hollow = any"),
     ("pick", "The picked cell (click it, or its row in the table)"),
     ("zone_tvs", "Timing zone, the next hour by 15 min: a TVS storm"),
@@ -418,6 +432,15 @@ def draw_key_symbol(p, kind, c):
         nv._tvs_icon(p, c, fb=True, r=7.0)
     elif kind == "tds":
         nv._tvs_icon(p, c, fb=True, r=7.0, tds=True)
+    elif kind in ("swath_rot", "swath_hail"):
+        steps = nv.SHEAR_STEPS if kind == "swath_rot" else nv.HAIL_STEPS
+        for k, (_s, color) in enumerate(reversed(steps)):
+            col = QColor(color)
+            col.setAlpha(170)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(col))
+            p.drawRect(QRectF(x - 12 + 8 * k, y - 5, 7, 10))
+        p.setBrush(Qt.BrushStyle.NoBrush)
     elif kind == "trail":
         p.setPen(_key_pen("#000000dc", 3.6))
         p.drawLine(QPointF(x - 11, y), QPointF(x + 11, y))

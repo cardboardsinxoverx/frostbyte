@@ -1394,14 +1394,17 @@ STORM_PICK = "#ff4fd8"
 
 TRAIL_MIN = 60.0          # how far back a storm's TVS trail reaches
 TRAIL_GAP_KM = 15.0       # one volume's TVS to the next along a trail
+SWATH_MIN = 60.0          # how far back the rotation and hail swaths reach
 
 
-def storm_layer(body, frame, width_px, selected=None, history=()):
+def storm_layer(body, frame, width_px, selected=None, history=(),
+                swaths=False):
     """What paint_storms draws for one frame: the volume json `body`
     placed on `frame` (a panel frame `width_px` wide), or None when the
     frame's window is unknown or there is no volume. `history` is the
     volumes before this one, newest first -- each storm's TVS trail comes
-    from them. Plain data -- Save carries it to its worker thread."""
+    from them, and with `swaths` the hour's rotation and hail swaths
+    (swath_points). Plain data -- Save carries it to its worker thread."""
     if not body or not width_px:
         return None
     import nexrad_storms
@@ -1413,7 +1416,35 @@ def storm_layer(body, frame, width_px, selected=None, history=()):
             "rot": body.get("rot") or (), "sel": selected,
             "icao": body.get("icao"), "valid": body.get("valid"),
             "zones": storm_zones(body, selected),
-            "trails": tvs_trails(body, history)}
+            "trails": tvs_trails(body, history),
+            "swaths": swath_points(body, history) if swaths else None}
+
+
+def swath_points(body, history=(), reach_min=SWATH_MIN):
+    """{"shear": [[x, y, kt]], "hail": [[x, y, in]]} over this volume and
+    the ones before it within `reach_min` (nexrad_tvs.shear_points and
+    nexrad_storms.hail_points, kept on each volume): the rotation track
+    and the hail swath the loop has seen, oldest first so the newest
+    draws on top."""
+    try:
+        t0 = datetime.fromisoformat(body.get("valid"))
+    except (TypeError, ValueError):
+        return {"shear": [], "hail": []}
+    vols = []
+    for old in history or ():
+        try:
+            age = (t0 - datetime.fromisoformat(old.get("valid"))
+                   ).total_seconds() / 60.0
+        except (TypeError, ValueError):
+            continue
+        if 0 < age <= reach_min:
+            vols.append((age, old))
+    vols.sort(key=lambda av: -av[0])
+    shear, hail = [], []
+    for _age, b in vols + [(0.0, body)]:
+        shear.extend(b.get("shear") or ())
+        hail.extend(b.get("hail") or ())
+    return {"shear": shear, "hail": hail}
 
 
 # A frame's storm layer, drawn once per view and kept as a pixmap: a loop
@@ -1430,7 +1461,7 @@ STORM_SPRITE_BUDGET = 128 << 20
 
 def _sprite_key(layer, pl, w, h, dpr):
     return (layer.get("icao"), layer.get("valid"), layer.get("sel"),
-            tuple(layer["geo"]),
+            layer.get("swaths") is not None, tuple(layer["geo"]),
             tuple((d.get("storm_id"), d.get("dv_kt"))
                   for d in layer.get("rot") or ()),
             round(pl[0], 5), round(pl[1], 2), round(pl[2], 2),
@@ -1730,6 +1761,45 @@ def _hhmmz(iso):
         return ""
 
 
+# The swaths' colors, by strength: the rotation track (couplet kt) in
+# yellow, orange, red; the hail swath (MESH inches) in greens, darkest
+# largest. Squares a bin wide, translucent, under everything else.
+SHEAR_STEPS = ((80, "#ff2a2a"), (60, "#ff8a1f"), (40, "#ffd400"))
+HAIL_STEPS = ((2.0, "#00a040"), (1.0, "#35d04a"), (0.75, "#9dff9d"))
+
+
+def _paint_swaths(p, swaths, at, km_px):
+    """The hour's rotation track and hail swath, one drawPoints a color:
+    thousands of gates cost one call each."""
+    from PyQt6.QtCore import QPointF as _P
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    for pts, steps, w_km, alpha in ((swaths.get("hail") or (), HAIL_STEPS,
+                                     1.0, 120),
+                                    (swaths.get("shear") or (), SHEAR_STEPS,
+                                     0.5, 150)):
+        if not pts:
+            continue
+        w = max(2.5, w_km * km_px)
+        buckets = {c: [] for _s, c in steps}
+        for x, y, v in pts:
+            for s, c in steps:
+                if v >= s:
+                    buckets[c].append(at(x, y))
+                    break
+        for s, c in reversed(steps):
+            q = buckets[c]
+            if not q:
+                continue
+            col = QColor(c)
+            col.setAlpha(alpha)
+            pen = QPen(col, w)
+            pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+            p.setPen(pen)
+            p.drawPoints([_P(pt) for pt in q])
+    p.restore()
+
+
 def _paint_trail(p, layer, sid, trail, at):
     """A storm's TVS trail: where its TVS (or FrostByte's rotation) was in
     the last hour's volumes, red dots joined back from the one it has now."""
@@ -1768,6 +1838,8 @@ def paint_storms(p, layer, pl):
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setBrush(Qt.BrushStyle.NoBrush)
+    if layer.get("swaths"):
+        _paint_swaths(p, layer["swaths"], at, km_px)
     for z in layer.get("zones") or ():
         _paint_zone(p, z, at)
     for sid, trail in (layer.get("trails") or {}).items():

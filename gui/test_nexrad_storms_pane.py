@@ -696,3 +696,42 @@ def test_srv_can_take_the_picked_cells_motion_and_the_panes_follow_it(
     before = img.view()
     v._apply_storms()
     assert img.view() == before
+
+
+def test_the_swaths_accumulate_the_hour_and_paint_under_the_icons(vol,
+                                                                  frame):
+    """The rotation track and hail swath are the hour's points over the
+    volumes behind this one; painted as translucent bins under the icons
+    only when asked (their own sprite); the key names both."""
+    now = json.loads(json.dumps(vol))
+    now["shear"] = [[20.0, 20.0, 45], [20.5, 20.0, 85]]
+    now["hail"] = [[-30.0, -30.0, 1.2]]
+    older = json.loads(json.dumps(vol))
+    older["valid"] = "2022-05-03T00:40:00+00:00"
+    older["shear"] = [[18.0, 18.0, 62]]
+    stale = json.loads(json.dumps(vol))
+    stale["valid"] = "2022-05-02T23:40:00+00:00"       # over an hour back
+    stale["shear"] = [[0.0, 0.0, 99]]
+    sw = nv.swath_points(now, [older, stale])
+    assert sw["shear"] == [[18.0, 18.0, 62], [20.0, 20.0, 45],
+                           [20.5, 20.0, 85]]
+    assert sw["hail"] == [[-30.0, -30.0, 1.2]]
+    plain = nv.storm_layer(now, frame, 1200, history=[older])
+    assert plain["swaths"] is None
+    layer = nv.storm_layer(now, frame, 1200, history=[older], swaths=True)
+    assert layer["swaths"]["shear"][-1] == [20.5, 20.0, 85]
+    only = dict(layer, cells=[], mesos=[], tvs=[], rot=[], zones=[],
+                trails={})
+    img = _painted(only)
+    red = QColor(img.pixel(int(600 + 20.5 / 0.5), int(600 - 20.0 / 0.5)))
+    assert red.red() > 120 and red.green() < 80, red.name()
+    green = QColor(img.pixel(int(600 - 30.0 / 0.5), int(600 + 30.0 / 0.5)))
+    assert green.green() > 80 and green.red() < 60, green.name()
+    off = QColor(img.pixel(int(600 + 0.0 / 0.5), int(600 - 0.0 / 0.5)))
+    assert off.name() == "#000000"                      # the stale one
+    pl = (1.0, 0.0, 0.0, 1200.0, 1300.0)
+    assert nv._sprite_key(layer, pl, 1200, 1300, 1.0) != \
+        nv._sprite_key(plain, pl, 1200, 1300, 1.0)
+    from fb_nexrad_storms_gui import KEY_ROWS
+    kinds = [k for k, _t in KEY_ROWS]
+    assert "swath_rot" in kinds and "swath_hail" in kinds

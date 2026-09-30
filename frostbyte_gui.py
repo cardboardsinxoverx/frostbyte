@@ -16599,6 +16599,10 @@ class NexradSiteViewer(QWidget):
         self._storm_panel.on_follow = lambda on: (
             self._apply_storms(),
             self.on_follow_changed(on) if self.on_follow_changed else None)
+        self.on_swaths_changed = None  # launcher hook: the Swaths box
+        self._storm_panel.on_swaths = lambda on: (
+            self._apply_storms(),
+            self.on_swaths_changed(on) if self.on_swaths_changed else None)
         self._storm_panel.hide()
         self._body_split = QSplitter(Qt.Orientation.Horizontal)
         self._body_split.setChildrenCollapsible(False)
@@ -17811,7 +17815,11 @@ class NexradSiteViewer(QWidget):
         return _nexrad_view().storm_layer(
             self.storm_volume_at(frame[0]), frame[1], img._pix.width(),
             self._storm_panel.selected(),
-            history=self.storm_history_at(frame[0]))
+            history=self.storm_history_at(frame[0]),
+            swaths=self._storm_panel.swaths.isChecked())
+
+    def set_swaths(self, on):
+        self._storm_panel.swaths.setChecked(bool(on))
 
     def _storm_pick(self, cell_id):
         """A click on a cell (or its TVS) on any pane picks it in the
@@ -28749,6 +28757,9 @@ class WeatherLauncherApp(QMainWindow):
             False)
         self.nexrad_viewer.on_pick_changed = self._on_nexrad_pick
         self.nexrad_viewer.on_follow_changed = self._on_nexrad_follow
+        self.nexrad_viewer.on_swaths_changed = self._on_nexrad_swaths
+        self.nexrad_viewer.set_swaths(
+            getattr(self, "_radar_nexrad_swaths", True))
         self.nexrad_viewer.on_storm_volume = self._on_storm_volume
         self.nexrad_viewer.set_follow(
             getattr(self, "_radar_nexrad_follow", False))
@@ -31368,6 +31379,13 @@ class WeatherLauncherApp(QMainWindow):
         if str(getattr(self, "_radar_nexrad_motion", "") or "").lower() \
                 in _MOTION_CELL_WORDS:
             self._nexrad_reload_srv_panes()
+
+    def _on_nexrad_swaths(self, on):
+        self._radar_nexrad_swaths = bool(on)
+        try:
+            self._update_config(radar_nexrad_swaths=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
 
     def _on_nexrad_follow(self, on):
         self._radar_nexrad_follow = bool(on)
@@ -35761,8 +35779,11 @@ class WeatherLauncherApp(QMainWindow):
         self._radar_nexrad_key_on = bool(data.get("radar_nexrad_key", False))
         self._radar_nexrad_follow = bool(data.get("radar_nexrad_follow",
                                                   False))
+        self._radar_nexrad_swaths = bool(data.get("radar_nexrad_swaths",
+                                                  True))
         if getattr(self, "nexrad_viewer", None) is not None:
             self.nexrad_viewer.set_follow(self._radar_nexrad_follow)
+            self.nexrad_viewer.set_swaths(self._radar_nexrad_swaths)
         if getattr(self, "nexrad_viewer", None) is not None:
             self.nexrad_viewer.set_key_visible(self._radar_nexrad_key_on)
         self._radar_nexrad_smooth_on = bool(data.get("radar_nexrad_smooth",

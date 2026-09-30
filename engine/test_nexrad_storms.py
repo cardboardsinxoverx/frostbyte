@@ -437,8 +437,10 @@ def test_the_lane_adds_frostbytes_tvss_in_a_second_pass(monkeypatch,
     monkeypatch.setattr(nexrad_l2, "Volume", lambda ref: ref)
     asked = []
 
-    def fake_detect(vol, cells):
+    def fake_detect(vol, cells, session=None, swath=None):
         asked.append(vol.key)
+        if swath is not None:
+            swath["shear"] = [[0.0, -18.0, 44]]
         k = refs.index(vol)
         moving = {"kind": "tvs", "x": -8.0 + k, "y": -29.0 + 3 * k,
                   "dv_kt": 80}
@@ -454,6 +456,7 @@ def test_the_lane_adds_frostbytes_tvss_in_a_second_pass(monkeypatch,
         assert [d["kind"] for d in body["rot"]] == ["tvs"], p
         assert body["cells"][0]["rot"]["dv_kt"] == 80
         assert len(body["rot_cand"]) == 2
+        assert body["shear"] == [[0.0, -18.0, 44]] and body["hail"] == []
     spoken = [t for tag, t in said if tag == "STORMS_VOLUME"]
     assert {t.split(" ", 1)[1] for t in spoken} == set(paths)
     # The farm is remembered, once per volume it dropped in.
@@ -713,3 +716,29 @@ def test_threats_are_the_saved_places_inside_a_rotating_cells_zone():
     assert ns.threat_kind({"meso_rank": 3}) == "meso"
     assert ns.threat_kind({"tvs": True}) == "tvs"
     assert ns.threat_kind({"dbz": 60}) is None
+
+
+def test_the_hail_swath_comes_off_the_cached_column_products(tmp_path):
+    """MESH from the column npz beside a volume, ¾ in and up, one point a
+    km bin, biggest first; nothing without the cache."""
+    import numpy as np
+    import nexrad_l2
+    import nexrad_l2_analysis as A
+    path = str(tmp_path / "KAMA20260930_020000")
+    open(path, "wb").close()
+    vol = nexrad_l2.Volume(path=path)
+    assert ns.hail_points(vol) == []
+    naz, ngate = 360, 40
+    mesh = np.full((naz, ngate), np.nan, np.float32)
+    mesh[90, 20] = 1.5           # due east, 10 km out
+    mesh[90, 21] = 2.2           # same km bin: the bigger stays
+    mesh[180, 30] = 0.8          # due south, 15 km
+    mesh[0, 10] = 0.3            # too small
+    A._save_columns(path + ".col3_4000_7000.npz", {"MESH": mesh},
+                    np.arange(ngate + 1) * A.COLUMN_KM, None, 5)
+    pts = ns.hail_points(vol)
+    assert [round(p[2], 1) for p in pts] == [2.2, 0.8]
+    x, y, _s = pts[0]
+    assert x == pytest.approx(10.75, abs=0.3) and abs(y) < 0.2
+    x, y, _s = pts[1]
+    assert abs(x) < 0.3 and y == pytest.approx(-15.25, abs=0.3)

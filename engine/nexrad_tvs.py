@@ -119,6 +119,9 @@ TDS_DBZ = 35.0                # ... inside echo at least this ...
 TDS_ZDR = 2.0                 # ... with ZDR under this where there is ZDR
 TDS_GATES = 5                 # this many such gates within TDS_KM
 TDS_KM = 1.0                  # of the couplet, on its lowest two cuts
+SWATH_MIN_MS = 20.6           # a gate's delta-V for the rotation swath (40 kt)
+SWATH_GRID_KM = 0.5           # binned to this, the strongest per bin
+SWATH_MAX_POINTS = 1500       # per volume
 STILL_KM = 1.5                # a couplet this near ...
 STILL_MIN = 10.0              # ... one this many minutes away is fixed clutter
 STILL_KT = 10.0               # (only where its storm moves this fast)
@@ -248,6 +251,44 @@ def debris_at(cc, ref, row, gate, zdr=None, gate_km=0.25, az_spacing=0.5,
     if int(hit.sum()) < TDS_GATES:
         return False, None
     return True, float(np.nanmin(np.where(hit, c, np.nan)))
+
+
+def shear_points(dv, ref=None, cells=(), min_ms=SWATH_MIN_MS,
+                 grid_km=SWATH_GRID_KM, max_points=SWATH_MAX_POINTS):
+    """The rotation swath's points off one dealiased sweep: every gate
+    whose couplet delta-V (couplet_dv) reaches `min_ms`, near the
+    radar's cells and on echo like features(), binned to `grid_km` (the
+    strongest a bin), the `max_points` strongest kept: [[x km, y km, kt]]
+    strongest first. Accumulated over the loop by the pane, this is the
+    rotation track MRMS draws -- per radar, at once."""
+    import nexrad_l2_analysis as A
+    if not cells:
+        return []
+    v = _despeckle(dv.values().astype(np.float32), float(dv.nyquist_ms))
+    ok = _near_cells(dv, cells)
+    if ref is not None:
+        echo = _on_grid(ref, dv) >= REF_MIN_DBZ
+        ok &= echo | np.roll(echo, -1, axis=0)
+    rng = A._gate_km(dv)
+    delta = couplet_dv(v, dv.az_spacing, rng)
+    delta[~ok] = np.nan
+    hit = np.nan_to_num(delta, nan=0.0) >= min_ms
+    if not hit.any():
+        return []
+    rows, gates = np.nonzero(hit)
+    az = np.radians((A._row_az(dv)[rows] + 0.5 * float(dv.az_spacing)))
+    r = rng[gates] * math.cos(math.radians(dv.elevation))
+    x, y = r * np.sin(az), r * np.cos(az)
+    kt = delta[rows, gates] * MS_TO_KT
+    bx = np.floor(x / grid_km).astype(int)
+    by = np.floor(y / grid_km).astype(int)
+    best = {}
+    for i in range(len(kt)):
+        key = (int(bx[i]), int(by[i]))
+        if key not in best or kt[i] > best[key][2]:
+            best[key] = (float(x[i]), float(y[i]), float(kt[i]))
+    pts = sorted(best.values(), key=lambda p: -p[2])[:max_points]
+    return [[round(px, 2), round(py, 2), int(round(pk))] for px, py, pk in pts]
 
 
 def features(dv, ref=None, cc=None, cells=(), zdr=None):
@@ -382,12 +423,14 @@ def classify(chain, n_tilts=None):
             "tds_cc": round(tds_cc, 2) if tds_cc is not None else None}
 
 
-def detect(volume, cells, session=None):
+def detect(volume, cells, session=None, swath=None):
     """TVS / ETVS candidates in one Level II volume (a nexrad_l2.Volume),
     strongest first, or None when its velocity could not be read. `cells`
     are the same volume's NST cells: nothing is looked for away from them.
     Candidates, because a fixed target passes every test one volume can
-    make -- drop_fixed() over a run of volumes is the last."""
+    make -- drop_fixed() over a run of volumes is the last. A dict passed
+    as `swath` gets "shear": the lowest cut's rotation-swath points
+    (shear_points), read off the same sweep."""
     import nexrad_l2
     import nexrad_l2_analysis as A
     cells = [c for c in cells or () if "x" in c and "y" in c]
@@ -408,6 +451,8 @@ def detect(volume, cells, session=None):
                 else None
         with A.warnings_off():
             dv = A.dealias(sw)
+        if swath is not None and not per_tilt:
+            swath["shear"] = shear_points(dv, side["REF"], cells)
         per_tilt.append(features(dv, side["REF"], side["RHO"], cells,
                                  zdr=side["ZDR"]))
     if not per_tilt:

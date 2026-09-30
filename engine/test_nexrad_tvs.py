@@ -319,3 +319,29 @@ def test_debris_in_the_couplet_is_a_tornado_on_the_ground():
     weak = T.detect(_Volume({0.5: 14.0, 0.9: 13.0, 1.3: 13.0},
                             hole=(0.6, 50.0)), [CELL])
     assert weak and weak[0]["kind"] == "rot" and weak[0]["tds"]
+
+
+def test_the_rotation_swath_is_every_strong_couplet_gate_binned():
+    """The lowest cut's gates with a 40 kt+ couplet, near the storms and
+    on echo, one per half-km bin, strongest first, capped; detect hands
+    them back through `swath`; a quiet sweep gives none."""
+    dv = _sweep("VEL", 0.5, _vortex(0.5, 25.0))
+    pts = T.shear_points(dv, cells=[CELL])
+    assert pts and all(len(p) == 3 for p in pts)
+    assert all(p[2] >= 40 for p in pts)
+    assert pts == sorted(pts, key=lambda p: -p[2])
+    assert all(math.hypot(p[0] - VORTEX[0], p[1] - VORTEX[1]) < 4.0
+               for p in pts)
+    bins = {(math.floor(p[0] / 0.5), math.floor(p[1] / 0.5)) for p in pts}
+    assert len(bins) == len(pts)
+    assert T.shear_points(dv, cells=[CELL], max_points=3) == pts[:3]
+    assert T.shear_points(_sweep("VEL", 0.5, _vortex(0.5, 5.0)),
+                          cells=[CELL]) == []
+    sw = {}
+    got = T.detect(_Volume({0.5: 26.0, 0.9: 24.0, 1.3: 22.0}), [CELL],
+                   swath=sw)
+    # Off the dealiased sweep: the same bins, within a few knots.
+    assert got and sw["shear"]
+    assert {(math.floor(p[0] / 0.5), math.floor(p[1] / 0.5))
+            for p in sw["shear"]} == bins
+    assert abs(sw["shear"][0][2] - pts[0][2]) <= 6
