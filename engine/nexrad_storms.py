@@ -825,6 +825,34 @@ def volume_path(icao, valid):
                         f"{icao.lower()}_storms_{stamp}_v{VERSION}.json")
 
 
+def fixed_path(icao):
+    """The radar's memory of fixed targets (nexrad_tvs.learn_fixed): the
+    spots that dropped couplets, so the wind farm is known on the first
+    volume of the night, not after the run has shown it again."""
+    return os.path.join(storms_dir(icao), "fixed_targets.json")
+
+
+def read_fixed(icao):
+    try:
+        with open(fixed_path(icao), encoding="utf-8") as f:
+            body = json.load(f)
+        return list(body.get("spots") or ()) if isinstance(body, dict) else []
+    except (OSError, ValueError):
+        return []
+
+
+def write_fixed(icao, spots):
+    body = {"v": 1, "icao": icao.upper(), "spots": list(spots or ())}
+    path = fixed_path(icao)
+    tmp = path + ".part"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(body, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        log.warning("%s fixed targets not saved: %s", icao, e)
+
+
 def read_volume(path):
     """A volume json, or None when it is missing, unreadable or of another
     shape."""
@@ -950,8 +978,10 @@ def rotation_pass(icao, paths):
     """FrostByte's own TVSs (nexrad_tvs) for the volume jsons at `paths`
     (newest first): each volume's candidates are found once and kept in
     its json ("rot_cand"); the fixed-target check then runs over the whole
-    run and what survives is the volume's "rot". A volume whose "rot"
-    changed is written and spoken again. TDWRs have no Level II."""
+    run -- and against the radar's memory of fixed targets, which the run
+    grows (fixed_path) -- and what survives is the volume's "rot". A
+    volume whose "rot" changed is written and spoken again. TDWRs have no
+    Level II."""
     import nexrad_l2
     import nexrad_tvs
     from nexrad_sites import is_tdwr
@@ -972,11 +1002,18 @@ def rotation_pass(icao, paths):
             _say("STORMS_NOTE", f"looking for TVSs in {len(need)} Level II "
                  "volumes…")
 
+    fixed = read_fixed(icao)
+
     def settle():
+        nonlocal fixed
         run = [(datetime.fromisoformat(b["valid"]), b.get("rot_cand") or [],
                 {c["id"]: c for c in b.get("cells") or ()})
                for _p, b in bodies]
-        kept = nexrad_tvs.drop_fixed(run)
+        grown = nexrad_tvs.learn_fixed(fixed, run)
+        if grown != fixed:
+            fixed = grown
+            write_fixed(icao, fixed)
+        kept = nexrad_tvs.drop_fixed(run, fixed)
         for i, (p, b) in enumerate(bodies):
             if "rot_cand" not in b:
                 continue

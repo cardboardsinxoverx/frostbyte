@@ -456,6 +456,10 @@ def test_the_lane_adds_frostbytes_tvss_in_a_second_pass(monkeypatch,
         assert len(body["rot_cand"]) == 2
     spoken = [t for tag, t in said if tag == "STORMS_VOLUME"]
     assert {t.split(" ", 1)[1] for t in spoken} == set(paths)
+    # The farm is remembered, once per volume it dropped in.
+    mem = ns.read_fixed("KAMA")
+    assert len(mem) == 1 and mem[0]["n"] == 4 and (mem[0]["x"], mem[0]["y"]) \
+        == (0.0, -18.0)
     # A second run finds nothing new to fetch and says nothing new.
     asked.clear()
     said.clear()

@@ -43,11 +43,17 @@ which on super-resolution data are all noise or nothing:
      between the volumes it has a TVS. (KAMA 2026-09-29, the tornado-
      warned storm southwest of Amarillo: 44-65 kt through three and four
      cuts for twenty minutes, 95 kt at 0.5 deg at 01:28Z.)
-  6. NOT FIXED. A couplet that sits within STILL_KM of one STILL_MIN or more
-     away in time, under a storm moving STILL_KT or more, is a wind farm
-     or a clutter target, not a vortex riding its storm (KAMA's turbines
-     east of Amarillo made one every volume). drop_fixed() does this over
-     a run of volumes.
+  6. NOT FIXED. A couplet that stays put while its storm moves is a wind
+     farm or a clutter target, not a vortex riding its storm: one within
+     STILL_FRAC of where the storm's motion (STILL_KT or more) would have
+     carried it since another volume's couplet -- at least STILL_KM once
+     they are STILL_MIN apart, never more than STILL_MAX_KM. KAMA's
+     turbines east of Amarillo made one every volume, and hopped a few km
+     between turbines, so the allowance grows with the storm's speed and
+     the time between volumes. drop_fixed() does this over a run of
+     volumes, and against the radar's memory of its fixed targets: a spot
+     that dropped couplets in FIXED_MIN_VOLS volumes within FIXED_DAYS
+     drops the next at once, before the run can say so (learn_fixed).
 
 Only the lowest MAX_TILTS velocity cuts up to MAX_TILT_DEG are read -- the
 front of the volume, ~8-10 MB, the same file the Level II velocity pane
@@ -55,7 +61,8 @@ grows -- so a detection costs a few seconds, and the storms lane runs it on
 the newest volumes only (nexrad_storms.ROT_VOLUMES).
 
     detect(volume, cells)       one nexrad_l2.Volume -> [candidate]
-    drop_fixed(volumes)         candidates over a run -> the ones that move
+    drop_fixed(run, fixed)      candidates over a run -> the ones that move
+    learn_fixed(fixed, run)     the radar's fixed-target memory, grown
 
 Each detection: kind ("tvs" or "rot"), x, y (km east/north of the radar),
 az, rng_km, dv_kt (the strongest), low_dv_kt, base_kft, top_kft (ARL),
@@ -74,6 +81,7 @@ _fb_sources.install()
 # --- end FrostByte paths ---
 import logging
 import math
+from datetime import datetime, timezone
 
 import numpy as np
 
@@ -102,6 +110,18 @@ ROT_DV_MS = 20.6              # a deep couplet this strong is ROTATION (40 kt)
 STILL_KM = 1.5                # a couplet this near ...
 STILL_MIN = 10.0              # ... one this many minutes away is fixed clutter
 STILL_KT = 10.0               # (only where its storm moves this fast)
+STILL_FRAC = 0.35             # ... or nearer than this much of the way its
+                              # storm moved between the two volumes
+STILL_MAX_KM = 6.0            # that allowance never grows past this ...
+STILL_LEAST_KM = 1.0          # ... and the test waits until it is this much
+NEAR_FIXED_KM = 4.0           # a couplet this near another volume's fixed one
+                              # is the same target's next turbine
+FIXED_KM = 2.0                # a couplet this near a remembered fixed target
+FIXED_MIN_VOLS = 2            # ... that dropped couplets in this many volumes
+FIXED_DAYS = 45.0             # ... this recently, is dropped at once
+FIXED_MERGE_KM = 1.0          # drops this close are one remembered spot
+FIXED_MAX = 400               # spots a radar remembers
+KT_TO_KMMIN = 1.852 / 60.0
 
 
 def _cut_list(idx):
@@ -355,28 +375,159 @@ def detect(volume, cells, session=None):
     return kept
 
 
-def drop_fixed(run):
-    """`run`: [(valid datetime, [candidate], {cell id: cell})] over a run
-    of volumes. Returns {index in run: [candidate]} with the fixed ones
-    gone: a candidate within STILL_KM of another volume's, STILL_MIN or
-    more apart in time, where its storm (the nearest cell, CELL_RADIUS_KM)
-    moves STILL_KT or more. A storm that barely moves keeps them all --
-    there, still is what a slow tornado looks like too."""
-    out = {}
-    for i, (t, cands, cells) in enumerate(run):
-        keep = []
+def _still_km(spd_kt, dt_min):
+    """How far a couplet may have moved in `dt_min` minutes and still be a
+    fixed target under a storm going `spd_kt`: STILL_FRAC of the way the
+    storm went, at least STILL_KM once the volumes are STILL_MIN apart,
+    never past STILL_MAX_KM. None when the storm has not gone far enough
+    for the test to mean anything (STILL_LEAST_KM)."""
+    allow = STILL_FRAC * spd_kt * KT_TO_KMMIN * dt_min
+    if dt_min >= STILL_MIN:
+        allow = max(allow, STILL_KM)
+    if allow < STILL_LEAST_KM:
+        return None
+    return min(allow, STILL_MAX_KM)
+
+
+def _storm_speeds(run):
+    """[(valid, [(candidate, its storm's speed kt)])] -- the nearest cell's
+    (CELL_RADIUS_KM), 0 where there is none or it is NEW."""
+    out = []
+    for t, cands, cells in run:
+        row = []
         for d in cands or ():
             cell = nearest_cell(d, cells.values())
-            moving = cell is not None and (cell.get("spd_kt") or 0) >= STILL_KT
-            fixed = moving and any(
-                abs((t2 - t).total_seconds()) >= STILL_MIN * 60
-                and any(math.hypot(d["x"] - o["x"], d["y"] - o["y"])
-                        <= STILL_KM for o in (c2 or ()))
-                for j, (t2, c2, _cl) in enumerate(run) if j != i)
-            if not fixed:
-                keep.append(d)
+            row.append((d, float((cell or {}).get("spd_kt") or 0.0)))
+        out.append((t, row))
+    return out
+
+
+def _still_in_run(run):
+    """{index in run: [candidate]} the ones the run itself shows to be
+    fixed: within _still_km of another volume's candidate, under a storm
+    (either volume's) moving STILL_KT or more -- and then, until no more
+    are found, any within NEAR_FIXED_KM of another volume's fixed one: a
+    wind farm is many turbines, and its couplet hops between them."""
+    rows = _storm_speeds(run)
+    out = {}
+    for i, (t, row) in enumerate(rows):
+        gone = []
+        for d, spd in row:
+            still = False
+            for j, (t2, row2) in enumerate(rows):
+                if j == i or still:
+                    continue
+                dt = abs((t2 - t).total_seconds()) / 60.0
+                for o, spd2 in row2:
+                    v = max(spd, spd2)
+                    if v < STILL_KT:
+                        continue
+                    allow = _still_km(v, dt)
+                    if allow is not None and math.hypot(
+                            d["x"] - o["x"], d["y"] - o["y"]) <= allow:
+                        still = True
+                        break
+            if still:
+                gone.append(d)
+        out[i] = gone
+    grew = True
+    while grew:
+        grew = False
+        for i, (_t, row) in enumerate(rows):
+            for d, _spd in row:
+                if any(d is g for g in out[i]):
+                    continue
+                if any(math.hypot(d["x"] - o["x"], d["y"] - o["y"])
+                       <= NEAR_FIXED_KM
+                       for j in out if j != i for o in out[j]):
+                    out[i].append(d)
+                    grew = True
+    return out
+
+
+def remembered(spot, now=None):
+    """Whether a memory spot is one to act on: seen dropping couplets in
+    FIXED_MIN_VOLS volumes, the last within FIXED_DAYS of `now`."""
+    if int(spot.get("n") or 0) < FIXED_MIN_VOLS:
+        return False
+    try:
+        last = datetime.fromisoformat(str(spot.get("last")))
+    except (TypeError, ValueError):
+        return False
+    now = now or datetime.now(timezone.utc)
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return (now - last).total_seconds() <= FIXED_DAYS * 86400.0
+
+
+def drop_fixed(run, fixed=None):
+    """`run`: [(valid datetime, [candidate], {cell id: cell})] over a run
+    of volumes; `fixed`: the radar's memory of fixed targets (learn_fixed).
+    Returns {index in run: [candidate]} with the fixed ones gone: a
+    candidate within _still_km of another volume's -- how far its storm
+    (the nearest cell, CELL_RADIUS_KM, in either volume) moving STILL_KT
+    or more would have carried it, scaled by STILL_FRAC -- or within
+    FIXED_KM of a remembered spot. A storm that barely moves keeps them
+    all -- there, still is what a slow tornado looks like too."""
+    now = max((t for t, _c, _cl in run), default=None)
+    spots = [f for f in (fixed or ()) if remembered(f, now)]
+    still = _still_in_run(run)
+    out = {}
+    for i, (_t, cands, _cells) in enumerate(run):
+        gone = still.get(i) or []
+        keep = []
+        for d in cands or ():
+            if any(d is g for g in gone):
+                continue
+            if any(math.hypot(d["x"] - f["x"], d["y"] - f["y"]) <= FIXED_KM
+                   for f in spots):
+                continue
+            keep.append(d)
         out[i] = keep
     return out
+
+
+def learn_fixed(fixed, run):
+    """The memory `fixed` ([spot]) grown by what `run` shows to be fixed
+    (_still_in_run, not the memory's own drops): each dropped candidate
+    joins the spot within FIXED_MERGE_KM or starts one. A spot counts the
+    volumes (by valid time) it dropped in, so a run settled twice counts
+    once; spots FIXED_DAYS past their last drop go, and the FIXED_MAX
+    busiest stay. Returns the new list (the input is not changed)."""
+    spots = [dict(f, vols=list(f.get("vols") or ())) for f in (fixed or ())]
+    still = _still_in_run(run)
+    for i, (t, _cands, _cells) in enumerate(run):
+        stamp = t.isoformat()
+        for d in still.get(i) or ():
+            near = [f for f in spots
+                    if math.hypot(d["x"] - f["x"], d["y"] - f["y"])
+                    <= FIXED_MERGE_KM]
+            if near:
+                f = min(near, key=lambda f: math.hypot(d["x"] - f["x"],
+                                                       d["y"] - f["y"]))
+            else:
+                f = {"x": round(d["x"], 2), "y": round(d["y"], 2), "n": 0,
+                     "first": stamp, "last": stamp, "vols": []}
+                spots.append(f)
+            if stamp not in f["vols"]:
+                f["vols"].append(stamp)
+                f["vols"] = sorted(f["vols"])[-48:]
+                f["n"] = int(f.get("n") or 0) + 1
+                f["last"] = max(str(f.get("last") or stamp), stamp)
+                f["first"] = min(str(f.get("first") or stamp), stamp)
+    now = max((t for t, _c, _cl in run), default=datetime.now(timezone.utc))
+    keep = []
+    for f in spots:
+        try:
+            last = datetime.fromisoformat(str(f.get("last")))
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        if (now - last).total_seconds() <= FIXED_DAYS * 86400.0:
+            keep.append(f)
+    keep.sort(key=lambda f: (-int(f.get("n") or 0), str(f.get("last"))))
+    return keep[:FIXED_MAX]
 
 
 def nearest_cell(d, cells):

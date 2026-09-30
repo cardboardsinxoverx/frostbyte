@@ -196,10 +196,69 @@ def test_a_fixed_couplet_under_a_moving_storm_is_dropped():
     # like too: kept.
     slow = [(t, c, {"Q6": dict(storm, spd_kt=4.0)}) for t, c, _ in run]
     assert all(len(v) == 2 for v in T.drop_fixed(slow).values())
-    # Two volumes five minutes apart are not enough to call it fixed.
-    near = [(T0, [dict(fixed)], {"Q6": storm}),
-            (T0 + timedelta(minutes=5), [dict(fixed)], {"Q6": storm})]
+    # Two volumes five minutes apart under a slow storm are not enough to
+    # call it fixed: it would only have gone a couple of km.
+    near = [(T0, [dict(fixed)], {"Q6": dict(storm, spd_kt=10.0)}),
+            (T0 + timedelta(minutes=5), [dict(fixed)],
+             {"Q6": dict(storm, spd_kt=10.0)})]
     assert all(len(v) == 1 for v in T.drop_fixed(near).values())
+    # Under a fast one they are: the storm went four km, the couplet none.
+    fast = [(t, c, {"Q6": dict(storm, spd_kt=25.0)}) for t, c, _ in near]
+    assert all(v == [] for v in T.drop_fixed(fast).values())
+
+
+def test_a_wind_farm_hops_between_turbines_and_is_still_fixed():
+    """KAMA 2026-09-30, 02:14Z: the same target came up 1.8-2.7 km from
+    where it had been 11-17 minutes before while the cell it was pinned
+    to went 12 km; the 1.5 km rule missed it and a 155 kt 'TVS' took the
+    timing zone. A couplet nearer than a third of the way its storm moved
+    is fixed; one near a fixed one is the next turbine; a real one moving
+    with its storm is kept."""
+    storm = {"id": "O7", "x": 12.0, "y": -9.0, "spd_kt": 38.0}
+    hops = [(15.3, -1.3), (16.3, -1.7), (17.8, -1.7), (18.0, -1.7)]
+    real = [(-25.2, -21.9), (-23.8, -19.6), (-22.2, -17.3), (-20.0, -15.0)]
+    run = []
+    for k, m in enumerate((0, 11, 17, 23)):
+        cands = [{"x": hops[k][0], "y": hops[k][1], "dv_kt": 120},
+                 {"x": real[k][0], "y": real[k][1], "dv_kt": 55}]
+        if k == 3:
+            # A neighbour 3 km off the farm, seen once: guilt by association.
+            cands.append({"x": 21.0, "y": -1.5, "dv_kt": 50})
+        run.append((T0 + timedelta(minutes=m), cands,
+                    {"O7": dict(storm), "U9": {"id": "U9", "x": real[k][0],
+                                               "y": real[k][1] + 2.0,
+                                               "spd_kt": 18.0}}))
+    kept = T.drop_fixed(run)
+    for k in range(4):
+        assert [d["dv_kt"] for d in kept[k]] == [55], k
+    # A cell with no track yet (NEW) does not shelter the farm: the other
+    # volume's cell moved.
+    run[0] = (run[0][0], run[0][1], {"O7": {"id": "O7", "x": 12.0, "y": -9.0},
+                                     "U9": run[0][2]["U9"]})
+    assert [d["dv_kt"] for d in T.drop_fixed(run)[0]] == [55]
+
+
+def test_the_radar_remembers_its_fixed_targets():
+    """What the run dropped is learned per spot, by volume; a spot seen in
+    two volumes drops the next couplet there on its own -- so the farm is
+    known on the first volume of the night -- and a run settled twice is
+    counted once."""
+    storm = {"id": "Q6", "x": 10.0, "y": -5.0, "spd_kt": 25.0}
+    farm = {"x": 14.9, "y": -1.3, "dv_kt": 81}
+    run = [(T0 + timedelta(minutes=12 * k), [dict(farm)], {"Q6": dict(storm)})
+           for k in range(2)]
+    mem = T.learn_fixed([], run)
+    assert len(mem) == 1 and mem[0]["n"] == 2
+    assert T.learn_fixed(mem, run) == mem
+    assert T.remembered(mem[0], now=T0 + timedelta(days=1))
+    assert not T.remembered(mem[0], now=T0 + timedelta(days=60))
+    assert not T.remembered(dict(mem[0], n=1), now=T0)
+    # A lone volume, nothing to compare against: the memory drops it.
+    lone = [(T0 + timedelta(hours=5), [dict(farm), {"x": -30.0, "y": 20.0,
+                                                    "dv_kt": 70}],
+             {"Q6": dict(storm)})]
+    assert [d["dv_kt"] for d in T.drop_fixed(lone, mem)[0]] == [70]
+    assert [d["dv_kt"] for d in T.drop_fixed(lone)[0]] == [81, 70]
 
 
 def test_a_volume_without_velocity_says_so():
