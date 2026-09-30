@@ -636,3 +636,45 @@ def test_the_zone_and_the_arrivals_start_at_the_circulation():
     assert ns.zone_towns(cell, lat0, lon0, towns) == []
     assert [e["name"] for e in ns.zone_towns(cell, lat0, lon0, towns,
                                              origin=(ox, oy))] == ["T"]
+
+
+def test_a_debris_signature_leads_the_table_and_the_cell_carries_it():
+    body = {"cells": [{"id": "A1", "x": 10.0, "y": 10.0, "dbz": 55},
+                      {"id": "B2", "x": -30.0, "y": 5.0, "dbz": 60,
+                       "tvs": True}],
+            "lat": 35.0, "lon": -101.0}
+    dets = [{"kind": "tvs", "x": -29.0, "y": 6.0, "dv_kt": 90,
+             "tds": False, "tds_cc": None},
+            {"kind": "rot", "x": 11.0, "y": 9.0, "dv_kt": 48,
+             "tds": True, "tds_cc": 0.61}]
+    ns.attach_rotation(body, dets)
+    a1 = body["cells"][0]
+    assert a1["rot"]["tds"] and a1["rot"]["tds_cc"] == 0.61
+    assert body["rot"][0]["storm_id"] == "A1"          # debris first
+    assert ns.fb_tds(a1) and ns.fb_tvs(a1)
+    assert ns._tvs_cell(a1) == ("TDS FB", 4.0)
+    assert ns._tvs_cell(body["cells"][1]) == ("TVS", 3.0)
+    assert ns.circulation_text(a1, "fb") == "FrostByte's TDS"
+    assert [r[0] for r in ns.table_rows(body)] == ["A1", "B2"]
+
+
+def test_the_picked_cells_trend_runs_through_the_volumes_it_was_in():
+    def vol(minute, cells):
+        return {"valid": f"2026-09-30T02:{minute:02d}:00+00:00",
+                "cells": cells}
+    now = vol(30, [{"id": "U9", "dbz": 58, "dbz_hgt_kft": 10.4, "top_kft": 22,
+                    "rot": {"dv_kt": 54, "tds": True}}])
+    history = [vol(24, [{"id": "U9", "dbz": 62, "dbz_hgt_kft": 12.0,
+                         "top_kft": 25}]),
+               vol(18, [{"id": "Q6", "dbz": 50}]),           # U9 not tracked
+               vol(12, [{"id": "U9", "dbz": 64, "dbz_hgt_kft": 18.5,
+                         "top_kft": 40, "posh": 70,
+                         "rot": {"dv_kt": 58}}])]
+    rows = ns.cell_trend("U9", now, history)
+    assert [r["min"] for r in rows] == [-18.0, -6.0, 0.0]
+    assert [r["dbz"] for r in rows] == [64, 62, 58]
+    assert [r["dv"] for r in rows] == [58, None, 54]
+    assert [r["posh"] for r in rows] == [70, None, None]
+    assert rows[-1]["tds"] and not rows[0]["tds"]
+    assert ns.cell_trend("ZZ", now, history) == []
+    assert ns.cell_trend("U9", None, history) == []

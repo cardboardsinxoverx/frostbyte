@@ -17700,7 +17700,9 @@ class NexradSiteViewer(QWidget):
             note = "no storm-tracking volume goes with this scan"
         elif body is None and not note:
             note = "loading the radar's storm attributes…"
-        self._storm_panel.set_volume(body, note if body is None else "")
+        self._storm_panel.set_volume(
+            body, note if body is None else "",
+            history=self.storm_history_at(cur[0]) if cur else ())
 
     # ---- the loop --------------------------------------------------------
     # Pausing, stepping and scrubbing all PARK the reader on a scan: from

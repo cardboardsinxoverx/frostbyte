@@ -1648,9 +1648,10 @@ def _id_spot(c, here, size_pt=8.0):
 TVS_ICON_R = 9.0
 
 
-def _tvs_icon(p, c, etvs=False, fb=False, r=TVS_ICON_R):
+def _tvs_icon(p, c, etvs=False, fb=False, r=TVS_ICON_R, tds=False):
     """The TVS triangle, point down: filled red, hollow for an ETVS; the
-    radar's cased black, FrostByte's (nexrad_tvs) rimmed white."""
+    radar's cased black, FrostByte's (nexrad_tvs) rimmed white. With
+    debris (`tds`, a tornado on the ground) a black ball sits in it."""
     tri = _tri(c, r, down=True)
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.setPen(_pen(QColor("#ffffff") if fb else QColor(0, 0, 0), 3.2))
@@ -1658,6 +1659,10 @@ def _tvs_icon(p, c, etvs=False, fb=False, r=TVS_ICON_R):
     p.setPen(_pen(QColor(STORM_TVS), 1.6))
     p.setBrush(Qt.BrushStyle.NoBrush if etvs else QBrush(QColor(STORM_TVS)))
     p.drawPath(tri)
+    if tds:
+        p.setPen(_pen(QColor("#ffffff"), 0.8))
+        p.setBrush(QBrush(QColor(0, 0, 0)))
+        p.drawEllipse(QPointF(c.x(), c.y() - 0.1 * r), 0.36 * r, 0.36 * r)
     p.setBrush(Qt.BrushStyle.NoBrush)
 
 
@@ -1815,8 +1820,9 @@ def paint_storms(p, layer, pl):
     for t in layer["tvs"]:
         _tvs_icon(p, at(t["x"], t["y"]), etvs=t.get("etvs"))
     for d in layer.get("rot") or ():
-        if d.get("kind", "tvs") == "tvs":
-            _tvs_icon(p, at(d["x"], d["y"]), etvs=d.get("etvs"), fb=True)
+        if d.get("kind", "tvs") == "tvs" or d.get("tds"):
+            _tvs_icon(p, at(d["x"], d["y"]), etvs=d.get("etvs"), fb=True,
+                      tds=bool(d.get("tds")))
         else:
             _rot_icon(p, at(d["x"], d["y"]))
     for c in layer["cells"]:
@@ -1872,13 +1878,19 @@ def storm_tip(c):
     rot = c.get("rot")
     if rot:
         import nexrad_storms as ns
-        kind = (("ETVS" if rot.get("etvs") else "TVS") if ns.fb_tvs(c)
+        kind = ("TDS" if rot.get("tds")
+                else ("ETVS" if rot.get("etvs") else "TVS") if ns.fb_tvs(c)
                 else "rotation")
         bits[0] += f" · <span style='color:#ff5a5a'>{kind}</span> (FrostByte)"
         bits.append(f"FrostByte {kind}: ΔV {rot.get('dv_kt')} kt, "
                     f"{rot.get('low_dv_kt')} kt at its base · "
                     f"{rot.get('tilts')} tilts, "
                     f"{rot.get('base_kft')}–{rot.get('top_kft')} kft ARL")
+        if rot.get("tds"):
+            bits.append("debris lofted in the couplet"
+                        + (f" (CC {rot['tds_cc']:.2f})"
+                           if rot.get("tds_cc") is not None else "")
+                        + ": a tornado on the ground")
     bits.append(f"max {row['dBZ max']} dBZ at {row['Hgt kft']} kft · "
                 f"top {row['Top kft']} kft")
     if row["Meso"] != "—":

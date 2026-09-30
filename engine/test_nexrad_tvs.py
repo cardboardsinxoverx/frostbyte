@@ -84,18 +84,34 @@ PLAN = [[0.5, "S"], [0.5, "D"], [0.9, "S"], [0.9, "D"], [1.3, "B"],
         [1.8, "B"], [2.4, "B"]]
 
 
-class _Volume:
-    """A volume that hands back synthetic cuts by (el_num, moment)."""
+def _hole(field, value, center=VORTEX, r_km=0.8, el=0.5):
+    """`field` with `value` inside `r_km` of `center` (km east/north)."""
+    gx, gy = _grid(el)
+    out = np.array(field, np.float32)
+    out[np.hypot(gx - center[0], gy - center[1]) <= r_km] = value
+    return out
 
-    def __init__(self, vmax_by_tilt, cc=0.98, center=VORTEX):
+
+class _Volume:
+    """A volume that hands back synthetic cuts by (el_num, moment). `hole`
+    (cc, dbz) makes a debris core at the vortex on every surveillance cut:
+    CC and REF set to those inside 0.8 km."""
+
+    def __init__(self, vmax_by_tilt, cc=0.98, center=VORTEX, hole=None,
+                 zdr=None):
         self.idx = {"plan": PLAN, "cuts": {}}
         self.cuts = {}
         for el_num, (angle, kind) in enumerate(PLAN, start=1):
             if kind in ("S", "B"):
-                self.cuts[(el_num, "REF")] = _sweep("REF", angle,
-                                                    _field(50.0), el_num)
-                self.cuts[(el_num, "RHO")] = _sweep("RHO", angle,
-                                                    _field(cc), el_num)
+                ref, rho = _field(50.0), _field(cc)
+                if hole:
+                    rho = _hole(rho, hole[0], center, el=angle)
+                    ref = _hole(ref, hole[1], center, el=angle)
+                self.cuts[(el_num, "REF")] = _sweep("REF", angle, ref, el_num)
+                self.cuts[(el_num, "RHO")] = _sweep("RHO", angle, rho, el_num)
+                if zdr is not None:
+                    self.cuts[(el_num, "ZDR")] = _sweep(
+                        "ZDR", angle, _field(zdr), el_num)
             if kind in ("D", "B"):
                 vmax = vmax_by_tilt.get(angle, 0.0)
                 self.cuts[(el_num, "VEL")] = _sweep(
@@ -267,3 +283,39 @@ def test_a_volume_without_velocity_says_so():
             return None, self.idx
     assert T.detect(Empty({}), [CELL]) is None
     assert T.detect(_Volume({0.5: 26.0}), []) == []
+
+
+def test_debris_in_the_couplet_is_a_tornado_on_the_ground():
+    """A CC hole (0.6) in 50 dBZ echo on the couplet is a TDS; the same
+    hole with the echo gone is not (no debris without a storm to loft
+    it); a hole off the couplet is nobody's; high ZDR there says the low
+    CC is not debris; and a TDS goes first among the volume's
+    detections, before a stronger plain couplet."""
+    deep = {0.5: 26.0, 0.9: 24.0, 1.3: 22.0}
+    plain = T.detect(_Volume(deep), [CELL])
+    assert plain and not plain[0]["tds"] and plain[0]["tds_cc"] is None
+    got = T.detect(_Volume(deep, hole=(0.6, 50.0)), [CELL])
+    assert got and got[0]["tds"] and got[0]["tds_cc"] == 0.6
+    assert got[0]["kind"] == "tvs"
+    # Weak echo in the hole: not a debris ball.
+    assert not T.detect(_Volume(deep, hole=(0.6, 25.0)), [CELL])[0]["tds"]
+    # The hole 6 km from the couplet: not on it.
+    far = _Volume(deep, hole=(0.6, 50.0))
+    for k in list(far.cuts):
+        if k[1] in ("RHO", "REF"):
+            angle = PLAN[k[0] - 1][0]
+            base = _field(50.0 if k[1] == "REF" else 0.98)
+            far.cuts[k] = _sweep(k[1], angle, _hole(
+                base, 0.6 if k[1] == "RHO" else 50.0,
+                (VORTEX[0] + 6.0, VORTEX[1]), el=angle), k[0])
+    assert not T.detect(far, [CELL])[0]["tds"]
+    # Big ZDR through the hole: melting hail or biology, not debris.
+    assert not T.detect(_Volume(deep, hole=(0.6, 50.0), zdr=3.5),
+                        [CELL])[0]["tds"]
+    assert T.detect(_Volume(deep, hole=(0.6, 50.0), zdr=0.3),
+                    [CELL])[0]["tds"]
+    # A 45 kt couplet with debris is a tornado; drop_fixed and the
+    # storms lane rank it first.
+    weak = T.detect(_Volume({0.5: 14.0, 0.9: 13.0, 1.3: 13.0},
+                            hole=(0.6, 50.0)), [CELL])
+    assert weak and weak[0]["kind"] == "rot" and weak[0]["tds"]

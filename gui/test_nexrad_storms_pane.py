@@ -524,3 +524,72 @@ def test_the_pane_paints_a_frames_storms_from_a_sprite(vol, frame):
         assert nv.storm_sprites()[0] == 1
     finally:
         nv.STORM_SPRITE_BUDGET = old
+
+
+def test_a_debris_signature_wears_a_black_ball_and_says_so(vol, frame):
+    body = json.loads(json.dumps(vol))
+    k2 = next(c for c in body["cells"] if c["id"] == "K2")
+    body["rot"] = [{"kind": "rot", "x": k2["x"] + 6.0, "y": k2["y"],
+                    "dv_kt": 48, "low_dv_kt": 48, "tilts": 3,
+                    "base_kft": 0.9, "top_kft": 2.1, "etvs": False,
+                    "tds": True, "tds_cc": 0.58, "storm_id": "K2"}]
+    k2["rot"] = {k: body["rot"][0][k] for k in ("kind", "dv_kt", "low_dv_kt",
+                                                "tilts", "base_kft",
+                                                "top_kft", "etvs", "tds",
+                                                "tds_cc")}
+    layer = nv.storm_layer(body, frame, 1200)
+    only = dict(layer, cells=[], mesos=[], tvs=[], zones=[], trails={})
+    img = _painted(only)
+    cx, cy = 600 + (k2["x"] + 6.0) / 0.5, 600 - k2["y"] / 0.5
+    # Red triangle around, black ball in the middle.
+    mid = QColor(img.pixel(int(cx), int(cy) - 1))
+    assert mid.red() < 40 and mid.green() < 40 and mid.blue() < 40, mid.name()
+    rim = QColor(img.pixel(int(cx) - 6, int(cy) - 3))
+    assert rim.red() > 180 and rim.green() < 90, rim.name()
+    assert "TDS" in nv.storm_tip(k2) and "tornado on the ground" in \
+        nv.storm_tip(k2)
+    p = StormPanel()
+    _kept.append(p)
+    p.set_volume(body)
+    import html
+    text = html.unescape(p.arrivals_html("K2", saved=[]))
+    assert "FrostByte TDS" in text and "debris lofted" in text \
+        and "CC 0.58" in text
+    assert "timed from FrostByte's TDS" in text
+
+
+def test_the_panel_draws_the_picked_cells_trends(vol):
+    """A pick with two or more volumes behind it gets sparklines: the
+    lanes with values, the latest value written out; no pick, no strip."""
+    from fb_nexrad_storms_gui import CellTrends
+    p = StormPanel()
+    _kept.append(p)
+    p.resize(360, 600)
+    p.show()
+    older = json.loads(json.dumps(vol))
+    older["valid"] = "2022-05-03T00:46:00+00:00"
+    for c in older["cells"]:
+        if c["id"] == "K2":
+            c["dbz"] = c["dbz"] - 8
+            c["top_kft"] = (c.get("top_kft") or 30) - 5
+    p.set_volume(vol, history=[older])
+    assert p.trends.isHidden()
+    p.select("K2")
+    assert not p.trends.isHidden()
+    assert "dbz" in p.trends.lanes() and "hgt" in p.trends.lanes()
+    img = QImage(p.trends.width(), p.trends.height(),
+                 QImage.Format.Format_RGB32)
+    img.fill(QColor("#000000"))
+    p.trends.render(img)
+    inked = sum(1 for x in range(0, img.width(), 5)
+                for y in range(0, img.height(), 3)
+                if QColor(img.pixel(x, y)).name() not in ("#000000",
+                                                          "#05080b"))
+    assert inked > 40
+    # The same volume with no history: nothing to trend.
+    p.set_volume(older, history=[])
+    p.select("K2")
+    assert p.trends.isHidden()
+    t = CellTrends()
+    t.set_trend("X", [])
+    assert t.isHidden()

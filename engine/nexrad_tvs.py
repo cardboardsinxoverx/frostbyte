@@ -54,6 +54,13 @@ which on super-resolution data are all noise or nothing:
      volumes, and against the radar's memory of its fixed targets: a spot
      that dropped couplets in FIXED_MIN_VOLS volumes within FIXED_DAYS
      drops the next at once, before the run can say so (learn_fixed).
+  7. DEBRIS. A tornadic debris signature (TDS) on the couplet: within
+     TDS_KM of it on the lowest cut or the one above, at least TDS_GATES
+     gates with CC at or under TDS_CC inside echo of TDS_DBZ or more (and
+     ZDR under TDS_ZDR where the cut has ZDR) -- lofted debris, which
+     scatters like nothing rain does. A couplet with one is a tornado on
+     the ground whatever its delta-V (Ryzhkov et al. 2005; the WDTD's
+     CC < 0.8 / Z > 30-45 dBZ collocated with rotation).
 
 Only the lowest MAX_TILTS velocity cuts up to MAX_TILT_DEG are read -- the
 front of the volume, ~8-10 MB, the same file the Level II velocity pane
@@ -107,6 +114,11 @@ BASE_KM = 0.6                 # a base this low (ARL) is not elevated
 MIN_TILTS = 2
 DEEP_TILTS = 3                # this many cuts is deep, whatever the km
 ROT_DV_MS = 20.6              # a deep couplet this strong is ROTATION (40 kt)
+TDS_CC = 0.82                 # debris: CC at or under this ...
+TDS_DBZ = 35.0                # ... inside echo at least this ...
+TDS_ZDR = 2.0                 # ... with ZDR under this where there is ZDR
+TDS_GATES = 5                 # this many such gates within TDS_KM
+TDS_KM = 1.0                  # of the couplet, on its lowest two cuts
 STILL_KM = 1.5                # a couplet this near ...
 STILL_MIN = 10.0              # ... one this many minutes away is fixed clutter
 STILL_KT = 10.0               # (only where its storm moves this fast)
@@ -214,21 +226,48 @@ def precip_at(cc, row, gate):
                 or np.percentile(blk, 75) >= 0.85)
 
 
-def features(dv, ref=None, cc=None, cells=()):
+def debris_at(cc, ref, row, gate, zdr=None, gate_km=0.25, az_spacing=0.5,
+              rng_km=None):
+    """The debris signature around (row, gate): (found, lowest CC) --
+    TDS_GATES gates within TDS_KM with CC <= TDS_CC in REF >= TDS_DBZ
+    (and ZDR < TDS_ZDR where `zdr` is given). `cc` and `ref` are on the
+    velocity grid (_on_grid). (False, None) without CC or REF there."""
+    if cc is None or ref is None:
+        return False, None
+    g = max(1, int(round(TDS_KM / float(gate_km))))
+    r = rng_km if rng_km else max(1.0, gate * float(gate_km))
+    n = max(1, int(round(math.degrees(TDS_KM / r) / float(az_spacing))))
+    rows = np.arange(row - n, row + n + 1) % cc.shape[0]
+    g0, g1 = max(0, gate - g), gate + g + 1
+    c = cc[rows, g0:g1]
+    z = ref[rows, g0:g1]
+    hit = np.isfinite(c) & np.isfinite(z) & (c <= TDS_CC) & (z >= TDS_DBZ)
+    if zdr is not None:
+        d = zdr[rows, g0:g1]
+        hit &= ~np.isfinite(d) | (d < TDS_ZDR)
+    if int(hit.sum()) < TDS_GATES:
+        return False, None
+    return True, float(np.nanmin(np.where(hit, c, np.nan)))
+
+
+def features(dv, ref=None, cc=None, cells=(), zdr=None):
     """The 2D features of one dealiased velocity sweep `dv` (a Sweep in
-    m/s): [{x, y, az, rng_km, h_km, dv_ms}], strongest first. `ref` and
-    `cc` are the same angle's REF and RHO sweeps (None: not screened on
-    them), `cells` the volume's NST cells (x, y km)."""
+    m/s): [{x, y, az, rng_km, h_km, dv_ms, cc_ok, tds, tds_cc}], strongest
+    first. `ref`, `cc` and `zdr` are the same angle's REF, RHO and ZDR
+    sweeps (None: not screened on them), `cells` the volume's NST cells
+    (x, y km)."""
     import nexrad_l2_analysis as A
     from scipy import ndimage
     if not cells:
         return []
     v = _despeckle(dv.values().astype(np.float32), float(dv.nyquist_ms))
     ok = _near_cells(dv, cells)
-    if ref is not None:
-        echo = _on_grid(ref, dv) >= REF_MIN_DBZ
+    refg = _on_grid(ref, dv) if ref is not None else None
+    if refg is not None:
+        echo = refg >= REF_MIN_DBZ
         ok &= echo | np.roll(echo, -1, axis=0)
     ccg = _on_grid(cc, dv) if cc is not None else None
+    zdrg = _on_grid(zdr, dv) if zdr is not None else None
     rng = A._gate_km(dv)
     delta = couplet_dv(v, dv.az_spacing, rng)
     delta[~ok] = np.nan
@@ -256,11 +295,15 @@ def features(dv, ref=None, cc=None, cells=()):
         r_slant = float(rng[gate])
         r = r_slant * ce
         h = float(A.beam_height_m(r_slant * 1000.0, el)) / 1000.0
+        tds, tds_cc = debris_at(ccg, refg, row, gate, zdrg,
+                                gate_km=float(dv.gate_km),
+                                az_spacing=float(dv.az_spacing), rng_km=r)
         out.append({"x": r * math.sin(math.radians(a)),
                     "y": r * math.cos(math.radians(a)),
                     "az": a, "rng_km": r, "h_km": h,
                     "dv_ms": float(blk[rr, gg]),
-                    "cc_ok": ccg is None or precip_at(ccg, row, gate)})
+                    "cc_ok": ccg is None or precip_at(ccg, row, gate),
+                    "tds": bool(tds), "tds_cc": tds_cc})
     out.sort(key=lambda f: -f["dv_ms"])
     return out
 
@@ -324,13 +367,19 @@ def classify(chain, n_tilts=None):
     else:
         return None
     elevated = kind == "tvs" and t_base > 0 and base["h_km"] > BASE_KM
+    # Debris on the lowest two cuts of the chain: a tornado on the ground.
+    low = [f for _t, f in chain[:2] if f.get("tds")]
+    tds_cc = min((f["tds_cc"] for f in low if f.get("tds_cc") is not None),
+                 default=None)
     return {"kind": kind, "x": round(base["x"], 2), "y": round(base["y"], 2),
             "az": round(base["az"], 1), "rng_km": round(base["rng_km"], 1),
             "dv_kt": int(round(dv_max * MS_TO_KT)),
             "low_dv_kt": int(round(base["dv_ms"] * MS_TO_KT)),
             "base_kft": round(base["h_km"] * KM_TO_KFT, 1),
             "top_kft": round(top["h_km"] * KM_TO_KFT, 1),
-            "tilts": len(chain), "etvs": bool(elevated), "src": "fb"}
+            "tilts": len(chain), "etvs": bool(elevated), "src": "fb",
+            "tds": bool(low),
+            "tds_cc": round(tds_cc, 2) if tds_cc is not None else None}
 
 
 def detect(volume, cells, session=None):
@@ -353,20 +402,23 @@ def detect(volume, cells, session=None):
         if sw is None:
             break                    # a live volume not there yet
         side = {}
-        for mom in ("REF", "RHO"):
+        for mom in ("REF", "RHO", "ZDR"):
             c = nexrad_l2.choose_cut(idx, mom, angle)
             side[mom] = volume.read_cut(c, mom, idx) if c is not None \
                 else None
         with A.warnings_off():
             dv = A.dealias(sw)
-        per_tilt.append(features(dv, side["REF"], side["RHO"], cells))
+        per_tilt.append(features(dv, side["REF"], side["RHO"], cells,
+                                 zdr=side["ZDR"]))
     if not per_tilt:
         return None
     dets = [d for d in (classify(c, len(per_tilt))
                         for c in associate(per_tilt)) if d]
     # Two chains on one vortex (a feature split on its lowest cut): keep
-    # the strongest within ASSOC_KM, a TVS before a rotation.
-    dets.sort(key=lambda d: (d["kind"] != "tvs", -d["dv_kt"]))
+    # the strongest within ASSOC_KM, debris first, then a TVS before a
+    # rotation.
+    dets.sort(key=lambda d: (not d.get("tds"), d["kind"] != "tvs",
+                             -d["dv_kt"]))
     kept = []
     for d in dets:
         if all(math.hypot(d["x"] - k["x"], d["y"] - k["y"]) > ASSOC_KM

@@ -508,18 +508,28 @@ def cell_row(c):
 
 
 def fb_tvs(cell):
-    """FrostByte's TVS on a cell (nexrad_tvs), not its rotation tier."""
+    """FrostByte's TVS on a cell (nexrad_tvs), not its rotation tier -- a
+    couplet with debris (TDS) counts whatever its delta-V."""
     rot = cell.get("rot") or {}
-    return rot.get("kind", "tvs") == "tvs" and bool(rot)
+    return bool(rot) and (rot.get("kind", "tvs") == "tvs"
+                          or bool(rot.get("tds")))
+
+
+def fb_tds(cell):
+    """FrostByte's debris signature on a cell: a tornado on the ground."""
+    return bool((cell.get("rot") or {}).get("tds"))
 
 
 def _tvs_cell(c):
-    """The TVS column: the radar's ("TVS"), FrostByte's ("TVS FB", "ETVS
-    FB"), FrostByte's rotation tier ("rot FB"), or blank. Sorts radar,
-    FrostByte TVS, rotation, nothing."""
+    """The TVS column: FrostByte's debris signature ("TDS FB"), the
+    radar's TVS ("TVS"), FrostByte's ("TVS FB", "ETVS FB"), FrostByte's
+    rotation tier ("rot FB"), or blank. Sorts debris, radar, FrostByte
+    TVS, rotation, nothing."""
+    rot = c.get("rot")
+    if rot and rot.get("tds"):
+        return "TDS FB", 4.0
     if c.get("tvs"):
         return "TVS", 3.0
-    rot = c.get("rot")
     if rot and fb_tvs(c):
         return ("ETVS FB" if rot.get("etvs") else "TVS FB"), 2.0
     if rot:
@@ -527,14 +537,61 @@ def _tvs_cell(c):
     return "", 0.0
 
 
+def threat(c):
+    """A cell's place in the table, worst first: its TVS column's rank
+    (debris, the radar's TVS, FrostByte's, rotation), then mesocyclone
+    rank, then severe-hail probability, then dBZ."""
+    return (_tvs_cell(c)[1], c.get("meso_rank") or 0,
+            c.get("posh") or 0, c.get("dbz") or 0)
+
+
 def table_rows(body):
-    """The volume's cells as display rows, most threatening first: TVS,
-    then mesocyclone rank, then severe-hail probability, then dBZ."""
-    def threat(c):
-        return (bool(c.get("tvs")), c.get("meso_rank") or 0,
-                c.get("posh") or 0, c.get("dbz") or 0)
+    """The volume's cells as display rows, most threatening first
+    (threat)."""
     cells = sorted(body.get("cells") or (), key=threat, reverse=True)
     return [[t for t, _k in cell_row(c)] for c in cells]
+
+
+# --------------------------------------------------------------------------
+# The picked cell over the last hour
+# --------------------------------------------------------------------------
+TREND_KEYS = ("dbz", "hgt", "top", "posh", "meso", "dv")
+
+
+def cell_trend(cell_id, body, history=()):
+    """`cell_id` through `history` (the volumes before `body`, newest
+    first, fb_nexrad_view.TRAIL_MIN back) and `body`: [{valid, min (how
+    long before body, <= 0), dbz, hgt, top, posh, meso, dv}] oldest
+    first, None where a volume did not have the value; a volume without
+    the cell is skipped. GR2Analyst's cell trends, off what the lane has
+    already kept."""
+    if not body or not cell_id:
+        return []
+    try:
+        t0 = datetime.fromisoformat(str(body.get("valid")))
+    except (TypeError, ValueError):
+        return []
+    out = []
+    for b in list(history or ()) + [body]:
+        if not b:
+            continue
+        c = next((c for c in b.get("cells") or () if c.get("id") == cell_id),
+                 None)
+        if c is None:
+            continue
+        try:
+            t = datetime.fromisoformat(str(b.get("valid")))
+        except (TypeError, ValueError):
+            continue
+        rot = c.get("rot") or {}
+        out.append({"valid": b.get("valid"),
+                    "min": round((t - t0).total_seconds() / 60.0, 1),
+                    "dbz": c.get("dbz"), "hgt": c.get("dbz_hgt_kft"),
+                    "top": c.get("top_kft"), "posh": c.get("posh"),
+                    "meso": c.get("meso_rank"), "dv": rot.get("dv_kt"),
+                    "tds": bool(rot.get("tds"))})
+    out.sort(key=lambda r: r["min"])
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -566,10 +623,13 @@ def circulation(cell, body):
 
 
 def circulation_text(cell, src):
-    """'FrostByte's TVS', 'FrostByte's rotation', "the radar's TVS", 'its
-    mesocyclone (MDA)' -- what a zone or an arrival is timed from."""
+    """'FrostByte's TDS', 'FrostByte's TVS', 'FrostByte's rotation', "the
+    radar's TVS", 'its mesocyclone (MDA)' -- what a zone or an arrival is
+    timed from."""
     if src == "fb":
-        return "FrostByte's TVS" if fb_tvs(cell) else "FrostByte's rotation"
+        return ("FrostByte's TDS" if fb_tds(cell)
+                else "FrostByte's TVS" if fb_tvs(cell)
+                else "FrostByte's rotation")
     if src == "ntv":
         return "the radar's TVS"
     if src == "mda":
@@ -810,7 +870,8 @@ def attach_rotation(body, dets):
         c.pop("rot", None)
     lat, lon = body.get("lat"), body.get("lon")
     out = []
-    for d in sorted(dets or (), key=lambda d: (d.get("kind") != "tvs",
+    for d in sorted(dets or (), key=lambda d: (not d.get("tds"),
+                                               d.get("kind") != "tvs",
                                                -d.get("dv_kt", 0))):
         d = dict(d)
         c = nexrad_tvs.nearest_cell(d, cells)
@@ -821,7 +882,7 @@ def attach_rotation(body, dets):
         if c is not None and "rot" not in c:
             c["rot"] = {k: d.get(k) for k in ("kind", "dv_kt", "low_dv_kt",
                                               "tilts", "base_kft", "top_kft",
-                                              "etvs")}
+                                              "etvs", "tds", "tds_cc")}
         out.append(d)
     body["rot"] = out
     return body

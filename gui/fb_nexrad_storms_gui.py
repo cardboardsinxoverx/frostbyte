@@ -124,6 +124,9 @@ class StormPanel(QWidget):
         self.table.horizontalHeader().sectionClicked.connect(self._reader_sort)
         self.table.itemSelectionChanged.connect(self._picked)
         v.addWidget(self.table, 3)
+        self._history = ()
+        self.trends = CellTrends()
+        v.addWidget(self.trends)
         self.arrivals = QTextBrowser()
         self.arrivals.setOpenLinks(False)
         v.addWidget(self.arrivals, 2)
@@ -136,24 +139,25 @@ class StormPanel(QWidget):
     def selected(self):
         return self._sel
 
-    def set_volume(self, body, note=""):
-        """Show volume json `body` (None: nothing for this scan). The pick
-        and the sort survive a new volume: cell IDs carry across volumes,
-        which is the point of them."""
+    def set_volume(self, body, note="", history=()):
+        """Show volume json `body` (None: nothing for this scan), with the
+        volumes before it (`history`, newest first) for the picked cell's
+        trends. The pick and the sort survive a new volume: cell IDs
+        carry across volumes, which is the point of them."""
         if body is self._body and not note:
+            if history is not self._history:
+                self._history = history
+                self._say_trends()
             return
         self._body = body
+        self._history = history
         t = self.table
         sort_col = t.horizontalHeader().sortIndicatorSection()
         sort_ord = t.horizontalHeader().sortIndicatorOrder()
         sorted_by_reader = self._reader_sorted and sort_col >= 0
         t.blockSignals(True)
         t.setSortingEnabled(False)
-        cells = sorted((body or {}).get("cells") or (),
-                       key=lambda c: (bool(c.get("tvs")) or ns.fb_tvs(c),
-                                      bool(c.get("rot")),
-                                      c.get("meso_rank") or 0,
-                                      c.get("posh") or 0, c.get("dbz") or 0),
+        cells = sorted((body or {}).get("cells") or (), key=ns.threat,
                        reverse=True)
         t.setRowCount(len(cells))
         keep = None
@@ -182,6 +186,11 @@ class StormPanel(QWidget):
         t.blockSignals(False)
         self._head.setText(self._head_text(body, note))
         self._say_arrivals()
+        self._say_trends()
+
+    def _say_trends(self):
+        self.trends.set_trend(self._sel, ns.cell_trend(
+            self._sel, self._body, self._history))
 
     def _reader_sort(self, _col):
         self._reader_sorted = True
@@ -216,6 +225,7 @@ class StormPanel(QWidget):
             if self.table.selectionModel() else []
         self._sel = self.table.item(rows[0].row(), 0).text() if rows else None
         self._say_arrivals()
+        self._say_trends()
         if self.on_select is not None:
             self.on_select(self._sel)
 
@@ -258,12 +268,18 @@ class StormPanel(QWidget):
                         if off >= 1.5 else ""))
         rot = c.get("rot")
         if rot:
-            kind = ("ETVS" if rot.get("etvs") else "TVS") if ns.fb_tvs(c) \
-                else "rotation"
+            kind = ("TDS" if rot.get("tds")
+                    else ("ETVS" if rot.get("etvs") else "TVS")
+                    if ns.fb_tvs(c) else "rotation")
             head += (f"<br><span style='color:#ff5a5a'>FrostByte {kind}"
                      f"</span>: ΔV {rot.get('dv_kt')} kt, "
                      f"{rot.get('low_dv_kt')} kt at its base, "
                      f"{rot.get('tilts')} tilts")
+            if rot.get("tds"):
+                head += (" — <b>debris lofted</b> in the couplet"
+                         + (f" (CC {rot['tds_cc']:.2f})"
+                            if rot.get("tds_cc") is not None else "")
+                         + ": a tornado on the ground")
         rows = [head]
         saved = ns.saved_places() if saved is None else saved
         if saved:
@@ -314,6 +330,7 @@ KEY_ROWS = (
     ("rot", "Rotation (FrostByte, off Level II): 40 kt+, 3 tilts deep"),
     ("tvs", "TVS (the radar's); hollow = elevated (ETVS)"),
     ("tvs_fb", "TVS (FrostByte, off Level II velocity)"),
+    ("tds", "TDS (FrostByte): debris in the couplet, tornado on the ground"),
     ("trail", "Where its TVS has been this past hour"),
     ("hail", "Hail: filled = severe likely (POSH 50%+), hollow = any"),
     ("pick", "The picked cell (click it, or its row in the table)"),
@@ -383,6 +400,8 @@ def draw_key_symbol(p, kind, c):
         nv._tvs_icon(p, c, r=7.0)
     elif kind == "tvs_fb":
         nv._tvs_icon(p, c, fb=True, r=7.0)
+    elif kind == "tds":
+        nv._tvs_icon(p, c, fb=True, r=7.0, tds=True)
     elif kind == "trail":
         p.setPen(_key_pen("#000000dc", 3.6))
         p.drawLine(QPointF(x - 11, y), QPointF(x + 11, y))
@@ -489,5 +508,113 @@ class StormKey(QWidget):
             p.setPen(_key_pen("#e6f7ff", 1.0))
             p.drawText(QRectF(46, y, self.W - 52, self.ROW),
                        int(Qt.AlignmentFlag.AlignVCenter), text)
+            y += self.ROW
+        p.end()
+
+
+# --------------------------------------------------------------------------
+# The picked cell's trends: GR2Analyst's cell-trends window, off the volume
+# jsons the lane already keeps (nexrad_storms.cell_trend). One sparkline a
+# row over the last hour: max dBZ, its height, echo top, FrostByte's
+# delta-V (and a hail probability where the feed has one). Intensifying or
+# collapsing at a glance (Evan, 2026-09-30).
+# --------------------------------------------------------------------------
+TREND_ROWS = (
+    ("dbz", "dBZ", "#ffffff", "{:.0f}"),
+    ("hgt", "dBZ hgt", "#7fd4ff", "{:.1f} kft"),
+    ("top", "top", "#35d04a", "{:.0f} kft"),
+    ("dv", "ΔV", "#ff5a5a", "{:.0f} kt"),
+    ("posh", "POSH", "#ffd400", "{:.0f}%"),
+)
+
+
+class CellTrends(QWidget):
+    """Sparklines for the picked cell (set_trend). Hidden without a pick
+    or with fewer than two volumes of it."""
+
+    ROW = 18
+    LABEL_W = 52
+    VALUE_W = 56
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._id = None
+        self._rows = []
+        self._lanes = []
+        self.setToolTip("The picked cell over the last hour, one volume a "
+                        "point: max reflectivity, its height, echo top, "
+                        "FrostByte's couplet strength, hail probability. "
+                        "Rising left to right is intensifying.")
+        self.hide()
+
+    def set_trend(self, cell_id, rows):
+        self._id = cell_id
+        self._rows = list(rows or ())
+        self._lanes = [r for r in TREND_ROWS
+                       if sum(1 for p in self._rows
+                              if p.get(r[0]) is not None) >= 2]
+        show = bool(cell_id) and len(self._rows) >= 2 and bool(self._lanes)
+        self.setFixedHeight(16 + self.ROW * len(self._lanes) + 4 if show
+                            else 0)
+        self.setVisible(show)
+        self.update()
+
+    def lanes(self):
+        return [r[0] for r in self._lanes]
+
+    def paintEvent(self, _ev):                              # noqa: N802
+        if not self._lanes:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.fillRect(self.rect(), QColor("#05080b"))
+        f = QFont()
+        f.setPixelSize(11)
+        p.setFont(f)
+        span = max(1.0, -min(r["min"] for r in self._rows))
+        p.setPen(QPen(QColor("#00BFFF")))
+        p.drawText(QRectF(4, 0, self.width() - 8, 16),
+                   int(Qt.AlignmentFlag.AlignVCenter),
+                   f"Cell {self._id} — last {span:.0f} min, "
+                   f"{len(self._rows)} volumes")
+        x0 = self.LABEL_W
+        x1 = self.width() - self.VALUE_W - 4
+        y = 16
+        for key, label, color, fmt in self._lanes:
+            pts = [(r["min"], float(r[key])) for r in self._rows
+                   if r.get(key) is not None]
+            vals = [v for _m, v in pts]
+            lo, hi = min(vals), max(vals)
+            if hi - lo < 1e-6:
+                lo, hi = lo - 1.0, hi + 1.0
+            top, bot = y + 3, y + self.ROW - 3
+            path = None
+            for m, v in pts:
+                px = x0 + (x1 - x0) * (1.0 + m / span)
+                py = bot - (bot - top) * (v - lo) / (hi - lo)
+                q = QPointF(px, py)
+                if path is None:
+                    path = QPainterPath(q)
+                else:
+                    path.lineTo(q)
+            p.setPen(QPen(QColor("#1e2833"), 1.0))
+            p.drawLine(QPointF(x0, bot + 0.5), QPointF(x1, bot + 0.5))
+            pen = QPen(QColor(color), 1.4)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+            for m, v in pts:
+                px = x0 + (x1 - x0) * (1.0 + m / span)
+                py = bot - (bot - top) * (v - lo) / (hi - lo)
+                p.drawEllipse(QPointF(px, py), 1.6, 1.6)
+            p.setPen(QPen(QColor("#9fb3c0")))
+            p.drawText(QRectF(4, y, self.LABEL_W - 6, self.ROW),
+                       int(Qt.AlignmentFlag.AlignVCenter
+                           | Qt.AlignmentFlag.AlignRight), label)
+            p.setPen(QPen(QColor(color)))
+            p.drawText(QRectF(x1 + 4, y, self.VALUE_W, self.ROW),
+                       int(Qt.AlignmentFlag.AlignVCenter),
+                       fmt.format(vals[-1]))
             y += self.ROW
         p.end()
