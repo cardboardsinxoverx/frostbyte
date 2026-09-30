@@ -160,6 +160,15 @@ def _snap(v, dpr):
     return math.floor(v * dpr + 0.5) / dpr
 
 
+def _sig(entries):
+    """What a run of overlay items IS, as a digest (None for none)."""
+    if not entries:
+        return None
+    body = json.dumps([obj[1] if isinstance(obj, tuple) else obj
+                       for _z, _k, obj in entries], separators=(",", ":"))
+    return hashlib.sha1(body.encode()).hexdigest()
+
+
 class SpriteCache:
     """Labels drawn once and stamped: a loop shows the same city names and
     chips on every frame, and a label is the same picture wherever it
@@ -175,7 +184,28 @@ class SpriteCache:
         # placed for it: both are the same for every frame of a loop under
         # the same warnings, so a playing loop draws neither again.
         self.layers = {}
+        self.warn_layers = {}
         self.towns = {}
+        # Each warning polygon drawn once per view and stamped (_stamp_poly):
+        # a TO.W lives through a dozen scans of a loop, and cased rims are
+        # the dear part of a paint (~25 ms for twenty at full view).
+        self.polys = {}
+        self.poly_bytes = 0
+        self._psig = {}
+
+    POLY_BYTES = 160 * 1024 * 1024
+
+    def poly_sig(self, it):
+        """A polygon item's digest, kept while the item lives."""
+        hit = self._psig.get(id(it))
+        if hit is not None and hit[0] is it:
+            return hit[1]
+        if len(self._psig) > 20000:
+            self._psig.clear()
+        sig = hashlib.sha1(json.dumps(it, separators=(",", ":"),
+                                      sort_keys=True).encode()).hexdigest()
+        self._psig[id(it)] = (it, sig)
+        return sig
 
     def get(self, item, dpr):
         key = (item.get("text"), item.get("pt"), tuple(item.get("color") or ()),
@@ -383,12 +413,23 @@ class Overlay:
         while n < len(items) and items[n][0] < TOWN_Z:
             n += 1
         self.vec_n = n
-        self.vec_sig = None
-        if n:
-            body = json.dumps([obj[1] if isinstance(obj, tuple) else obj
-                               for _z, _k, obj in items[:n]],
-                              separators=(",", ":"))
-            self.vec_sig = hashlib.sha1(body.encode()).hexdigest()
+        self.vec_sig = _sig(items[:n])
+        # THE WARNINGS ARE NOT THE MAP. Since 2026-09-29 every scan wears
+        # its own moment's warnings, so the ground of a loop changes a dozen
+        # times a lap (13 states in 24 KAMA frames), and a layer keyed by
+        # all of it missed on nearly every frame: the whole map stroked
+        # again each step, and the loop could not go faster than that (Evan:
+        # the FPS "doesn't change fps"). The ground layer is now what never
+        # changes -- the map, the range rings and their labels -- and the
+        # polygons (with anything drawn over them under the towns: the
+        # radar's mark) are the WARN layer: drawn straight onto the pane
+        # while they are few, and cached by their own signature when a zone
+        # product makes them many.
+        first_poly = next((i for i in range(n) if items[i][1] == "poly"), n)
+        self.vec_static = [e for e in items[:first_poly]]
+        self.vec_warn = [e for e in items[first_poly:n]]
+        self.static_sig = _sig(self.vec_static)
+        self.warn_sig = _sig(self.vec_warn)
         self.pins = list(spec.get("pins") or ())
         # Where the ground is (radar_nexrad._frame_geo): what the pane's
         # live GLM flashes are placed by. None on a frame drawn before it.
@@ -593,24 +634,22 @@ def _stroke_map(q, bm, tr, w, h, zoom=1.0):
                 q.drawPath(tr.map(path))
 
 
-def _paint_ground(p, ov, tr, w, h, cache, zoom=1.0, moving=False):
-    """The map's line work and the overlay's items under the towns
-    (ov.vec_n of them), drawn once per view into an image the loop reuses:
-    every frame over the same window under the same warnings is the same
-    picture. Returns how many items it drew."""
-    bm, n = ov.basemap, ov.vec_n
-    if bm is None and not n:
-        return 0
-    dpr = p.device().devicePixelRatioF() or 1.0
-    s, ox, oy = tr.m11(), tr.dx(), tr.dy()
-    key = ((id(bm), ov.vec_sig), int(round(w)), int(round(h)), round(s, 7),
-           round(ox, 2), round(oy, 2), round(dpr, 3))
-    img = cache.layers.get(key)
+# More polygons than this and the warn layer is cached, not drawn each paint
+# (a coastal storm's zone warnings at KDIX were ~3000 polygons).
+WARN_DIRECT_MAX = 120
+LAYER_KEEP = 6
+
+
+def _layer(p, layers, key, w, h, dpr, draw, moving):
+    """One cached layer of the pane: `layers[key]` drawn by `draw(q)` into
+    an image the loop reuses, stamped onto `p`. Mid-glide or mid-drag, a
+    missing one is the last layer drawn for the same thing and pane moved
+    to where the map is now -- a frame or two of soft lines while the view
+    travels, drawn sharp when it stops."""
+    img = layers.get(key)
+    s, ox, oy = key[3], key[4], key[5]
     if img is None and moving:
-        # Mid-glide or mid-drag: the last layer drawn for this ground and
-        # pane, moved to where the map is now. A frame or two of slightly
-        # soft lines while the view travels; drawn sharp when it stops.
-        last = next((k for k in reversed(list(cache.layers))
+        last = next((k for k in reversed(list(layers))
                      if k[0] == key[0] and k[1:3] == key[1:3]
                      and k[6] == key[6]), None)
         if last is not None:
@@ -619,9 +658,9 @@ def _paint_ground(p, ov, tr, w, h, cache, zoom=1.0, moving=False):
             p.save()
             p.setTransform(QTransform(k, 0.0, 0.0, k, ox - k * lox,
                                       oy - k * loy), True)
-            p.drawImage(QRectF(0.0, 0.0, w, h), cache.layers[last])
+            p.drawImage(QRectF(0.0, 0.0, w, h), layers[last])
             p.restore()
-            return n
+            return
     if img is None:
         img = QImage(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))),
                      QImage.Format.Format_ARGB32_Premultiplied)
@@ -629,14 +668,85 @@ def _paint_ground(p, ov, tr, w, h, cache, zoom=1.0, moving=False):
         img.fill(Qt.GlobalColor.transparent)
         q = QPainter(img)
         q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        draw(q)
+        q.end()
+        if len(layers) >= LAYER_KEEP:
+            layers.pop(next(iter(layers)))
+        layers[key] = img
+    p.drawImage(QRectF(0.0, 0.0, w, h), img)
+
+
+def _stamp_poly(p, obj, tr, view, w, h, dpr, cache):
+    """One warning polygon: drawn once for this view into an image just
+    its (visible) size, at whole pixels, and stamped every paint after."""
+    path, it = obj
+    key = (cache.poly_sig(it),) + view
+    hit = cache.polys.get(key)
+    if hit is None:
+        sp = tr.map(path)
+        widths = [float(it.get("lw") or 1.0)] + [
+            float(cw) for cw, _c in it.get("casing") or ()]
+        pad = max(widths) / 2.0 + 2.0
+        r = sp.controlPointRect().adjusted(-pad, -pad, pad, pad).intersected(
+            QRectF(-60.0, -60.0, w + 120.0, h + 120.0)).toAlignedRect()
+        img = None
+        if r.width() > 0 and r.height() > 0:
+            img = QImage(max(1, int(math.ceil(r.width() * dpr))),
+                         max(1, int(math.ceil(r.height() * dpr))),
+                         QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(Qt.GlobalColor.transparent)
+            q = QPainter(img)
+            q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            q.translate(-r.x(), -r.y())
+            _paint_poly(q, sp, it)
+            q.end()
+            cache.poly_bytes += img.sizeInBytes()
+            while cache.polys and cache.poly_bytes > cache.POLY_BYTES:
+                _at, old = cache.polys.pop(next(iter(cache.polys)))
+                if old is not None:
+                    cache.poly_bytes -= old.sizeInBytes()
+        hit = cache.polys[key] = (QPointF(r.x(), r.y()), img)
+    if hit[1] is not None:
+        p.drawImage(hit[0], hit[1])
+
+
+def _paint_ground(p, ov, tr, w, h, cache, zoom=1.0, moving=False):
+    """The map's line work and the overlay's items under the towns
+    (ov.vec_n of them). The map and the range rings -- the same on every
+    frame over one window -- are drawn once per view into an image the loop
+    reuses; the warnings over them (Overlay.vec_warn) are drawn onto the
+    pane each paint, or from a cache of their own when there are many.
+    Returns how many items it drew."""
+    bm, n = ov.basemap, ov.vec_n
+    if bm is None and not n:
+        return 0
+    dpr = p.device().devicePixelRatioF() or 1.0
+    s, ox, oy = tr.m11(), tr.dx(), tr.dy()
+    view = (int(round(w)), int(round(h)), round(s, 7), round(ox, 2),
+            round(oy, 2), round(dpr, 3))
+
+    def ground(q):
         if bm is not None:
             _stroke_map(q, bm, tr, w, h, zoom)
-        _paint_items(q, ov, tr, w, h, cache, zoom, stop=n)
-        q.end()
-        if len(cache.layers) >= 6:
-            cache.layers.pop(next(iter(cache.layers)))
-        cache.layers[key] = img
-    p.drawImage(QRectF(0.0, 0.0, w, h), img)
+        _paint_items(q, ov, tr, w, h, cache, zoom, items=ov.vec_static)
+    _layer(p, cache.layers, ((id(bm), ov.static_sig),) + view, w, h, dpr,
+           ground, moving)
+    warn = ov.vec_warn
+    if warn:
+        if sum(1 for _z, k, _o in warn if k == "poly") <= WARN_DIRECT_MAX:
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            for e in warn:
+                if e[1] == "poly" and not moving:
+                    _stamp_poly(p, e[2], tr, view, w, h, dpr, cache)
+                else:
+                    _paint_items(p, ov, tr, w, h, cache, zoom, items=[e])
+            p.restore()
+        else:
+            _layer(p, cache.warn_layers, (ov.warn_sig,) + view, w, h, dpr,
+                   lambda q: _paint_items(q, ov, tr, w, h, cache, zoom,
+                                          items=warn), moving)
     return n
 
 
@@ -780,11 +890,12 @@ def _paint_towns(p, ov, tr, w, h, zoom, sprites, moving=False):
 
 
 def _paint_items(p, ov, tr, w, h, sprites, zoom=1.0, moving=False, start=0,
-                 stop=None):
+                 stop=None, items=None):
     """The overlay's ground-tied pieces, through `tr` (frame px -> pane):
-    items[start:stop] (the ones before `start` are in the ground layer)."""
+    items[start:stop] (the ones before `start` are in the ground layer), or
+    the run `items` given."""
     view = QRectF(-60.0, -60.0, w + 120.0, h + 120.0)
-    for _z, kind, obj in ov.items[start:stop]:
+    for _z, kind, obj in (ov.items[start:stop] if items is None else items):
         if kind == "towns":
             _paint_towns(p, ov, tr, w, h, zoom, sprites, moving)
             continue

@@ -16007,11 +16007,12 @@ def _nexrad_view():
     return fb_nexrad_view
 
 
-def _nexrad_frame_pixmap(path, floor):
-    """A panel frame as a pixmap, with the reader's threshold applied when
+def _nexrad_frame_image(path, floor):
+    """A panel frame as an image, with the reader's threshold applied when
     there is one: a pixel swap against the frame's own layers
     (nexrad_tools.apply_floor), ~50 ms, no render. A frame without layers
-    shows as it is."""
+    shows as it is. Safe off the GUI thread (_NexradDecode): an image, not a
+    pixmap, and the decode lets go of the GIL."""
     if floor is not None:
         try:
             import nexrad_tools
@@ -16022,8 +16023,66 @@ def _nexrad_frame_pixmap(path, floor):
             h, w = arr.shape[:2]
             img = QImage(arr.tobytes(), w, h, 3 * w,
                          QImage.Format.Format_RGB888)
-            return QPixmap.fromImage(img.copy())
-    return QPixmap(path)
+            return img.copy()
+    return QImage(path)
+
+
+def _nexrad_frame_pixmap(path, floor):
+    """_nexrad_frame_image, as the pixmap the pane shows."""
+    return QPixmap.fromImage(_nexrad_frame_image(path, floor))
+
+
+class _NexradDecode:
+    """The frames a playing loop is about to show, decoded ahead on two
+    worker threads, so a step on the GUI thread only turns a finished image
+    into a pixmap (~6 ms) instead of decoding a 2400 x 1600 PNG (~25 ms,
+    ~50 with a threshold) -- per pane, every step of a loop deeper than the
+    decoded-frame cache (Evan, 2026-09-30: the FPS "doesn't change fps";
+    a 48-scan dual loop spent ~36 ms a step here). One per pane."""
+
+    _pool = None
+    AHEAD = 2
+
+    def __init__(self):
+        self._jobs = {}                   # (path, floor) -> Future
+
+    @classmethod
+    def _executor(cls):
+        if cls._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            cls._pool = ThreadPoolExecutor(max_workers=2,
+                                           thread_name_prefix="nexrad-decode")
+        return cls._pool
+
+    def want(self, keys):
+        """Decode these (path, floor) keys ahead; forget any others."""
+        keys = [k for k in keys if k[0]]
+        for k in list(self._jobs):
+            if k not in keys:
+                self._jobs.pop(k).cancel()
+        for k in keys:
+            if k not in self._jobs:
+                self._jobs[k] = self._executor().submit(
+                    _nexrad_frame_image, *k)
+
+    def pixmap(self, path, floor):
+        """The frame as a pixmap: from its decode ahead when there is one
+        (waiting out the rest of it), else decoded here."""
+        job = self._jobs.pop((path, floor), None)
+        img = None
+        if job is not None:
+            try:
+                img = job.result()
+            except Exception:                            # noqa: BLE001
+                img = None
+        if img is None:
+            img = _nexrad_frame_image(path, floor)
+        return QPixmap.fromImage(img)
+
+    def clear(self):
+        for job in self._jobs.values():
+            job.cancel()
+        self._jobs.clear()
 
 
 def _nexrad_floor_of(owner, code):
@@ -16067,6 +16126,7 @@ class _NexradLinkedPane:
         self.sig = None               # what this pane holds (launcher's key)
         self.frames = []              # [(valid_iso, path)] oldest -> newest
         self.pix = {}
+        self.decode = _NexradDecode()
         self.depth = 0
         self.proc = None
         self.buf = ""
@@ -16216,7 +16276,7 @@ class _NexradLinkedPane:
             return
         pm = self.pix.get(path)
         if pm is None:
-            pm = _nexrad_frame_pixmap(path, self.floor)
+            pm = self.decode.pixmap(path, self.floor)
             if len(self.pix) >= self._PIX_CACHE_MAX:
                 self.pix.pop(next(iter(self.pix)))
             self.pix[path] = pm
@@ -16394,6 +16454,7 @@ class NexradSiteViewer(QWidget):
         self.on_tick = None            # launcher hook: newer scans onto the loop
         self._frames = []              # [(valid_iso, path)] oldest -> newest
         self._pix = {}                 # path -> QPixmap, capped
+        self._decode = _NexradDecode()  # the next frames, decoded ahead
         self._idx = -1
         self._fps = 8
         self._playing = False
@@ -16899,8 +16960,10 @@ class NexradSiteViewer(QWidget):
         # screen stays (the view holds its own reference), and the rest
         # decode again as the loop reaches them.
         self._pix.clear()
+        self._decode.clear()
         for p in self._panes:
             p.pix.clear()
+            p.decode.clear()
         super().hideEvent(ev)
 
     def _tick(self):
@@ -17390,11 +17453,32 @@ class NexradSiteViewer(QWidget):
     def _pixmap(self, path):
         pm = self._pix.get(path)
         if pm is None:
-            pm = _nexrad_frame_pixmap(path, getattr(self, "_floor", None))
+            pm = self._decode.pixmap(path, getattr(self, "_floor", None))
             if len(self._pix) >= self._PIX_CACHE_MAX:
                 self._pix.pop(next(iter(self._pix)))
             self._pix[path] = pm
         return pm
+
+    def _decode_ahead(self):
+        """While the loop plays: the next frames of every pane, decoded on
+        the worker threads before their turn (_NexradDecode)."""
+        n = len(self._frames)
+        if not self._playing or n < 2:
+            return
+        nxt = [self._frames[(self._idx + k) % n]
+               for k in range(1, _NexradDecode.AHEAD + 1)]
+        floor = getattr(self, "_floor", None)
+        self._decode.want([(path, floor) for _v, path in nxt
+                           if path not in self._pix])
+        for p in self._panes[:self._pane_count - 1]:
+            if not p.shown and not p.frames:
+                continue
+            keys = []
+            for valid, _path in nxt:
+                got = p.frame_at(valid)
+                if got and got[1] not in p.pix:
+                    keys.append((got[1], p.floor))
+            p.decode.want(keys)
 
     def _show(self, idx):
         if not self._frames:
@@ -17431,6 +17515,7 @@ class NexradSiteViewer(QWidget):
             _place_pane_tag(self._img, self._img_tag)
             self._sync_panes()
         self._apply_storms()
+        self._decode_ahead()
 
     # (No resizeEvent: the view places the frame itself on every paint and
     # re-clamps its own centre, so a resize no longer costs a rescale of the

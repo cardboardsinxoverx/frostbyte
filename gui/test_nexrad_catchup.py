@@ -290,3 +290,41 @@ def test_the_fps_slider_sets_the_loop_and_a_saved_speed_moves_it():
     assert r.radar_nexrad_fps_slider.value() == 30 and v._fps == 30
     v._playing = False
     v._timer.stop()
+
+
+def test_a_playing_loop_decodes_its_next_frames_ahead(tmp_path):
+    """A 48-scan loop is deeper than the pane's decoded-frame cache, so each
+    step decoded a ~2400 x 1600 PNG on the GUI thread (~25 ms a pane): the
+    loop could not go faster than that. While it plays, the next frames are
+    decoded on worker threads and a step only turns one into a pixmap."""
+    from PyQt6.QtGui import QColor, QImage
+    paths = []
+    for k in range(4):
+        img = QImage(64, 32, QImage.Format.Format_RGB32)
+        img.fill(QColor(10 * k, 20, 30))
+        p = tmp_path / f"f{k}.png"
+        assert img.save(str(p))
+        paths.append(str(p))
+    v = G.NexradSiteViewer()
+    v.begin("KAMA · test", depth=4, code="N0B")
+    for k, p in enumerate(paths):
+        v.add_frame(f"2026-09-30T02:0{k}:00+00:00", p)
+    v.finish()
+    v._show(0)
+    assert not v._decode._jobs, "decoded ahead while nothing was playing"
+    # Frames already decoded (each is shown as it lands) are not asked for
+    # again; as the loop deepens past the cache, they are not there.
+    v._pix.clear()
+    v._playing = True
+    v._show(0)
+    assert set(k[0] for k in v._decode._jobs) == {paths[1], paths[2]}
+    job = v._decode._jobs[(paths[1], None)]
+    job.result(timeout=5)
+    v._pix.clear()
+    v._show(1)
+    assert (paths[1], None) not in v._decode._jobs, "the decoded one unused"
+    assert v._pix[paths[1]].width() == 64
+    assert set(k[0] for k in v._decode._jobs) == {paths[2], paths[3]}
+    v._playing = False
+    v.hide()
+    v._decode.clear()
