@@ -25,9 +25,10 @@ from datetime import datetime
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen
-from PyQt6.QtWidgets import (QAbstractItemView, QHeaderView, QLabel,
-                             QTableWidget, QTableWidgetItem, QTextBrowser,
-                             QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QHBoxLayout,
+                             QHeaderView, QLabel, QTableWidget,
+                             QTableWidgetItem, QTextBrowser, QVBoxLayout,
+                             QWidget)
 
 import nexrad_storms as ns
 
@@ -99,7 +100,22 @@ class StormPanel(QWidget):
         self._head.setStyleSheet("color:#00BFFF; font-family:monospace;"
                                  "font-size:11px;")
         self._head.setWordWrap(True)
-        v.addWidget(self._head)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+        top.addWidget(self._head, 1)
+        # Follow the pick: while the loop plays, the panes keep the picked
+        # cell's circulation centred at the zoom they are at.
+        self.follow = QCheckBox("Follow")
+        self.follow.setToolTip("Keep the picked cell centred as the loop "
+                               "plays (at the zoom you are at; a fitted "
+                               "pane has nothing to move)")
+        self.follow.setStyleSheet("color:#e6f7ff; font-size:11px;")
+        self.on_follow = None
+        self.follow.toggled.connect(
+            lambda on: self.on_follow(on) if self.on_follow else None)
+        top.addWidget(self.follow, 0)
+        v.addLayout(top)
         self.table = QTableWidget(0, len(ns.TABLE_COLUMNS))
         self.table.setHorizontalHeaderLabels(ns.TABLE_COLUMNS)
         for k, name in enumerate(ns.TABLE_COLUMNS):

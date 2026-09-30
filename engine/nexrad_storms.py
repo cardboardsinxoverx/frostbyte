@@ -851,6 +851,75 @@ def zone_towns(cell, radar_lat, radar_lon, towns, valid=None, limit=6,
     return inside
 
 
+THREAT_RANK = {"tds": 4, "tvs": 3, "rot": 2, "meso": 1}
+THREAT_WORDS = {"tds": "tornado debris on radar",
+                "tvs": "tornado vortex signature",
+                "rot": "deep rotation", "meso": "mesocyclone"}
+
+
+def threat_kind(cell):
+    """The worst thing a cell carries: "tds", "tvs" (the radar's or
+    FrostByte's), "rot", "meso", or None."""
+    if fb_tds(cell):
+        return "tds"
+    if cell.get("tvs") or fb_tvs(cell):
+        return "tvs"
+    if cell.get("rot"):
+        return "rot"
+    if cell.get("meso_rank") is not None:
+        return "meso"
+    return None
+
+
+def threats(body, places, horizon_min=HORIZON_MIN, start_km=ZONE_START_KM,
+            spread_deg=ZONE_SPREAD_DEG):
+    """The saved places inside a rotating cell's timing zone: [{place,
+    cell, kind, eta_min, at, miss_km}] soonest first. `places` are
+    (name, lat, lon) (saved_places()); the zone starts at the cell's
+    circulation like the drawn one. What the Location Watch alerts on
+    (location_watch.storm_alerts)."""
+    if not body or not places:
+        return []
+    lat, lon, valid = body.get("lat"), body.get("lon"), body.get("valid")
+    if lat is None or lon is None:
+        return []
+    names = [p[0] for p in places]
+    lats = [float(p[1]) for p in places]
+    lons = [float(p[2]) for p in places]
+    out = []
+    for c in body.get("cells") or ():
+        kind = threat_kind(c)
+        if kind is None or motion(c) is None:
+            continue
+        _b, kmmin = motion(c)
+        circ = circulation(c, body)
+        widest = _zone_half_km(horizon_min, kmmin, start_km, spread_deg)
+        got = arrivals(c, lat, lon, names, lats, lons,
+                       kinds=["saved"] * len(names), valid=valid,
+                       horizon_min=horizon_min, corridor_km=widest,
+                       only_hits=False, origin=circ[:2] if circ else None)
+        for e in got:
+            if e["miss_km"] > _zone_half_km(e["eta_min"], kmmin, start_km,
+                                            spread_deg):
+                continue
+            out.append({"place": e["name"], "cell": c["id"], "kind": kind,
+                        "eta_min": e["eta_min"], "at": e.get("at"),
+                        "miss_km": e["miss_km"]})
+    out.sort(key=lambda t: (t["eta_min"], -THREAT_RANK[t["kind"]]))
+    return out
+
+
+def attach_threats(body, places=None):
+    """body["threats"] = threats(body, places) (the saved places when
+    `places` is None). In place; returns body."""
+    if body is None:
+        return body
+    if places is None:
+        places = saved_places()
+    body["threats"] = threats(body, places)
+    return body
+
+
 def rotating(cell):
     """Whether a cell carries rotation worth a timing zone: a mesocyclone
     (NMD), the radar's TVS, or FrostByte's own TVS or rotation
@@ -1021,6 +1090,7 @@ def panel(icao, n):
             lists[code] = []
     slat, slon = (SITES[icao][2], SITES[icao][3]) if icao in SITES \
         else (None, None)
+    places = saved_places()
     served = []
     for fname, url in reversed(nst):
         valid = rn._parse_valid(fname)
@@ -1045,6 +1115,7 @@ def panel(icao, n):
                 lat = parts["NST"].get("lat") or slat
                 lon = parts["NST"].get("lon") or slon
                 body = volume(parts, lat, lon, icao=icao, eet=eet)
+                attach_threats(body, places)
                 tmp = out + ".part"
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(body, f)
@@ -1056,7 +1127,7 @@ def panel(icao, n):
              os.path.abspath(out))
         served.append(out)
     with contextlib.suppress(Exception):
-        rotation_pass(icao, served[:ROT_VOLUMES])
+        rotation_pass(icao, served[:ROT_VOLUMES], places=places)
     rn._prune_cache(storms_dir(icao), keep=300, suffix=".json",
                     protect=served)
     _say("STORMS_DONE", len(served))
@@ -1082,7 +1153,7 @@ def _rot_order(n):
     return first + [i for i in range(n) if i not in first]
 
 
-def rotation_pass(icao, paths):
+def rotation_pass(icao, paths, places=None):
     """FrostByte's own TVSs (nexrad_tvs) for the volume jsons at `paths`
     (newest first): each volume's candidates are found once and kept in
     its json ("rot_cand"); the fixed-target check then runs over the whole
@@ -1128,6 +1199,7 @@ def rotation_pass(icao, paths):
             before = _rot_key(b) if "rot" in b else None
             attach_rotation(b, kept[i])
             if _rot_key(b) != before:
+                attach_threats(b, places)
                 _write_volume(p, b)
                 _say("STORMS_VOLUME", b["valid"], os.path.abspath(p))
 

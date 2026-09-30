@@ -648,3 +648,51 @@ def test_the_probe_tool_reads_a_click_and_puts_its_readout_in_the_pane(frame):
     QTest.mouseClick(img, Qt.MouseButton.LeftButton,
                      pos=QPoint(img.width() // 2, img.height() // 2))
     assert len(got) == 1
+
+
+def test_srv_can_take_the_picked_cells_motion_and_the_panes_follow_it(
+        vol, frame, tmp_path):
+    """The Storm motion box's "cell": SRV's motion is the picked cell's
+    own NST motion, Bunkers until one is picked. Follow: at a zoom, the
+    pick's circulation is centred; fitted, nothing moves. The newest
+    volume goes to the alerts hook."""
+    from types import SimpleNamespace
+    import frostbyte_gui
+    v = _viewer()
+    v.show()
+    v.begin("KTLX · test", depth=6, code="N0B")
+    v.add_frames([("2022-05-03T00:52:31+00:00", frame)])
+    v.set_storms_enabled(True)
+    landed = []
+    v.on_storm_volume = landed.append
+    v.add_storm_volumes([("2022-05-03T00:52:31+00:00",
+                          _write_volume(tmp_path, vol))])
+    assert landed and landed[-1]["valid"] == vol["valid"]
+    owner = SimpleNamespace(_radar_nexrad_motion="cell", nexrad_viewer=v)
+    assert frostbyte_gui._nexrad_motion_spec(owner) == "bunkers"
+    picks = []
+    v.on_pick_changed = picks.append
+    v.storm_panel().select("K2")
+    assert picks == ["K2"]
+    assert frostbyte_gui._nexrad_motion_spec(owner) == "252/23"
+    owner._radar_nexrad_motion = "240/35"
+    assert frostbyte_gui._nexrad_motion_spec(owner) == "240/35"
+    # Follow the pick.
+    img = v._img
+    img.set_view(1.0, 0.5, 0.5)
+    v.storm_panel().follow.setChecked(True)
+    v._apply_storms()
+    assert img.view()[0] == 1.0                    # fitted: nothing to do
+    img.set_view(4.0, 0.2, 0.2)
+    v._apply_storms()
+    z, cx, cy = img.view()
+    k2 = next(c for c in vol["cells"] if c["id"] == "K2")
+    tx, ty, _src = ns.circulation(k2, vol)
+    assert z == 4.0
+    assert cx == pytest.approx((600 + tx / 0.5) / 1200.0, abs=0.02)
+    assert cy == pytest.approx((600 - ty / 0.5) / 1300.0, abs=0.02)
+    v.storm_panel().follow.setChecked(False)
+    img.set_view(4.0, 0.2, 0.2)
+    before = img.view()
+    v._apply_storms()
+    assert img.view() == before

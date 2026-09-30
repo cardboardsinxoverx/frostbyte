@@ -277,3 +277,35 @@ def test_the_parser_carries_the_id_and_what_it_updates():
     assert out[0]["message_type"] == "Alert"
     assert AL.point_alerts(None, 1) is None
     assert AL.point_alerts(95, 0) is None
+
+
+def test_a_radar_threat_to_a_saved_place_rings_once_then_on_escalation(feed):
+    """FrostByte's own detections (nexrad_storms.threats): a rotating cell
+    bound for a watched point notifies once per (radar, place, cell),
+    again when the kind escalates or twenty minutes on, never with alerts
+    off or without a watch."""
+    from datetime import datetime, timedelta, timezone
+    said = feed["told"]
+    lw.add_watch("Home", 35.2, -101.8, [])
+    t0 = datetime(2026, 9, 30, 3, 0, tzinfo=timezone.utc)
+    rot = {"place": "Home", "cell": "U9", "kind": "rot", "eta_min": 14.0,
+           "at": (t0 + timedelta(minutes=14)).isoformat(), "miss_km": 2.0}
+    assert lw.storm_alerts("KAMA", t0.isoformat(), [rot], now=t0) == [rot]
+    assert said[-1][0].startswith("FrostByte radar: deep rotation")
+    assert "in 14 min (03:14Z)" in said[-1][1] and said[-1][2] == "normal"
+    # The next volume, same cell, same place: quiet.
+    later = t0 + timedelta(minutes=6)
+    assert lw.storm_alerts("KAMA", later.isoformat(), [rot], now=later) == []
+    # Debris on it now: that rings, critical.
+    tds = dict(rot, kind="tds", eta_min=8.0)
+    assert lw.storm_alerts("KAMA", later.isoformat(), [tds], now=later) == [tds]
+    assert said[-1][2] == "critical" and "tornado debris" in said[-1][0]
+    # Twenty minutes on, still there: once more.
+    again = later + timedelta(minutes=21)
+    assert lw.storm_alerts("KAMA", again.isoformat(), [tds], now=again) == [tds]
+    # Another radar's cell at the same place is its own key.
+    assert lw.storm_alerts("KFDR", again.isoformat(), [tds], now=again) == [tds]
+    n = len(said)
+    lw.set_alert_prefs(enabled=False)
+    assert lw.storm_alerts("KAMA", again.isoformat(), [rot], now=again) == []
+    assert len(said) == n

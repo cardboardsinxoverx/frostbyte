@@ -16384,6 +16384,11 @@ def _nexrad_motion_spec(owner):
     that reads, else 'bunkers'. Module-level: the lane argv is borrowed onto
     test stand-ins that have no rail."""
     text = str(getattr(owner, "_radar_nexrad_motion", "") or "").strip()
+    if text.lower() in _MOTION_CELL_WORDS:
+        # The picked cell's own NST motion (Bunkers until one is picked,
+        # or while the pick has no track).
+        got = _nexrad_picked_motion(owner)
+        return got or "bunkers"
     if text:
         try:
             import nexrad_l2_analysis
@@ -16393,6 +16398,34 @@ def _nexrad_motion_spec(owner):
         if m is not None:
             return f"{m.dir_from:g}/{m.kt:g}"
     return "bunkers"
+
+
+_MOTION_CELL_WORDS = ("cell", "pick", "picked", "storm")
+
+
+def _nexrad_picked_motion(owner):
+    """'DIR/KT' of the cell picked in the storm table, or None."""
+    viewer = getattr(owner, "nexrad_viewer", None)
+    panel = viewer.storm_panel() if viewer is not None and hasattr(
+        viewer, "storm_panel") else None
+    if panel is None:
+        return None
+    sel = panel.selected()
+    body = panel.volume() or {}
+    if not sel:
+        return None
+    cell = next((c for c in body.get("cells") or () if c.get("id") == sel),
+                None)
+    if cell is None:
+        return None
+    try:
+        import nexrad_storms
+        mv = nexrad_storms.motion(cell)
+    except Exception:                                    # noqa: BLE001
+        mv = None
+    if mv is None:
+        return None
+    return f"{float(cell['dir_from']):g}/{float(cell['spd_kt']):g}"
 
 
 def _nexrad_xsect_moment(code):
@@ -16557,7 +16590,15 @@ class NexradSiteViewer(QWidget):
         self._storm_bodies = {}        # json path -> volume, capped
         self._storm_problem = ""
         self._storm_panel = StormPanel()
-        self._storm_panel.on_select = lambda _cid: self._apply_storms()
+        self.on_pick_changed = None    # launcher hook: the table's pick
+        self.on_follow_changed = None  # launcher hook: the Follow box
+        self.on_storm_volume = None    # launcher hook: the newest volume
+        self._storm_panel.on_select = lambda cid: (
+            self._apply_storms(),
+            self.on_pick_changed(cid) if self.on_pick_changed else None)
+        self._storm_panel.on_follow = lambda on: (
+            self._apply_storms(),
+            self.on_follow_changed(on) if self.on_follow_changed else None)
         self._storm_panel.hide()
         self._body_split = QSplitter(Qt.Orientation.Horizontal)
         self._body_split.setChildrenCollapsible(False)
@@ -17648,6 +17689,56 @@ class NexradSiteViewer(QWidget):
         del self._storm_vols[:-self._STORM_KEEP]
         self._storm_problem = ""
         self._apply_storms()
+        self._tell_storm_volume(max(new + [(v, p) for v, p in vols
+                                            if p in again],
+                                    key=lambda vp: vp[0]))
+
+    def _tell_storm_volume(self, vp):
+        """The newest volume that just landed, to the launcher's hook (the
+        alerts) -- only when it IS the newest held."""
+        if self.on_storm_volume is None or not self._storm_vols:
+            return
+        if vp[0] < self._storm_vols[-1][0]:
+            return
+        body = self._storm_body(vp[1])
+        if body:
+            self.on_storm_volume(body)
+
+    def set_follow(self, on):
+        self._storm_panel.follow.setChecked(bool(on))
+
+    def _follow_pick(self):
+        """Follow the pick: the main pane (and the linked ones) centred on
+        the picked cell's circulation at the zoom they are at."""
+        panel = self._storm_panel
+        if not (self._storms_on and panel.follow.isChecked()):
+            return
+        sel = panel.selected()
+        cur = self.current_frame()
+        img = self._img
+        if not sel or cur is None or not img.is_zoomed() \
+                or img._pix is None or img._pix.isNull():
+            return
+        body = self.storm_volume_at(cur[0])
+        if not body:
+            return
+        cell = next((c for c in body.get("cells") or ()
+                     if c.get("id") == sel), None)
+        if cell is None:
+            return
+        import nexrad_storms
+        geo = nexrad_storms.frame_geo(cur[1], img._pix.width())
+        if geo is None:
+            return
+        circ = nexrad_storms.circulation(cell, body)
+        x, y = (circ[0], circ[1]) if circ else (float(cell["x"]),
+                                                float(cell["y"]))
+        kpp, x0, y0 = geo
+        fx = (x0 + x / kpp) / float(img._pix.width())
+        fy = (y0 - y / kpp) / float(img._pix.height())
+        z = img.zoom()
+        img.set_view(z, fx, fy)
+        self._follow_view(img)
 
     def show_storm_problem(self, text):
         """Why the storms lane brought nothing (STORMS_ERROR)."""
@@ -17740,6 +17831,7 @@ class NexradSiteViewer(QWidget):
             p.img.set_storms(self._storm_layer(p.img, got))
         if not self._storms_on:
             return
+        self._follow_pick()
         body = self.storm_volume_at(cur[0]) if cur else None
         note = self._storm_problem
         if body is None and not note and cur is not None and self._storm_vols:
@@ -28655,6 +28747,11 @@ class WeatherLauncherApp(QMainWindow):
         self.nexrad_viewer.on_tool = self._nexrad_tool
         self.nexrad_viewer.on_key_hidden = lambda: self._nexrad_key_remember(
             False)
+        self.nexrad_viewer.on_pick_changed = self._on_nexrad_pick
+        self.nexrad_viewer.on_follow_changed = self._on_nexrad_follow
+        self.nexrad_viewer.on_storm_volume = self._on_storm_volume
+        self.nexrad_viewer.set_follow(
+            getattr(self, "_radar_nexrad_follow", False))
         self.nexrad_viewer.set_key_visible(
             getattr(self, "_radar_nexrad_key_on", False))
         self.nexrad_viewer.on_pane_picked = self._on_nexrad_pane_picked
@@ -30820,12 +30917,14 @@ class WeatherLauncherApp(QMainWindow):
         mrow.addWidget(mlab)
         self.radar_nexrad_motion_edit = QLineEdit()
         self.radar_nexrad_motion_edit.setPlaceholderText(
-            "Bunkers (auto) — or 240/35")
+            "Bunkers (auto) — 240/35 — or cell")
         self.radar_nexrad_motion_edit.setToolTip(
             "What SRV takes out, and what the SRV cross-section uses. Empty "
             "is the Bunkers right mover off the RAP (or GFS) column at the "
             "radar for the hour. Type DIR/KT to set one by hand, the "
-            "direction it comes FROM: 240/35 is from 240° at 35 kt.")
+            "direction it comes FROM: 240/35 is from 240° at 35 kt. Type "
+            "cell for the motion of the cell picked in the storm table "
+            "(Storms on): SRV follows the pick.")
         self.radar_nexrad_motion_edit.editingFinished.connect(
             self._on_nexrad_motion)
         mrow.addWidget(self.radar_nexrad_motion_edit, 1)
@@ -31224,7 +31323,10 @@ class WeatherLauncherApp(QMainWindow):
         text = edit.text().strip()
         if text.lower() in ("bunkers", "auto"):
             text = ""
-        if text:
+        if text.lower() in _MOTION_CELL_WORDS:
+            text = "cell"
+            edit.setText(text)
+        elif text:
             try:
                 import nexrad_l2_analysis
                 m = nexrad_l2_analysis.parse_motion(text)
@@ -31245,6 +31347,11 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(radar_nexrad_motion=text)
         except Exception:                                # noqa: BLE001
             pass
+        self._nexrad_reload_srv_panes()
+
+    def _nexrad_reload_srv_panes(self):
+        """Reload whichever panes show SRV: their frames are keyed by the
+        motion, so a new one is not replayed from the old frames."""
         prods = self._nexrad_pane_prods()
         srv = [i for i, c in enumerate(prods[:self._nexrad_pane_count()])
                if (_nexrad_l2(c) or ("",))[0] == "SRV"]
@@ -31254,6 +31361,32 @@ class WeatherLauncherApp(QMainWindow):
             self._nexrad_panel_reload(force=True)
         elif srv:
             self._nexrad_panes_reload()
+
+    def _on_nexrad_pick(self, cell_id):
+        """The storm table's pick changed: SRV panes on "cell" motion
+        follow it (the picked cell's own NST motion)."""
+        if str(getattr(self, "_radar_nexrad_motion", "") or "").lower() \
+                in _MOTION_CELL_WORDS:
+            self._nexrad_reload_srv_panes()
+
+    def _on_nexrad_follow(self, on):
+        self._radar_nexrad_follow = bool(on)
+        try:
+            self._update_config(radar_nexrad_follow=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
+
+    def _on_storm_volume(self, body):
+        """A storm volume landed (the newest): FrostByte's threats to the
+        saved places become notifications (location_watch.storm_alerts)."""
+        try:
+            import location_watch
+            location_watch.storm_alerts(body.get("icao") or "",
+                                        body.get("valid") or "",
+                                        body.get("threats") or [],
+                                        notify=True)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("storm alerts: %s", e)
 
     def _pick_nexrad_tilt(self, tilt, save=True):
         """The tilt picker: every Level II pane steps to `tilt` together,
@@ -35626,6 +35759,10 @@ class WeatherLauncherApp(QMainWindow):
         self._radar_nexrad_storms_on = bool(data.get("radar_nexrad_storms",
                                                      False))
         self._radar_nexrad_key_on = bool(data.get("radar_nexrad_key", False))
+        self._radar_nexrad_follow = bool(data.get("radar_nexrad_follow",
+                                                  False))
+        if getattr(self, "nexrad_viewer", None) is not None:
+            self.nexrad_viewer.set_follow(self._radar_nexrad_follow)
         if getattr(self, "nexrad_viewer", None) is not None:
             self.nexrad_viewer.set_key_visible(self._radar_nexrad_key_on)
         self._radar_nexrad_smooth_on = bool(data.get("radar_nexrad_smooth",

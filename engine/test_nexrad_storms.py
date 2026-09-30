@@ -678,3 +678,38 @@ def test_the_picked_cells_trend_runs_through_the_volumes_it_was_in():
     assert rows[-1]["tds"] and not rows[0]["tds"]
     assert ns.cell_trend("ZZ", now, history) == []
     assert ns.cell_trend("U9", None, history) == []
+
+
+def test_threats_are_the_saved_places_inside_a_rotating_cells_zone():
+    """A rotating cell whose timing zone (from its circulation) covers a
+    saved place is a threat to it, with the ETA; a quiet cell is none; a
+    place off the zone is none; debris outranks a TVS at equal ETA."""
+    lat0, lon0 = 35.23, -101.71
+    kmmin = 30.0 * ns.KT_TO_KMMIN
+    ux = uy = math.sqrt(0.5)
+    body = {"lat": lat0, "lon": lon0, "valid": "2026-09-30T01:22:00+00:00",
+            "cells": [dict(NE_CELL, rot={"kind": "rot", "dv_kt": 48}),
+                      {"id": "Z9", "x": -40.0, "y": -40.0, "dir_from": 225.0,
+                       "spd_kt": 30.0},
+                      {"id": "T1", "x": 12.0, "y": 22.0, "dir_from": 225.0,
+                       "spd_kt": 30.0, "rot": {"kind": "tvs", "dv_kt": 80,
+                                               "tds": True}}],
+            "rot": [{"storm_id": "Q6", "x": 12.0, "y": 22.0, "kind": "rot"}]}
+
+    def place(x, y):
+        la, lo = ns.xy_to_latlon(lat0, lon0, x, y)
+        return float(la), float(lo)
+    ahead = place(12.0 + ux * kmmin * 30, 22.0 + uy * kmmin * 30)
+    aside = place(12.0 + ux * kmmin * 30 + 30.0, 22.0 + uy * kmmin * 30)
+    got = ns.threats(body, [("Home", *ahead), ("Cabin", *aside)])
+    assert [(t["place"], t["cell"], t["kind"]) for t in got] == [
+        ("Home", "T1", "tds"), ("Home", "Q6", "rot")]
+    assert got[0]["eta_min"] == pytest.approx(30, abs=1.5)
+    assert datetime.fromisoformat(got[0]["at"]).strftime("%H:%MZ") == "01:52Z"
+    assert ns.threats(body, []) == []
+    assert ns.threats({"cells": body["cells"]}, [("Home", *ahead)]) == []
+    ns.attach_threats(body, [("Home", *ahead)])
+    assert [t["cell"] for t in body["threats"]] == ["T1", "Q6"]
+    assert ns.threat_kind({"meso_rank": 3}) == "meso"
+    assert ns.threat_kind({"tvs": True}) == "tvs"
+    assert ns.threat_kind({"dbz": 60}) is None
