@@ -332,12 +332,12 @@ def test_the_pane_keeps_its_own_clock_only_while_it_is_on_screen():
     v = frostbyte_gui.NexradSiteViewer()
     ticks = []
     v.on_tick = lambda: ticks.append(1)
-    assert v._AUTO_REFRESH_S == 300.0 and v._STALE_S == 300.0
+    assert v._AUTO_REFRESH_S == 120.0 and v._STALE_S == 300.0
     assert not v._auto_timer.isActive()
     v.show()
     try:
         assert v._auto_timer.isActive()
-        assert v._auto_timer.interval() == 300_000
+        assert v._auto_timer.interval() == 120_000
         v._tick()
         assert ticks == [1]
         v.hide()

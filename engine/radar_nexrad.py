@@ -744,7 +744,7 @@ class L2Job:
     when the frame is drawn -- in the lane's fork workers too -- from records
     already on disk (panel() fetched them first), one moment of one cut."""
 
-    def __init__(self, volume, moment, tilt, motion=None):
+    def __init__(self, volume, moment, tilt, motion=None, el=None):
         self.volume = volume
         self.moment = moment
         # None for a column product (ET, VIL, ...), made off the whole volume.
@@ -752,9 +752,14 @@ class L2Job:
         # SRV's storm motion (nexrad_l2_analysis.Motion), resolved once per
         # lane so every frame of a loop takes out the same one.
         self.motion = motion
+        # The cut itself, when the tilt comes round more than once in the
+        # volume (SAILS): None reads the first (choose_cut's).
+        self.el = el
 
     def __repr__(self):
         t = "vol" if self.tilt is None else f"{self.tilt:g}"
+        if self.el is not None:
+            t += f" cut {self.el}"
         return f"L2Job({os.path.basename(self.volume.path)}, {self.moment}, {t})"
 
     def decoded(self):
@@ -763,7 +768,10 @@ class L2Job:
             import nexrad_l2_analysis
             sw, why = nexrad_l2_analysis.product_sweep(
                 self.volume, self.moment, self.tilt, motion=self.motion,
-                when=self.volume.ref.valid if self.volume.ref else None)
+                when=self.volume.ref.valid if self.volume.ref else None,
+                el=self.el)
+        elif self.el is not None:
+            sw = self.volume.read_cut(self.el, self.moment)
         else:
             sw = self.volume.read_sweep(self.moment, self.tilt)
         if sw is None:
@@ -2460,10 +2468,18 @@ def _l2_motion(icao, spec, when):
 def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
               threshold=None, aspect=1.0, pane_h=None, overlay=False,
               vector_map=False, jobs=1, motion=None, smooth=False):
-    """panel() for a Level II code (L2VEL@0.5): the last N volumes off the
-    AWS buckets, each fetched from its front only as far as the cut that
-    holds the moment at that tilt, and drawn by the same render_ppi, cache
-    slots, overlay and threshold layers as a Level III loop.
+    """panel() for a Level II code (L2VEL@0.5): the last N passes of the
+    tilt off the AWS buckets, each volume fetched from its front only as
+    far as its last cut that holds the moment at that tilt, and drawn by
+    the same render_ppi, cache slots, overlay and threshold layers as a
+    Level III loop.
+
+    A volume gives a frame for EVERY pass of the tilt (nexrad_l2.tilt_cuts):
+    with SAILS the radar comes back down to 0.5 mid-volume, Level III sends
+    each pass as its own N0B, and a loop that drew only the first ran at
+    half their pace (Evan, 2026-09-30: velocity "only updates every 2
+    reflectivity updates"). N frames is N passes, so SAILS halves the
+    volumes fetched; the first pass keeps the volume's old cache slot.
 
     A frame's time is its cut's own start, not the volume's: a 19.5 deg
     cut comes four minutes after the volume's 0.5, and the linked panes
@@ -2502,21 +2518,76 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
     else:
         motion = None
 
-    todo, served = [], []
+    base = l2_base(moment)
+    stamp0 = '%Y%m%d_%H%M%S'
+
+    def cuts_of(idx):
+        """The cuts a volume gives frames for: every pass of the tilt
+        (nexrad_l2.tilt_cuts -- SAILS goes back to 0.5 mid-volume), or the
+        whole volume (None) for a column product."""
+        return [None] if column else nexrad_l2.tilt_cuts(idx, base, tilt)
+
+    def frame_out(ref, el, first):
+        # The first pass keeps the slot a volume's one frame always had,
+        # so a loop drawn before SAILS passes were is still replayed.
+        stamp = ref.valid.strftime(stamp0)
+        if not first:
+            stamp += f"_c{el}"
+        return panel_frame_path(icao, code, ref.valid, bool(wwa),
+                                view_km=view_km, threshold=threshold,
+                                aspect=aspect, pane_h=pane_h, overlay=overlay,
+                                vector_map=vector_map, stamp=stamp,
+                                motion=motion, smooth=smooth)
+
+    def cut_time(idx, el, ref):
+        c = idx.get("cuts", {}).get(str(el)) if el is not None else None
+        if c and c.get("t0"):
+            return datetime.fromtimestamp(c["t0"] / 1000.0, tz=timezone.utc)
+        return ref.valid
+
+    # A loop of n frames is n passes of the tilt, as a Level III loop is n
+    # products: with SAILS that is half as many volumes. How many passes a
+    # volume makes is read off the newest one already on disk.
+    def per_volume(refs):
+        for ref in reversed(refs):
+            idx = nexrad_l2.Volume(ref).index()
+            if idx.get("plan"):
+                return max(1, len(cuts_of(idx)))
+        return 1
+
+    def trim(refs, k):
+        """The newest volumes that hold n passes at k a volume, and one
+        more: the one the radar is scanning may have made only its first."""
+        if k <= 1:
+            return refs
+        need = -(-n // k) + 1
+        return refs[-need:]
+
+    vols = trim(vols, per_volume(vols))
+
+    todo, served, known = [], [], []
     for ref in vols:
         vol = nexrad_l2.Volume(ref)
-        out = panel_frame_path(icao, code, ref.valid, bool(wwa),
-                               view_km=view_km, threshold=threshold,
-                               aspect=aspect, pane_h=pane_h, overlay=overlay,
-                               vector_map=vector_map,
-                               stamp=ref.valid.strftime('%Y%m%d_%H%M%S'),
-                               motion=motion, smooth=smooth)
-        if os.path.exists(out) and os.path.getsize(out) > 0:
-            valid = _l2_cut_time(vol, moment, tilt) or ref.valid
-            _say("PANEL_FRAME", valid.isoformat(), os.path.abspath(out))
-            served.append(out)
-        else:
-            todo.append((ref, vol, out))
+        idx = vol.index()
+        if not (idx.get("plan") or idx.get("complete")):
+            todo.append((ref, vol))
+            continue
+        els = cuts_of(idx)
+        if not els:
+            todo.append((ref, vol))
+            continue
+        missing = False
+        for k, el in enumerate(els):
+            out = frame_out(ref, el, k == 0)
+            if os.path.exists(out) and os.path.getsize(out) > 0:
+                valid = cut_time(idx, el, ref)
+                _say("PANEL_FRAME", valid.isoformat(), os.path.abspath(out))
+                served.append(out)
+                known.append(valid)
+            else:
+                missing = True
+        if missing:
+            todo.append((ref, vol))
 
     wwa_job = None
     no_cut = []
@@ -2524,48 +2595,75 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
     n_ready = 0
 
     def get(item):
-        ref, vol, _out = item
+        """A volume fetched through its last pass of the tilt (as far as
+        the radar has got, for the one it is scanning): [(valid, el, drawn
+        already)] of the passes complete, and its index."""
+        ref, vol = item
         if column:
             # Every tilt of the volume: whole, or nothing yet.
             idx = vol.fetch()
             if not idx.get("complete"):
-                return None, None
-            return ref.valid, idx
-        el, idx = vol.ensure_cut(l2_base(moment), tilt)
+                return [], None
+            return [(ref.valid, None, False)], idx
+        el, idx = vol.ensure_cut(base, tilt)
         if el is None:
             return None, idx
-        c = idx["cuts"].get(str(el))
-        if not c or not (c["end"] or idx.get("complete")):
-            return None, None              # live: the radar is not there yet
-        return datetime.fromtimestamp(c["t0"] / 1000.0, tz=timezone.utc), idx
+        els = cuts_of(idx)
+        last = els[-1]
+        if not nexrad_l2.cut_done(idx, last):
+            idx = vol.fetch(stop=lambda i: nexrad_l2.cut_done(i, last))
+        got = []
+        for k, e in enumerate(els):
+            c = idx["cuts"].get(str(e))
+            if not c or not (c["end"] or idx.get("complete")):
+                continue                   # live: the radar is not there yet
+            out = frame_out(ref, e, k == 0)
+            got.append((cut_time(idx, e, ref), e,
+                        os.path.exists(out) and os.path.getsize(out) > 0))
+        return got, idx
 
     def collect(pairs):
         """(item, future-or-result) -> ready tuples, newest last."""
         nonlocal wwa_job
         got = []
-        for (ref, vol, out), res in pairs:
+        for (ref, vol), res in pairs:
             try:
-                valid, idx = res.result() if hasattr(res, "result") else res
+                cuts, idx = res.result() if hasattr(res, "result") else res
             except Exception as e:                       # noqa: BLE001
                 log.warning("Level II fetch %s failed: %s", ref.key, e)
                 failed.append(e)
                 continue
-            if valid is None:
+            if cuts is None:
                 if idx is not None:
                     no_cut.append(idx)
                 continue
-            got.append((valid, L2Job(vol, moment, tilt, motion), out))
-            if wwa_job is None and wwa and _HAVE_WWA:
+            for valid, el, drawn in cuts:
+                first = el is None or el == (cuts_of(idx) or [el])[0]
+                out = frame_out(ref, el, first)
+                if drawn:
+                    if out not in served:
+                        # Its index was gone (pruned), its frame was not.
+                        _say("PANEL_FRAME", valid.isoformat(),
+                             os.path.abspath(out))
+                        served.append(out)
+                        known.append(valid)
+                    continue
+                got.append((valid, L2Job(vol, moment, tilt, motion, el=el),
+                            out))
+            if got and wwa_job is None and wwa and _HAVE_WWA:
                 wwa_job = _start_wwa_fetch(
-                    icao, min(ref.valid for ref, _v, _o in todo))
+                    icao, min(r.valid for r, _v in todo))
         return sorted(got, key=lambda r: r[0])
 
     def draw(ready, wwa_alerts, jobs):
+        # The live edge is the newest frame the loop will hold, drawn now
+        # or replayed.
+        live = max(known + [v for v, _j, _o in ready], default=None)
         with _loop_caches():
             return _panel_render(icao, code, ready, view_km, wwa, wwa_alerts,
                                  counties, threshold, aspect, pane_h, overlay,
                                  vector_map, jobs=jobs, smooth=smooth,
-                                 live_from=vols[-1].valid)
+                                 live_from=live)
 
     if todo:
         _say("PANEL_NOTE", f"fetching {len(todo)} Level II volumes"
@@ -2582,6 +2680,12 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
             except Exception as e:                       # noqa: BLE001
                 res = e
             first = collect([(item, _Done(res))])
+            if not isinstance(res, Exception) and res[1] is not None \
+                    and res[1].get("plan"):
+                # Now the plan is known: only as many volumes as n passes.
+                k = max(1, len(cuts_of(res[1])))
+                keep = {r.key for r in trim(vols, k)}
+                rest = [it for it in rest if it[0].key in keep]
         ex = ThreadPoolExecutor(max_workers=min(6, max(1, len(rest))))
         futs = [(item, ex.submit(get, item)) for item in rest]
         wwa_alerts = None
@@ -2593,6 +2697,7 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
                 got = draw(first, wwa_alerts, 1)
                 served += got
                 n_ready += len(first)
+                known.extend(v for v, _j, _o in first)
             ready = collect(futs)
         finally:
             ex.shutdown(wait=True)

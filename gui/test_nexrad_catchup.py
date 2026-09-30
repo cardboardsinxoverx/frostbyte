@@ -210,3 +210,45 @@ def test_newest_scan_reads_the_catalog(monkeypatch):
     assert nexrad_tools.newest_scan("KVWX", "N0B", now=now) is None
     monkeypatch.setattr(requests, "get", lambda url, **_kw: _R(200, "<catalog/>"))
     assert nexrad_tools.newest_scan("KVWX", "N0B", now=now) is None
+
+
+def test_a_level_ii_volume_still_being_scanned_is_looked_at_again():
+    """The Level II listing names volumes, not cuts: a SAILS pass of the
+    volume the radar is on never shows as a newer scan, so a Level II loop
+    caught up only once a volume -- velocity every other N0B (Evan,
+    2026-09-30). While that volume is young and the loop's newest frame is
+    a pass old, the catch-up looks; a Level III loop, a fresh frame, or an
+    old volume does not."""
+    now = datetime.now(timezone.utc)
+    vol = now.replace(microsecond=0) - G.timedelta(minutes=4)
+    first_pass = vol + G.timedelta(seconds=20)
+
+    def owner(code):
+        o = _Owner(code=code, n=24)
+        o._nexrad_panel_reload()
+        o.nexrad_viewer.add_frame(first_pass.isoformat(), "/nowhere/p1.png")
+        o.nexrad_viewer.finish()
+        o._nexrad_proc = None
+        o.listed = vol                           # no newer volume listed
+        return o
+    o = owner("L2VEL@0.5")
+    before = len(o.spawned)
+    o._nexrad_panel_refresh()
+    assert len(o.spawned) == before + 1, "the SAILS pass was never looked for"
+    n0b = owner("N0B")
+    before = len(n0b.spawned)
+    n0b._nexrad_panel_refresh()
+    assert len(n0b.spawned) == before
+    assert not G._l2_pass_may_be_due("L2VEL@0.5", vol,
+                                     now - G.timedelta(seconds=30), now=now)
+    assert not G._l2_pass_may_be_due("L2VEL@0.5", vol - G.timedelta(
+        minutes=10), first_pass - G.timedelta(minutes=10), now=now)
+
+
+def test_the_pane_ticks_every_two_minutes():
+    """SAILS makes a 0.5 pass every ~2.5 minutes; a five-minute clock put
+    two N0B passes on the loop at once and a velocity pane a volume behind.
+    The stale mark (and the storms lane on it) stays at five."""
+    v = G.NexradSiteViewer()
+    assert v._AUTO_REFRESH_S == 120.0 and v._auto_timer.interval() == 120_000
+    assert v._STALE_S == 300.0

@@ -1017,12 +1017,15 @@ def column_sweep(cols, product):
 # The products as the pane asks for them.
 # --------------------------------------------------------------------------
 def product_sweep(volume, name, tilt=None, motion=None, env=None,
-                  when=None):
-    """The Sweep for any analysis product: DV or SRV at `tilt`, a column
-    product off the whole volume. (None, why) when there is nothing to draw,
-    else (sweep, "")."""
+                  when=None, el=None):
+    """The Sweep for any analysis product: DV or SRV at `tilt` (or off cut
+    `el`, a SAILS pass of it), a column product off the whole volume.
+    (None, why) when there is nothing to draw, else (sweep, "")."""
     if name in ("DV", "SRV"):
-        el, idx = volume.ensure_cut("VEL", tilt)
+        if el is None:
+            el, idx = volume.ensure_cut("VEL", tilt)
+        else:
+            idx = volume.index()
         sw = volume.read_cut(el, "VEL", idx) if el is not None else None
         if sw is None:
             return None, ""

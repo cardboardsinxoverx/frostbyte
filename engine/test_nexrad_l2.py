@@ -543,3 +543,115 @@ def test_the_rail_offers_every_moment_and_tilt_the_engine_knows():
     assert got["NEXRAD_L2_TILTS"] == L.TILTS
     for m, fam in got["_NEXRAD_L2_FAMILY"].items():
         assert rn.L2_PRODUCTS[m][2] == fam, m
+
+
+# --- 5. SAILS: every pass of the tilt is a frame (Evan, 2026-09-30) --------
+SAILS_PLAN = [[0.48, "S"], [0.48, "D"], [0.88, "S"], [0.88, "D"],
+              [1.27, "S"], [1.27, "D"], [1.8, "B"], [2.4, "B"], [3.1, "B"],
+              [0.48, "S"], [0.48, "D"], [4.0, "B"]]
+
+
+def test_tilt_cuts_are_every_pass_of_the_tilt():
+    """Velocity at 0.5 in a SAILS volume is two cuts, and three more with
+    MESO-SAILS; reflectivity is the surveillance half of each; a tilt the
+    radar makes once is one."""
+    idx = {"plan": SAILS_PLAN, "cuts": {}}
+    assert L.tilt_cuts(idx, "VEL", 0.5) == [2, 11]
+    assert L.tilt_cuts(idx, "REF", 0.5) == [1, 10]
+    assert L.tilt_cuts(idx, "VEL", 0.9) == [4]
+    assert L.tilt_cuts(idx, "VEL", 25.0) == []
+    meso = {"plan": SAILS_PLAN[:6] + [[0.48, "S"], [0.48, "D"]]
+            + SAILS_PLAN[6:9] + [[0.48, "S"], [0.48, "D"]], "cuts": {}}
+    assert L.tilt_cuts(meso, "VEL", 0.5) == [2, 8, 13]
+    # A cut already read that turned out not to carry the moment is left out.
+    seen = {"plan": SAILS_PLAN, "cuts": {"11": {"a": 0.48, "m": ["REF"],
+                                                "end": True}}}
+    assert L.tilt_cuts(seen, "VEL", 0.5) == [2]
+
+
+def test_every_sails_pass_is_a_frame_and_a_live_one_comes_next_time(
+        monkeypatch, tmp_path, capsys):
+    """Level III sends each 0.5 pass as its own N0B; a Level II loop that
+    drew one frame a volume ran at half their pace. Now: a frame a pass,
+    the first pass keeping the volume's old cache slot, a pass the radar
+    has not made yet drawn by the next catch-up, and a loop of n frames
+    fetching only the volumes that hold n passes."""
+    import radar_nexrad as rn
+    from datetime import timedelta
+    refs = [L.VolRef("KAMA", f"KAMA20260930_01{m:02d}00",
+                     VALID.replace(hour=1, minute=m))
+            for m in (0, 6, 12, 18)]
+    progress = {r.key: len(SAILS_PLAN) for r in refs}
+    progress[refs[-1].key] = 6            # the live one: before its SAILS pass
+    store = {}
+
+    def idx_for(ref):
+        cuts = {}
+        for el in range(1, progress[ref.key] + 1):
+            a, k = SAILS_PLAN[el - 1]
+            cuts[str(el)] = {"a": a, "end": True,
+                             "m": ["REF", "VEL", "SW"] if k in "DB"
+                             else ["REF", "RHO"],
+                             "t0": (ref.valid + timedelta(seconds=25 * el)
+                                    ).timestamp() * 1000.0}
+        return {"plan": SAILS_PLAN, "cuts": cuts,
+                "complete": progress[ref.key] == len(SAILS_PLAN)}
+    fetched = []
+
+    class Vol:
+        def __init__(self, ref):
+            self.ref, self.path = ref, str(tmp_path / ref.key)
+
+        def index(self, reload=False):
+            return store.get(self.ref.key, {"cuts": {}})
+
+        def ensure_cut(self, moment, tilt, session=None):
+            fetched.append(self.ref.key)
+            store[self.ref.key] = idx_for(self.ref)
+            return L.choose_cut(store[self.ref.key], moment, tilt), \
+                store[self.ref.key]
+
+        def fetch(self, stop=None, session=None):
+            store[self.ref.key] = idx_for(self.ref)
+            return store[self.ref.key]
+    monkeypatch.setattr(L, "Volume", Vol)
+    monkeypatch.setattr(L, "recent_volumes", lambda icao, n, **k: list(refs))
+    monkeypatch.setattr(L, "prune", lambda *a, **k: None)
+    monkeypatch.setattr(rn, "panel_dir", lambda i, c: str(tmp_path))
+    monkeypatch.setattr(rn, "_HAVE_WWA", False)
+    drawn = []
+
+    def fake_render(src, icao, c, out, **kw):
+        drawn.append((src.volume.ref.key[-4:], src.el))
+        with open(out, "wb") as f:
+            f.write(b"png")
+    monkeypatch.setattr(rn, "render_ppi", fake_render)
+
+    def spoken():
+        return [ln.split(" ", 2) for ln in capsys.readouterr().out.splitlines()
+                if ln.startswith("PANEL_FRAME")]
+
+    assert rn.panel("KAMA", "L2VEL@0.5", 24, wwa=False, view_km=300) == 7
+    frames = spoken()
+    assert sorted(drawn) == [("0000", 2), ("0000", 11), ("0600", 2),
+                             ("0600", 11), ("1200", 2), ("1200", 11),
+                             ("1800", 2)]
+    times = sorted(f[1] for f in frames)
+    assert times[-1] == (refs[-1].valid + timedelta(seconds=50)).isoformat()
+    names = sorted(os.path.basename(f[2]) for f in frames)
+    assert sum("_c11_" in n for n in names) == 3
+    first = refs[-1].valid.strftime("%Y%m%d_%H%M%S")
+    assert any(n.startswith(f"kama_l2vel_e005_{first}_nw") for n in names), \
+        "the first pass keeps the volume's own slot"
+    # The live volume reaches its SAILS pass: only that is drawn.
+    progress[refs[-1].key] = len(SAILS_PLAN)
+    drawn.clear()
+    assert rn.panel("KAMA", "L2VEL@0.5", 24, wwa=False, view_km=300) == 8
+    assert drawn == [("1800", 11)]
+    assert len(spoken()) == 8
+    # Two frames are two passes: one volume and the one the radar is on.
+    fetched.clear()
+    drawn.clear()
+    store.clear()
+    assert rn.panel("KAMA", "L2VEL@0.5", 2, wwa=False, view_km=300) >= 2
+    assert set(fetched) <= {refs[-1].key, refs[-2].key, refs[-3].key}

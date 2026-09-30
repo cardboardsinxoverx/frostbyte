@@ -868,6 +868,44 @@ def choose_cut(idx, moment, tilt):
     return best[1] if best else None
 
 
+def tilt_cuts(idx, moment, tilt):
+    """Every cut (1-based el_num, in scan order) that shows `moment` at the
+    angle choose_cut picks for `tilt`, of the same kind: one in most
+    volumes; two to four where the radar goes back down to its lowest tilt
+    mid-volume (SAILS, MESO-SAILS) -- the passes Level III sends as N0B
+    after N0B, and a Level II loop drawing only the first ran at half their
+    pace. [] when choose_cut finds none."""
+    first = choose_cut(idx, moment, tilt)
+    if first is None:
+        return []
+    plan = idx.get("plan")
+    if plan:
+        cands = [(i + 1, float(a), k) for i, (a, k) in enumerate(plan)]
+    else:
+        cands = [(int(e), float(c["a"]), _kind_of(c.get("m")))
+                 for e, c in idx.get("cuts", {}).items()]
+    by = {el: (a, k) for el, a, k in cands}
+    if first not in by:
+        return [first]
+    a0, k0 = by[first]
+    need = "PHI" if moment == "KDP" else moment
+    out = []
+    for el, a, k in sorted(cands):
+        if abs(a - a0) > 0.1 or k != k0:
+            continue
+        seen = idx.get("cuts", {}).get(str(el))
+        if seen and seen.get("m") and need not in seen["m"]:
+            continue
+        out.append(el)
+    return out or [first]
+
+
+def cut_done(idx, el):
+    """Whether cut `el` is all in the cache file (or the volume is)."""
+    c = idx.get("cuts", {}).get(str(el))
+    return bool(c and c.get("end")) or bool(idx.get("complete"))
+
+
 # --------------------------------------------------------------------------
 # Decode: MetPy reads the filtered messages; every moment but the wanted
 # ones is dropped as each radial is read, and the kept ones are packed back

@@ -15980,6 +15980,26 @@ class ZoomPanImage(QWidget):
         return _nexrad_view().hit_text(infos) if infos else ""
 
 
+# How long after a volume starts the radar may still be coming back to its
+# lowest tilt (SAILS / MESO-SAILS), and how long after a frame the next pass
+# can be there at the earliest.
+_L2_VOLUME_S = 8 * 60
+_L2_PASS_GAP_S = 90
+
+
+def _l2_pass_may_be_due(code, listed, held, now=None):
+    """Whether a Level II catch-up should look although no newer volume is
+    listed: the Level II listing names volumes, not cuts, so a SAILS pass
+    of the volume the radar is on never shows as a newer scan. True while
+    that volume is young enough to have one coming and the loop's newest
+    frame is at least a pass old."""
+    if not str(code or "").upper().startswith("L2"):
+        return False
+    now = now or datetime.now(timezone.utc)
+    return ((now - listed).total_seconds() <= _L2_VOLUME_S
+            and (now - held).total_seconds() >= _L2_PASS_GAP_S)
+
+
 def _nexrad_view():
     """fb_nexrad_view: the radar pane's painter and Save's (Qt-only, and
     light to import, but only the NEXRAD pane needs it)."""
@@ -16357,7 +16377,13 @@ class NexradSiteViewer(QWidget):
     # clear-air VCPs are slower and simply come back with nothing new. The
     # clock runs only while the pane is on screen, and a pane that comes
     # back past the stale mark catches up once on its own.
-    _AUTO_REFRESH_S = 300.0
+    #
+    # Two minutes since 2026-09-30 (Evan: Level II velocity "only updates
+    # every 2 reflectivity updates"): SAILS brings the radar back to 0.5
+    # every ~2.5 minutes and each pass is a frame, and a tick that finds
+    # nothing newer listed costs one catalog GET (_nexrad_catch_up). The
+    # stale mark -- and the storms lane, which keys off it -- stay at five.
+    _AUTO_REFRESH_S = 120.0
     _STALE_S = 300.0
     # A GLM fetch, back from its thread: (generation, key, times, pool).
     _glm_landed = pyqtSignal(int, object, object, object)
@@ -46078,7 +46104,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             except (TypeError, ValueError):
                 held = None
         if (listed is not None and held is not None and held.tzinfo is not None
-                and listed <= held):
+                and listed <= held
+                and not _l2_pass_may_be_due(sig[1], listed, held)):
             viewer.finish()              # nothing newer on the feed
             return
         self._nexrad_panes_reload(refresh=True)
