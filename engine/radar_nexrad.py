@@ -111,7 +111,8 @@ PRODUCT_MENU = (
     ("Correlation Coefficient", (("N0C", "1"), ("N1C", "2"), ("N2C", "3"), ("N3C", "4"))),
     ("Specific Differential Phase", (("N0K", "1"), ("N1K", "2"), ("N2K", "3"), ("N3K", "4"))),
     ("Precipitation", (("OHA", "1 hour"), ("DTA", "Storm Total"))),
-    ("Other Products", (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
+    ("Other Products", (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"),
+                        ("NOWC", "Nowcast"))),
 )
 
 IMAGE_COUNTS = (6, 12, 24, 48, 96, 200)     # NEXLAB's "Select Number of Images"
@@ -147,6 +148,10 @@ PRODUCTS = {
     "EET": ("Enhanced Echo Tops", "kft", "eet"),
     "NVW": ("VAD Wind Profile", "kt", "vad"),
     "HHC": ("Hybrid Hydrometeor Classification", "", "hhc"),
+    # FrostByte's own: the newest reflectivity carried forward an hour on
+    # the motion of the last scans (nexrad_nowcast), drawn on the
+    # reflectivity table, one frame a lead.
+    "NOWC": ("FrostByte Nowcast", "dBZ", "refl"),
     # The TDWRs' own (nexrad_sites.TDWR_SITES): 8-bit reflectivity and
     # velocity, drawn on the WSR-88D tables. The rail reaches them through
     # its tilt buttons (nexrad_sites.site_product).
@@ -819,6 +824,22 @@ def l2_decoded(sw):
                 lat=sw.lat if np.isfinite(sw.lat) else None,
                 lon=sw.lon if np.isfinite(sw.lon) else None,
                 vcp=sw.vcp or None, op_mode=op, bar=bar)
+
+
+class NowcastJob(L2Job):
+    """A nowcast lead to draw (nexrad_nowcast): its radial dict is made
+    before the loop is rendered and rides into the fork workers."""
+
+    def __init__(self, radial):
+        super().__init__(None, "NOWC", None)
+        self.radial = radial
+
+    def __repr__(self):
+        v = self.radial.get("valid")
+        return f"NowcastJob({v.isoformat() if v else '?'})"
+
+    def decoded(self):
+        return self.radial
 
 
 def decode_source(src):
@@ -2127,6 +2148,11 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
         return 0
     if code == "NVW":
         return _panel_vwp(icao, n)
+    if code == "NOWC":
+        return _panel_nowcast(icao, n, wwa=wwa, counties=counties,
+                              view_km=view_km, threshold=threshold,
+                              aspect=aspect, pane_h=pane_h, overlay=overlay,
+                              vector_map=vector_map, jobs=jobs, smooth=smooth)
     if nexrad_l2.is_l2(code):
         return _panel_l2(icao, code, n, wwa=wwa, counties=counties,
                          view_km=view_km, threshold=threshold, aspect=aspect,
@@ -2463,6 +2489,104 @@ def _l2_motion(icao, spec, when):
     except Exception as e:                               # noqa: BLE001
         log.warning("storm motion unresolved (%s)", e)
         return None
+
+
+NOWCAST_SCANS = 5
+
+
+def _panel_nowcast(icao, n, wwa=True, counties=True, view_km=None,
+                   threshold=None, aspect=1.0, pane_h=None, overlay=False,
+                   vector_map=False, jobs=1, smooth=False):
+    """panel() for NOWC: the newest NOWCAST_SCANS reflectivity scans
+    fetched (the ones the N0B loop has, mostly), nexrad_nowcast run over
+    them, and one frame a lead (5 to 60 min) drawn by the same render_ppi,
+    cache slots, overlay and threshold layers as a scan -- each wearing
+    the warnings in effect at ITS time. Frames are keyed by the scan they
+    start from, so a loop asked again before a new scan replays."""
+    import nexrad_nowcast
+    try:
+        files = recent_nexrad_files(icao, "N0B", NOWCAST_SCANS)
+    except FeedUnreachable as e:
+        _say("PANEL_ERROR", str(e))
+        _say("PANEL_DONE", 0)
+        return 0
+    if not files:
+        _say("PANEL_ERROR", _no_files_note(icao, "N0B"))
+        _say("PANEL_DONE", 0)
+        return 0
+    files = [(f, u) for f, u in files if _parse_valid(f) is not None]
+    files.sort(key=lambda fu: _parse_valid(fu[0]))
+    base = _parse_valid(files[-1][0])
+    leads = list(nexrad_nowcast.LEADS_MIN)
+    if n and 0 < int(n) < len(leads):
+        leads = leads[:int(n)]
+
+    def slot(lead):
+        return panel_frame_path(
+            icao, "NOWC", base + timedelta(minutes=lead), bool(wwa),
+            view_km=view_km, threshold=threshold, aspect=aspect,
+            pane_h=pane_h, overlay=overlay, vector_map=vector_map,
+            stamp=base.strftime('%Y%m%d_%H%M') + f"_f{lead:02d}",
+            smooth=smooth)
+    served = []
+    todo = []
+    for lead in leads:
+        out = slot(lead)
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            _say("PANEL_FRAME", (base + timedelta(minutes=lead)).isoformat(),
+                 os.path.abspath(out))
+            served.append(out)
+        else:
+            todo.append((lead, out))
+    if not todo:
+        _say("PANEL_DONE", len(served))
+        return len(served)
+    _say("PANEL_NOTE", f"fetching {len(files)} scans for the nowcast…")
+    scans = []
+    failed = None
+    with ThreadPoolExecutor(max_workers=min(8, len(files))) as ex:
+        futs = {ex.submit(download_nids, url, fname, icao, "N0B"): fname
+                for fname, url in files}
+        for fut in as_completed(futs):
+            fname = futs[fut]
+            try:
+                path = fut.result()
+                radial = read_level3(path)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("nowcast scan %s: %s", fname, e)
+                failed = failed or e
+                continue
+            if radial.get("kind") != "radial":
+                continue
+            scans.append((_parse_valid(fname), radial))
+    if not scans:
+        _say("PANEL_ERROR", "no reflectivity scan could be read for the "
+             f"nowcast ({_fetch_why(failed)})")
+        _say("PANEL_DONE", len(served))
+        return len(served)
+    _say("PANEL_NOTE", f"reading the motion of {len(scans)} scans…")
+    frames, info = nexrad_nowcast.nowcast(scans, leads=[l for l, _o in todo])
+    if info.get("still"):
+        _say("PANEL_NOTE", "no motion to read: the newest scan is carried "
+             "unmoved")
+    elif info.get("motion"):
+        d, kt = info["motion"]
+        _say("PANEL_NOTE", f"storms from {d:03.0f}° at {kt:.0f} kt")
+    wwa_alerts = None
+    if wwa and _HAVE_WWA:
+        with contextlib.suppress(Exception):
+            wwa_alerts = _start_wwa_fetch(icao, base)()
+    outs = dict(todo)
+    ready = [(valid, NowcastJob(radial),
+              outs[int(round((valid - base).total_seconds() / 60.0))])
+             for valid, radial in frames]
+    with _loop_caches():
+        served += _panel_render(icao, "NOWC", ready, view_km, wwa,
+                                wwa_alerts, counties, threshold, aspect,
+                                pane_h, overlay, vector_map, jobs=jobs,
+                                smooth=smooth, live_from=base)
+    _say("PANEL_DONE", len(served))
+    return len(served)
 
 
 def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,

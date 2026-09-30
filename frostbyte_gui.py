@@ -16403,6 +16403,22 @@ def _nexrad_motion_spec(owner):
 _MOTION_CELL_WORDS = ("cell", "pick", "picked", "storm")
 
 
+def _nexrad_reload_srv_panes(owner):
+    """Reload whichever of `owner`'s panes show SRV: their frames are keyed
+    by the motion, so a new one is not replayed from the old frames.
+    Module-level: the motion box's handler is borrowed onto test stand-ins
+    that have the pane methods and nothing else."""
+    prods = owner._nexrad_pane_prods()
+    srv = [i for i, c in enumerate(prods[:owner._nexrad_pane_count()])
+           if (_nexrad_l2(c) or ("",))[0] == "SRV"]
+    if 0 in srv:
+        # The main pane's signature has no motion in it (the catch-up
+        # unpacks it): the new motion is a forced load of the same one.
+        owner._nexrad_panel_reload(force=True)
+    elif srv:
+        owner._nexrad_panes_reload()
+
+
 def _nexrad_picked_motion(owner):
     """'DIR/KT' of the cell picked in the storm table, or None."""
     viewer = getattr(owner, "nexrad_viewer", None)
@@ -30658,7 +30674,8 @@ class WeatherLauncherApp(QMainWindow):
         ("Precipitation",
          (("OHA", "1 hour"), ("DTA", "Storm Total"))),
         ("Other Products",
-         (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
+         (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"),
+          ("NOWC", "Nowcast"))),
     )
     NEXRAD_IMAGE_COUNTS = (6, 12, 24, 48, 96, 200)   # COD's image-count grid
     # Single / dual / quad, and what a linked pane opens on until the reader
@@ -30692,6 +30709,10 @@ class WeatherLauncherApp(QMainWindow):
 
     # What each product actually shows, for the tilt buttons' tooltips.
     _NEXRAD_PROD_TIPS = {
+        "NOWC": "FrostByte's nowcast: the newest reflectivity scan carried "
+                "forward five minutes a frame to an hour, on the motion the "
+                "last five scans show. Advection only -- no growth, no "
+                "decay. Where what is on the scope now will be.",
         "refl": "Base reflectivity (dBZ) at this tilt — precipitation "
                 "intensity, super-res out to 460 km.",
         "vel": "Base radial velocity (kt) at this tilt — green toward the "
@@ -30724,7 +30745,7 @@ class WeatherLauncherApp(QMainWindow):
     @staticmethod
     def _nexrad_tip_key(code):
         """Which _NEXRAD_PROD_TIPS entry a code reads from."""
-        if code in ("OHA", "DTA", "DVL", "EET", "NVW", "HHC"):
+        if code in ("OHA", "DTA", "DVL", "EET", "NVW", "HHC", "NOWC"):
             return code
         return {"B": "refl", "G": "vel", "U": "vel", "S": "srm",
                 "X": "zdr", "C": "cc", "K": "kdp"}[code[-1]]
@@ -31358,27 +31379,14 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(radar_nexrad_motion=text)
         except Exception:                                # noqa: BLE001
             pass
-        self._nexrad_reload_srv_panes()
-
-    def _nexrad_reload_srv_panes(self):
-        """Reload whichever panes show SRV: their frames are keyed by the
-        motion, so a new one is not replayed from the old frames."""
-        prods = self._nexrad_pane_prods()
-        srv = [i for i, c in enumerate(prods[:self._nexrad_pane_count()])
-               if (_nexrad_l2(c) or ("",))[0] == "SRV"]
-        if 0 in srv:
-            # The main pane's signature has no motion in it (the catch-up
-            # unpacks it): the new motion is a forced load of the same one.
-            self._nexrad_panel_reload(force=True)
-        elif srv:
-            self._nexrad_panes_reload()
+        _nexrad_reload_srv_panes(self)
 
     def _on_nexrad_pick(self, cell_id):
         """The storm table's pick changed: SRV panes on "cell" motion
         follow it (the picked cell's own NST motion)."""
         if str(getattr(self, "_radar_nexrad_motion", "") or "").lower() \
                 in _MOTION_CELL_WORDS:
-            self._nexrad_reload_srv_panes()
+            _nexrad_reload_srv_panes(self)
 
     def _on_nexrad_swaths(self, on):
         self._radar_nexrad_swaths = bool(on)
@@ -31524,7 +31532,7 @@ class WeatherLauncherApp(QMainWindow):
         if code in ("NVW", "HHC"):
             return None
         return {"OHA": "precip", "DTA": "precip", "DVL": "vil",
-                "EET": "eet"}.get(code) or {
+                "EET": "eet", "NOWC": "refl"}.get(code) or {
             "B": "refl", "G": "vel", "U": "vel", "S": "vel", "X": "zdr",
             "C": "cc", "K": "kdp"}.get(code[-1:])
 

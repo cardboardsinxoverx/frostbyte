@@ -271,6 +271,18 @@ _L2_NOTES = {
 }
 
 
+_NOTES["NOWC"] = (
+    "FrostByte Nowcast",
+    "The newest reflectivity scan carried forward, five minutes a frame to "
+    "an hour, on the motion the last five scans show (block-by-block phase "
+    "correlation, averaged, the newest pair counted twice). Advection only: "
+    "no growth, no decay, no model. It says where what is on the scope now "
+    "will be, and nothing about a cell that has not formed yet, or one "
+    "about to collapse. Each frame wears the warnings in effect at its "
+    "own time. Read it against the last hour's loop: where the "
+    "extrapolation and the trend disagree, trust the trend.")
+
+
 def _note_key(code):
     code = str(code or "").upper()
     if code in _NOTES:

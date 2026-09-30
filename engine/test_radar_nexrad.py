@@ -41,7 +41,8 @@ def test_product_menu_is_the_cod_table():
         ("Correlation Coefficient", (("N0C", "1"), ("N1C", "2"), ("N2C", "3"), ("N3C", "4"))),
         ("Specific Differential Phase", (("N0K", "1"), ("N1K", "2"), ("N2K", "3"), ("N3K", "4"))),
         ("Precipitation", (("OHA", "1 hour"), ("DTA", "Storm Total"))),
-        ("Other Products", (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
+        ("Other Products", (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"),
+                            ("NOWC", "Nowcast"))),
     )
     assert rn.IMAGE_COUNTS == (6, 12, 24, 48, 96, 200)
 
