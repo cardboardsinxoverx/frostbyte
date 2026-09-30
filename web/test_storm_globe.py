@@ -801,6 +801,26 @@ def test_the_envelope_is_asymmetric_when_the_wind_field_is():
         % (east, west))
 
 
+def test_a_0_to_360_cone_does_not_blow_up_the_envelope():
+    """CPHC's cone package writes east of the dateline as 0-360 while the
+    track is -180..180. Read raw, every cone vertex sat 360 degrees from the
+    centerline, and NOLO's envelope came back with latitudes of +-500 --
+    dashed chords across the whole Pacific. The cone's frame must not
+    matter: the same cone shifted by 360 gives the same envelope."""
+    fcst = [{"tau_h": t, "lon": -164.2 - t * 0.115, "lat": 21.7 + t * 0.027}
+            for t in (0, 12, 24, 36, 48, 72, 96, 120)]
+    r34 = {t: [120.0, 100.0, 80.0, 100.0] for t in (0, 12, 24, 36, 48)}
+    cone = G._swept_cone(fcst, "EP")
+    cone360 = [[x + 360.0, y] for x, y in cone]
+    env = G._wind_envelope(fcst, "EP", r34, cone=cone)
+    env360 = G._wind_envelope(fcst, "EP", r34, cone=cone360)
+    assert env, "no envelope at all"
+    assert all(-90.0 <= p[1] <= 90.0 for p in env360), (
+        "latitudes off the planet: %r" % (
+            (min(p[1] for p in env360), max(p[1] for p in env360)),))
+    assert env360 == env, "the cone's longitude frame changed the envelope"
+
+
 def test_no_radii_means_no_envelope():
     """A system nobody has sized gets no claim about its wind field."""
     fcst = [{"tau_h": t, "lon": -60.0, "lat": 20.0 + t * 0.05}

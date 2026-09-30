@@ -3064,7 +3064,10 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     if _bx.size >= 8:
                         for _j in range(len(cone_fhrs)):
                             _cl = max(0.2, np.cos(np.deg2rad(cone_lats[_j])))
-                            _dnm = 60.0 * np.hypot((_bx - cone_lons[_j]) * _cl, _by - cone_lats[_j])
+                            # the short way round: a cone written 0-360 past the dateline
+                            # (CPHC) otherwise sits 360 deg from a -180..180 centerline
+                            _dx = (_bx - cone_lons[_j] + 180.0) % 360.0 - 180.0
+                            _dnm = 60.0 * np.hypot(_dx * _cl, _by - cone_lats[_j])
                             _cone_err_by_j[_j] = float(np.min(_dnm))
                         print(f"[DEBUG] Danger swath calibrated to KMZ cone: local radius "
                               f"{min(_cone_err_by_j.values()):.0f}-{max(_cone_err_by_j.values()):.0f} nm "

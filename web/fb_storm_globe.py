@@ -1430,13 +1430,21 @@ def _cone_local_nm(cone, lon, lat):
     and for the same reason: a nominal error table is what you use when the
     agency has not published a cone, and their actual one is what you use
     when they have. Returns 0.0 with no polygon, which leaves the table.
+
+    The longitude gap is taken THE SHORT WAY. CPHC's cone package writes
+    east of the dateline as 0-360 (NOLO, 2026-09-29: cone 179.5..196.3,
+    track -164..-178), so the raw difference put every vertex 360 degrees
+    away -- 21,600 nm of "cone width", a 34 kt envelope with latitudes of
+    +-500, and the viewer drew those as dashed chords across the whole
+    Pacific.
     """
     if not cone:
         return 0.0
     clat = max(0.2, math.cos(math.radians(lat)))
     best = None
     for x, y in cone:
-        d = math.hypot((x - lon) * clat, y - lat)
+        dx = (x - lon + 180.0) % 360.0 - 180.0
+        d = math.hypot(dx * clat, y - lat)
         if best is None or d < best:
             best = d
     return 0.0 if best is None else best * 60.0
