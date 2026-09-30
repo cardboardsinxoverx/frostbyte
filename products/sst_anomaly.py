@@ -211,7 +211,7 @@ def render_mur(output_path, basin="atl"):
                                                     sigma=2.0),
                          levels=[ISOTHERM_C], colors="black", linewidths=1.6,
                          zorder=3)
-        for lb in ax.clabel(iso, inline=True, fontsize=9,
+        for lb in ax.clabel(iso, inline=True, fontsize=10,  # weather_maps.CONTOUR_LABEL_FS
                             fmt=lambda v: f"{v:.0f}°C", colors="white"):
             lb.set_path_effects(plate.text_outline)
             lb.set_fontweight("bold")
@@ -324,7 +324,7 @@ def render(mode, output_path, basin="atl"):
         try:
             iso = ax.contour(sst.lon, sst.lat, sst, levels=[ISOTHERM_C],
                              colors="black", linewidths=1.8, zorder=3)
-            labels = ax.clabel(iso, inline=True, fontsize=9,
+            labels = ax.clabel(iso, inline=True, fontsize=10,
                                fmt=lambda v: f"{v:.0f}°C", colors="white")
             for lb in labels:
                 lb.set_path_effects(plate.text_outline)

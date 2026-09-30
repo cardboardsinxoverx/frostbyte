@@ -7900,7 +7900,10 @@ def run_hgtchg500():
     cs = ax.contour(lo_s, la_s, z_s, levels=np.arange(480, 606, 6),
                     colors='white', linewidths=1.3,
                     transform=ccrs.PlateCarree(), zorder=2.2)
-    ax.clabel(cs, fmt='%d', fontsize=8, inline=True)
+    for lb in ax.clabel(cs, fmt='%d', fontsize=wm.CONTOUR_LABEL_FS, inline=True):
+        lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+        lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                           foreground='black'), pe.Normal()])
     _glass_cbar(fig, ax, pf, '500 mb Height Change, 12 h (dam)',
                 ticks=list(range(-24, 25, 6)), extend='both')
     _finish_chart(fig, ax, tray,
@@ -8000,10 +8003,12 @@ def _run_spread(kind):
         cs.set_path_effects(_halo)
     for c in getattr(cs, 'collections', []) or []:
         c.set_path_effects(_halo)
-    for t in ax.clabel(cs, fmt=sp['fmt'], fontsize=9, inline=True) or []:
+    for t in ax.clabel(cs, fmt=sp['fmt'], fontsize=wm.CONTOUR_LABEL_FS,
+                       inline=True) or []:
         t.set_color('#10141c')
-        t.set_fontweight('bold')
-        t.set_path_effects([pe.Stroke(linewidth=2.6, foreground='white'),
+        t.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+        t.set_path_effects([pe.Stroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                      foreground='white'),
                             pe.Normal()])
     _glass_cbar(fig, ax, pf, sp['label'], extend='max')
     _finish_chart(fig, ax, tray, _title(sp['title']),
@@ -8759,10 +8764,12 @@ def _dark_lines(ax, cs, fmt):
         cs.set_path_effects(halo)
     for c in getattr(cs, 'collections', []) or []:
         c.set_path_effects(halo)
-    for t in ax.clabel(cs, fmt=fmt, fontsize=9, inline=True) or []:
+    for t in ax.clabel(cs, fmt=fmt, fontsize=wm.CONTOUR_LABEL_FS,
+                       inline=True) or []:
         t.set_color('#10141c')
-        t.set_fontweight('bold')
-        t.set_path_effects([pe.Stroke(linewidth=2.6, foreground='white'),
+        t.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+        t.set_path_effects([pe.Stroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                      foreground='white'),
                             pe.Normal()])
 
 

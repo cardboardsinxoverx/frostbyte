@@ -197,7 +197,7 @@ def sst_currents_EPAC(output_path):
                                   levels=np.arange(2, 34, 2), colors='black',
                                   linewidths=0.6, linestyles='dashed',
                                   alpha=0.8, zorder=2.5)
-        clabels = ax.clabel(sst_contours, inline=True, fontsize=9, fmt='%1.0f°C',
+        clabels = ax.clabel(sst_contours, inline=True, fontsize=10, fmt='%1.0f°C',
                             colors='white')
         for label in clabels:
             label.set_path_effects(text_outline)

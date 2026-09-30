@@ -232,7 +232,12 @@ SCRIPT_EPOCH = {"weather_maps.py": "2026-09-19-rrfs",
 #   2026-09-28 the key stands down the right side of the map in the pane look
 #              (weather_maps._pane_key_right), and the band under the map it
 #              left is trimmed away -- every chart with a color key
-EPOCH_ALL = "2026-09-28"
+#   2026-09-30 the label type: contour numbers 10 pt bold in a 2.6 px casing
+#              (isotherm numbers white), city names FrostByte cyan, METAR
+#              plots 5 pt, and the save-time declutter that hides or re-places
+#              a number the frame cuts or a plot buries -- every chart (Evan:
+#              "yeah bump it")
+EPOCH_ALL = "2026-09-30"
 
 
 def refresh_s(region_key):

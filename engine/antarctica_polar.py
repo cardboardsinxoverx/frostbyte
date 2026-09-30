@@ -663,8 +663,10 @@ def _draw_stations(ax, lat_max):
             names.append(ax.annotate(s['name'], xy=(s['lon'], s['lat']),
                         xycoords=ccrs.PlateCarree()._as_mpl_transform(ax),
                         xytext=(dx, dy), textcoords='offset points',
-                        fontsize=8.5, color='white', ha='center', va='bottom', zorder=10,
-                        path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                        fontsize=wm.CITY_LABEL_FS, color=wm.CITY_LABEL_COLOR,
+                        fontweight=wm.CITY_LABEL_WEIGHT, ha='center', va='bottom', zorder=10,
+                        path_effects=[pe.Stroke(linewidth=wm.CITY_LABEL_STROKE,
+                                                foreground='black'), pe.Normal()],
                         annotation_clip=True))
     ax._fb_names = names   # yield to the jet tags (fb_polar_declutter)
 
@@ -1215,9 +1217,11 @@ def render_pwat(lat_max, lon0, valid_dt):
     cl = _pcontour(ax, proj, lon, lat, pw_in, levels=np.arange(0.1, 1.201, 0.1),
                    colors='white', linewidths=1.1, alpha=0.9, zorder=2.2)
     cl.set(path_effects=[pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
-    for lb in ax.clabel(cl, inline=True, fontsize=8, fmt='%.2f"'):
+    for lb in ax.clabel(cl, inline=True, fontsize=wm.CONTOUR_LABEL_FS, fmt='%.2f"'):
         lb.set_color('white')
-        lb.set_path_effects([pe.Stroke(linewidth=2.0, foreground='black'), pe.Normal()])
+        lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+        lb.set_path_effects([pe.Stroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                       foreground='black'), pe.Normal()])
     _finish(fig, ax, cf, 'Total Precipitable Water (in)',
             _fx('GFS Analysis — Antarctica: Precipitable Water'),
             valid_dt, 'pwat', lat_max,
@@ -1393,7 +1397,8 @@ def render_wind850(lat_max, lon0, valid_dt):
     for lb in ax.clabel(llj, fmt='LLJ %d kt', inline=True, inline_spacing=2,
                         fontsize=wm.CONTOUR_LABEL_FS):
         lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT); lb.set_color('white')
-        lb.set_path_effects([pe.withStroke(linewidth=1.6, foreground='black'), pe.Normal()])
+        lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                           foreground='black'), pe.Normal()])
     _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, zorder=4)
     fig.text(0.045, 0.884, "Interior >1400 m masked — the 850 hPa surface is below the ice there",
              ha='left', va='bottom', fontsize=8.5, color='#ffd27f',

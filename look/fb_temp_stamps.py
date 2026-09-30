@@ -50,6 +50,8 @@ import cartopy.crs as ccrs
 import matplotlib.patheffects as pe
 import numpy as np
 
+import fb_pane
+
 
 # Roughly how many numbers across the frame. 12 puts a CONUS chart on a
 # 7.5-degree lattice, which is where the columns stop reading as a grid of
@@ -173,6 +175,12 @@ STAMP_STROKE_LW = 2.6
 # preview figure, a state map's smaller canvas), clamped either side. What
 # changes with the zoom is HOW MANY fit, which is the packing's job -- see
 # _obs_cols.
+#
+# "The plate" is the PRODUCT's plate. The Charts pane draws the same 18-inch
+# product on 0.7 of the inches with every point size held (fb_pane), and this
+# was reading the shrunken width as a smaller canvas: the stamps came out 7 pt
+# in the one place Evan reads them, beside 8-10 pt type they were meant to
+# match. fb_pane.type_boost() undoes the pane's scale and nothing else.
 STAMP_PT_AT_18IN = 10.0
 STAMP_PT_MIN, STAMP_PT_MAX = 7.0, 11.0
 
@@ -182,7 +190,8 @@ def _type_size(ax, fontsize=None):
     if fontsize is not None:
         return float(fontsize)
     try:
-        fig_w = float(ax.get_figure().get_size_inches()[0])
+        fig_w = (float(ax.get_figure().get_size_inches()[0])
+                 * fb_pane.type_boost())
     except Exception:                                         # noqa: BLE001
         return STAMP_PT_AT_18IN
     return float(min(STAMP_PT_MAX,

@@ -609,6 +609,9 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
         return
     spanx, spany = (x1 - x0) or 1.0, (y1 - y0) or 1.0
     thin = [pe.withStroke(linewidth=1.6, foreground='black'), pe.Normal()]
+    # City names wear the house city casing (weather_maps.CITY_STYLE: cyan,
+    # normal weight, 1.8 px black, 2026-09-30); islands and regions stay thin.
+    cased = [pe.withStroke(linewidth=1.8, foreground='black'), pe.Normal()]
     placed = []
     # --- collision fences from the data text already on the map ---------------------------
     # fence=False lets a very busy chart (e.g. the meso storm-core view, where isobar
@@ -720,10 +723,10 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
                     transform=ccrs.PlateCarree(),
                     color=GLASS_ACCENT,
                     fontsize=(9.0 if _city else 8.2),
-                    fontweight='bold',
+                    fontweight=('normal' if _city else 'bold'),
                     style=('normal' if _city else 'italic'),
                     ha='left', va='bottom', zorder=zorder,
-                    path_effects=thin, clip_on=True)):
+                    path_effects=(cased if _city else thin), clip_on=True)):
                 continue
             ax.scatter([lo], [la], s=(11 if _city else 8),
                        facecolors=('#FFD966' if _city else GLASS_ACCENT),

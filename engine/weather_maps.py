@@ -254,26 +254,40 @@ TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
 # terrain. `barb_style` gives every barb a CONTRASTING rim (dark barbs get a
 # white one, light barbs black), the same trick the skew-T's hodograph barbs
 # use, so a barb reads over bright fills, dark land and open water alike.
-CITY_LABEL_FS = 10   # point size of a city NAME (place_city_label) -- the
-                     # largest type on a map, and the yardstick below. Defined
-                     # here rather than beside CITY_LABEL_COLOR because the
-                     # barb sizes are computed from it at import time.
+CITY_LABEL_FS = 10   # point size of a city NAME (place_city_label, and the
+                     # CONUS/sector names via CITY_STYLE) -- the largest type
+                     # on a map, and the yardstick below. Defined here rather
+                     # than beside CITY_LABEL_COLOR because the barb sizes are
+                     # computed from it at import time.
 
 # ONE treatment for every inline contour number on a map -- isotherms, heights,
 # isobars, dew points, isohumes, isotachs, thickness. They are all the same
 # thing (a value written into the line that carries it), they were all drawn
 # differently (10 pt bold behind a 3 px halo here, 12 pt bold white there, 6 pt
-# there), and the chart read as several charts stacked up. Bold-in-a-heavy-halo
-# is the treatment for a headline field; a contour label is an annotation ON a
-# field, so: SMALLER than the city names (10 pt) that anchor the map, normal
-# weight, and just enough outline to survive a saturated fill.
+# there), and the chart read as several charts stacked up.
+#
+# The treatment itself was 8 pt, normal weight, in a 1.2 px rim -- kept
+# deliberately smaller and quieter than the city names -- and it was the
+# hardest type on the chart to read: on a saturated fill 1.2 px does not hold
+# a glyph apart from what is behind it, and the surface isotherms, inked in
+# the ramp's color at their own value, came out 90°F-red on 90°F-red fill as a
+# hollow outline of a number (Evan, 2026-09-30: "make the in line temp digits
+# bigger and more clearer"). Now 10 pt BOLD in a 2.6 px casing: the city
+# names' size and the temperature stamps' look (fb_temp_stamps), which was the
+# type on those charts that did read -- on every chart, upper air included
+# ("yeah do both", of the shared size and the charts that hard-coded their own).
 #
 # The LINE weights stay per-family -- a height line should out-weigh an
-# isotherm -- but every family's line is a thin core inside a casing about
-# twice its width, and no family's number is bold.
-CONTOUR_LABEL_FS = 8
-CONTOUR_LABEL_STROKE = 1.2
-CONTOUR_LABEL_WEIGHT = 'normal'
+# isotherm -- and so do the glyph and casing colors. The surface isotherms'
+# number is WHITE in black (Evan: "i wanted isotherm numbers to be colored in
+# white"): it sets them apart from the stamps' value-hued numbers on the same
+# fill and matches the white halo the line wears. Black-in-white was tried
+# first and read well, but it was not what he asked for.
+CONTOUR_LABEL_FS = 10
+CONTOUR_LABEL_STROKE = 2.6
+CONTOUR_LABEL_WEIGHT = 'bold'
+ISOTHERM_LABEL_COLOR = 'white'
+ISOTHERM_LABEL_CASING = 'black'
 
 # SIZED OFF THE CITY TEXT, which is the largest type on the map and the thing
 # a reader's eye already uses for scale (see place_city_label / the
@@ -1509,13 +1523,29 @@ from matplotlib.patches import FancyBboxPatch
 
 GLASS_ACCENT = '#00BFFF'   # Cyan rim / highlight
 GLASS_FILL   = '#222A35'   # Cool dark slate for the frosted body
-# City NAMES, suite-wide (see place_city_label). A dull warm off-white that
-# reads as a quieter relative of the gold city DOT (sat.CITY_DOT_COLOR
-# #FFD966) instead of competing with it: pure white sat at the same value as
-# the height lines and the road casings, so the names were the brightest thing
-# on a chart whose subject is the fill underneath them.
-CITY_LABEL_COLOR = '#EFE3BE'   # (CITY_LABEL_FS is defined up with the barbs,
-                               # which are measured against it)
+# City NAMES, suite-wide (see place_city_label). FrostByte cyan, bold, in a
+# black casing -- the house accent the header, the frame and the key already
+# wear (Evan, 2026-09-30: "make cities frostbyte cyan wrapped in black, same
+# bold size as the isotherm text"; a few renders later, "take the bold out of
+# the cities"). Normal weight, then, at the 10 pt they always were, and a
+# 1.8 px casing rather than the contour numbers' 2.6: at normal weight a
+# casing that heavy floods the counters and the name reads as its outline
+# (sat.draw_city_labels learned the same). They were a dull warm off-white (#EFE3BE)
+# at normal weight, chosen to sit quieter than the fill; on the warm half of
+# the temperature ramp that off-white was the same value as the fill and the
+# names washed out. Cyan is the one hue the temperature ramp spends least of
+# its warm half on, so it separates from the fill and from the white isotherm
+# numbers beside it.
+CITY_LABEL_COLOR = GLASS_ACCENT    # (CITY_LABEL_FS is defined up with the barbs,
+                                   # which are measured against it)
+CITY_LABEL_WEIGHT = 'normal'
+CITY_LABEL_STROKE = 1.8
+# The same three, in the shape sat.draw_city_labels takes them: the CONUS and
+# sector charts draw their names through the imagery's shared overlay
+# (draw_major_cities -> sat.draw_us_overlays), which keeps its own quieter
+# style for the satellite and radar maps unless a chart hands it this.
+CITY_STYLE = {'color': CITY_LABEL_COLOR, 'weight': CITY_LABEL_WEIGHT,
+              'stroke_lw': CITY_LABEL_STROKE, 'fontsize': CITY_LABEL_FS}
 
 # --- Base geographic-feature styling ---------------------------------------
 # Coastline / border / state line colors, overridable per-adapter (the WPac
@@ -1655,6 +1685,13 @@ ROAD_ACCENT = '#B2FF00'
 Z_CITY_DOT      = 11.2
 Z_STATION_PLOTS = 11.7
 Z_CITY_LABEL    = 12.0
+# Station-model text (METAR and mesonet plots), in points; the sky symbol is
+# 3 pt larger. 4.5 until 2026-09-30, when the contour numbers and city names
+# went to 9-10 pt bold and the obs beside them read as specks (Evan: "the
+# metar text can come up some ... just a lil bit"). The packing reserve is
+# measured in the same points, so plots still cannot overlap -- about a fifth
+# fewer fit at a given zoom.
+STATION_PLOT_FS = 5.0
 # Faint county reference layer, drawn through _draw_geo_features on every
 # product whose view is a US one (see _draw_us_counties for the gate). ON by
 # default -- a US chart without counties reads as a floating blob; an adapter
@@ -3080,6 +3117,390 @@ def _pane_key_right(fig):
     except Exception as e:                               # noqa: BLE001
         logging.info(f"pane key: not measured ({e})")
     return True
+
+
+# THE LAST LOOK BEFORE A CHART IS WRITTEN: labels nothing else could place.
+#
+# A contour number is placed by clabel the moment its line is drawn -- before
+# the station plots, the city names, the H/L stamps and the stamps that land
+# on top of it -- and wherever the line runs, including out through the frame.
+# At 8 pt a number half under a station plot or sliced by the map edge was a
+# speck; at the house 10 pt bold (CONTOUR_LABEL_*) it is a "5°F" or a "1014 m"
+# with its other half buried, and the chart looks broken (Evan, 2026-09-30,
+# of the surface analysis: "make sure the sfc analysis chart dont look goofy").
+# Only a pass that runs after everything is on the axes can see that, so it
+# runs at savefig, on every figure:
+#
+#   * a CONTOUR NUMBER is hidden when any of it lies outside the map, or when
+#     anything drawn over it (text, a station or city dot) covers it. The gap
+#     clabel cut in the line stays -- under whatever covered it, or at the
+#     frame -- which reads as nothing, where the fragment read as a mistake.
+#   * a CITY NAME from the shared overlay (sat.draw_city_labels) that runs
+#     into a name already placed tries its dot's other three flanks, and is
+#     dropped only when all four collide. The overlay spaces its names by an
+#     estimate from their character count, which a pair a row apart
+#     ("Myrtle Beach" over "Augusta") beats.
+#
+# Measured, never estimated: the rotated rectangle a label really covers,
+# on the renderer the save is about to use. Never raises -- a chart with an
+# unmeasurable label keeps it.
+DECLUTTER_MIN_PX2 = 4.0       # overlap below this is a halo touching, not ink
+DECLUTTER_MAX_OBSTACLE = 0.02  # a text this big a share of the map is a wash
+                               # (a watermark), not something that hides ink
+DECLUTTER_MAX_POINTS = 5000    # a denser scatter is a field, not markers
+DECLUTTER_SAME_LEVEL_W = 6.0   # a re-placed number keeps this many of its own
+                               # widths from another number of its level
+
+
+def _declutter_text_poly(t, renderer):
+    """The pixels a Text covers, as a shapely polygon: the true rotated
+    rectangle for a centred label (every clabel number), its window box for
+    anything else."""
+    from shapely.geometry import box as _box
+    bb = t.get_window_extent(renderer)
+    rot = (t.get_rotation() or 0.0) % 180.0
+    if rot and t.get_ha() == 'center' and t.get_va() in ('center', 'center_baseline'):
+        from shapely import affinity
+        w, h, _d = renderer.get_text_width_height_descent(
+            t.get_text(), t.get_fontproperties(), ismath=False)
+        cx, cy = 0.5 * (bb.x0 + bb.x1), 0.5 * (bb.y0 + bb.y1)
+        return affinity.rotate(_box(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2),
+                               rot, origin=(cx, cy))
+    return _box(bb.x0, bb.y0, bb.x1, bb.y1)
+
+
+def _declutter_map_poly(ax):
+    """The drawn map (a GeoAxes' own boundary, so a polar disc is a disc) in
+    display pixels, pulled in a pixel so a number kissing the frame goes."""
+    from shapely.geometry import box as _box
+    try:
+        path = ax.patch.get_transform().transform_path(ax.patch.get_path())
+        poly = Polygon(path.vertices)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if poly.area > 1.0:
+            return poly.buffer(-1.0)
+    except Exception:                                    # noqa: BLE001
+        pass
+    bb = ax.bbox
+    return _box(bb.x0 + 1, bb.y0 + 1, bb.x1 - 1, bb.y1 - 1)
+
+
+def _declutter_text_collection(a, renderer):
+    """Boxes of a metpy TextCollection -- one artist drawing a whole column
+    of a station model (every station's temperature, say) at its own offset,
+    which Text's own measuring sees as one empty string. Laid out string by
+    string exactly as its draw() does. [] for anything else."""
+    import matplotlib.transforms as mtransforms
+    from shapely.geometry import box as _box
+    strings = getattr(a, 'text', None)
+    if isinstance(strings, str) or not hasattr(a, 'x') or not hasattr(a, 'offset'):
+        return []
+    xs = np.asarray(a.convert_xunits(a.x), dtype=float).ravel()
+    ys = np.asarray(a.convert_yunits(a.y), dtype=float).ravel()
+    if not len(xs) or len(xs) > DECLUTTER_MAX_POINTS:
+        return []
+    trans = a.get_transform()
+    if tuple(a.offset) != (0, 0):
+        scale = a.axes.figure.dpi / 72.0
+        trans = trans + mtransforms.Affine2D().translate(scale * a.offset[0],
+                                                         scale * a.offset[1])
+    pts = trans.transform(np.column_stack([xs, ys]))
+    strings = list(strings)
+    keep, layouts = a._text, {}
+    out = []
+    try:
+        for i, (px, py) in enumerate(pts):
+            t = strings[i % len(strings)] if strings else ''
+            if not t or not (np.isfinite(px) and np.isfinite(py)):
+                continue
+            if t not in layouts:
+                a._text = t
+                layouts[t] = a._get_layout(renderer)[0]
+            bb = layouts[t]
+            out.append(_box(bb.x0 + px, bb.y0 + py, bb.x1 + px, bb.y1 + py))
+    finally:
+        a._text = keep
+    return out
+
+
+def _declutter_points(artist, renderer):
+    """Marker obstacles of a scatter or a marker-only line: [(x, y, r_px)]."""
+    from matplotlib.collections import PathCollection
+    from matplotlib.lines import Line2D
+    px_per_pt = renderer.points_to_pixels(1.0)
+    if isinstance(artist, PathCollection):
+        offs = np.asarray(artist.get_offsets(), dtype=float)
+        if offs.ndim != 2 or not len(offs) or len(offs) > DECLUTTER_MAX_POINTS:
+            return []
+        xy = artist.get_offset_transform().transform(offs)
+        sizes = np.asarray(artist.get_sizes(), dtype=float)
+        if not sizes.size:
+            return []
+        r = 0.5 * np.sqrt(np.resize(sizes, len(xy))) * px_per_pt
+        return [(x, y, rr) for (x, y), rr in zip(xy, r)
+                if np.isfinite(x) and np.isfinite(y) and rr >= 2.0]
+    if isinstance(artist, Line2D):
+        if artist.get_marker() in (None, '', 'None', ' ') or \
+                artist.get_linestyle() not in ('None', '', ' ', 'none'):
+            return []
+        xd, yd = artist.get_xdata(orig=False), artist.get_ydata(orig=False)
+        xy = np.column_stack([np.asarray(xd, dtype=float).ravel(),
+                              np.asarray(yd, dtype=float).ravel()])
+        if not len(xy) or len(xy) > DECLUTTER_MAX_POINTS:
+            return []
+        xy = artist.get_transform().transform(xy)
+        r = 0.5 * float(artist.get_markersize()) * px_per_pt
+        if r < 2.0:
+            return []
+        return [(x, y, r) for x, y in xy if np.isfinite(x) and np.isfinite(y)]
+    return []
+
+
+def _declutter_city_names(ax, renderer, map_poly):
+    """Move a shared-overlay city name off another name (see the block above)."""
+    _sat = sys.modules.get('sat')       # only a chart that drew the overlay
+    if _sat is None:                    # has names to move; never import it
+        return
+    names = [t for t in ax.texts if t.get_visible() and t.get_text()
+             and t.get_gid() == _sat.CITY_LABEL_GID and hasattr(t, '_fb_city_dot')]
+    placed = []
+
+    def _clear(poly):
+        return (map_poly.contains(poly)
+                and not any(poly.intersection(p).area > DECLUTTER_MIN_PX2
+                            for p in placed))
+
+    for t in names:
+        poly = _declutter_text_poly(t, renderer)
+        if _clear(poly):
+            placed.append(poly)
+            continue
+        (x, y), (dlon, dlat) = t.get_position(), t._fb_city_dot
+        dx, dy = x - dlon, y - dlat
+        home = ((x, y), t.get_ha(), t.get_va())
+        moved = False
+        for sx, sy in ((-1, 1), (1, -1), (-1, -1)):
+            nx, ny = dlon + sx * dx, dlat + sy * dy
+            ha = t.get_ha() if sx > 0 else {'left': 'right', 'right': 'left'}.get(t.get_ha(), t.get_ha())
+            va = t.get_va() if sy > 0 else {'top': 'bottom', 'bottom': 'top'}.get(t.get_va(), t.get_va())
+            t.set_position((nx, ny)); t.set_ha(ha); t.set_va(va)
+            poly = _declutter_text_poly(t, renderer)
+            if _clear(poly):
+                placed.append(poly)
+                moved = True
+                break
+        if not moved:
+            t.set_position(home[0]); t.set_ha(home[1]); t.set_va(home[2])
+            t.set_visible(False)
+
+
+def _declutter_box(cx, cy, w, h, angle):
+    """A w x h rectangle centred on (cx, cy), turned `angle` degrees."""
+    from shapely import affinity
+    from shapely.geometry import box as _box
+    return affinity.rotate(_box(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2),
+                           angle, origin=(cx, cy))
+
+
+def _declutter_relocate(cs, t, renderer, map_poly, clear):
+    """Re-place hidden label `t` on its own contour -- the piece of line it
+    was on, at the clear spot nearest where it was -- through clabel's own
+    add_label_near (which cuts the line and turns the number to it). `clear(poly)` is the test a
+    spot has to pass. Returns the new Text, or None when nowhere is clear."""
+    # labelCValues holds what clabel colored the label by -- the level for a
+    # colormapped set, the level's INDEX for one drawn in fixed colors -- so
+    # it is matched against clabel's own per-level list, not the levels.
+    try:
+        cval = cs.labelCValues[cs.labelTexts.index(t)]
+        k = int(np.argmin(np.abs(np.asarray(cs.labelCValueList, dtype=float)
+                                 - float(cval))))
+        li = int(cs.labelIndiceList[k])
+    except (ValueError, IndexError, AttributeError, TypeError):
+        return None
+    if li >= len(cs._paths):
+        return None
+    w, h, _d = renderer.get_text_width_height_descent(
+        t.get_text(), t.get_fontproperties(), ismath=False)
+    pad = renderer.points_to_pixels(2.0)          # the casing's reach
+    w, h = w + pad, h + pad
+    try:
+        dpath = cs.get_transform().transform_path(cs._paths[li])
+    except Exception:                                    # noqa: BLE001
+        return None
+    def _centre(o):
+        b = o.get_window_extent(renderer)
+        return np.array([0.5 * (b.x0 + b.x1), 0.5 * (b.y0 + b.y1)])
+    home = _centre(t)
+    # The same number already showing nearby says it: a label the frame cut
+    # beside another of its level needs no second place.
+    mates = [_centre(o) for o, cv in zip(cs.labelTexts, cs.labelCValues)
+             if o is not t and o.get_visible() and cv == cval]
+    spread = DECLUTTER_SAME_LEVEL_W * w
+    segs = []
+    for seg in dpath.to_polygons(closed_only=False):
+        seg = np.asarray(seg, dtype=float)
+        seg = seg[np.all(np.isfinite(seg), axis=1)]
+        if len(seg) >= 3:
+            gap = np.hypot(*(seg - home).T)
+            segs.append((float(gap.min()), int(gap.argmin()), seg))
+    for _gap, near, seg in sorted(segs, key=lambda g: g[0]):
+        d = np.r_[0.0, np.cumsum(np.hypot(*np.diff(seg, axis=0).T))]
+        length = d[-1]
+        if length < 2.5 * w:
+            continue
+        stops = np.arange(w, length - w, max(4.0, 0.5 * w))
+        for s0 in sorted(stops, key=lambda s: abs(s - d[near])):
+            cx, cy = np.interp(s0, d, seg[:, 0]), np.interp(s0, d, seg[:, 1])
+            ax0, ay0 = np.interp(s0 - w / 2, d, seg[:, 0]), np.interp(s0 - w / 2, d, seg[:, 1])
+            ax1, ay1 = np.interp(s0 + w / 2, d, seg[:, 0]), np.interp(s0 + w / 2, d, seg[:, 1])
+            ang = np.degrees(np.arctan2(ay1 - ay0, ax1 - ax0))
+            if ang > 90:
+                ang -= 180
+            elif ang <= -90:
+                ang += 180
+            if any(np.hypot(cx - mx, cy - my) < spread for mx, my in mates):
+                continue
+            if not clear(_declutter_box(cx, cy, w, h, ang)):
+                continue
+            before = len(cs.labelTexts)
+            cs.add_label_near(cx, cy, inline=True, inline_spacing=3, transform=False)
+            if len(cs.labelTexts) == before:
+                return None
+            new = cs.labelTexts[-1]
+            new.set_color(t.get_color())
+            new.set_fontproperties(t.get_fontproperties())
+            new.set_path_effects(t.get_path_effects())
+            new.set_zorder(t.get_zorder())
+            new.set_alpha(t.get_alpha())
+            new.set_clip_on(t.get_clip_on())
+            return new
+    return None
+
+
+def _declutter_contour_labels(ax, renderer, map_poly):
+    """Hide the contour numbers the frame cuts or later ink covers, then give
+    each one that went a second place along its own line if one is clear."""
+    from matplotlib.contour import ContourSet
+    from matplotlib.text import Text
+    from shapely import STRtree
+    from shapely.geometry import Point
+    pairs = [(cs, t) for cs in ax.collections if isinstance(cs, ContourSet)
+             for t in (getattr(cs, 'labelTexts', None) or [])
+             if t.get_visible() and t.axes is ax]
+    if not pairs:
+        return 0
+    order = {id(a): i for i, a in enumerate(
+        sorted(ax.get_children(), key=lambda a: a.get_zorder()))}
+    cap = DECLUTTER_MAX_OBSTACLE * map_poly.area
+    geoms, ranks, owners = [], [], []
+    for a in ax.get_children():
+        if not a.get_visible() or id(a) not in order:
+            continue
+        if isinstance(a, Text):
+            try:
+                boxes = _declutter_text_collection(a, renderer)
+            except Exception:                            # noqa: BLE001
+                boxes = []
+            if boxes:
+                geoms.extend(boxes); ranks.extend([order[id(a)]] * len(boxes))
+                owners.extend([a] * len(boxes))
+                continue
+            if not a.get_text() or (a.get_alpha() is not None and a.get_alpha() < 0.5):
+                continue
+            try:
+                g = _declutter_text_poly(a, renderer)
+            except Exception:                            # noqa: BLE001
+                continue
+            if g.area <= cap:
+                geoms.append(g); ranks.append(order[id(a)]); owners.append(a)
+        else:
+            for x, y, r in _declutter_points(a, renderer):
+                geoms.append(Point(x, y).buffer(r, 8)); ranks.append(order[id(a)])
+                owners.append(a)
+    tree = STRtree(geoms) if geoms else None
+
+    def _hits(poly, above, skip=None):
+        """Ink drawn over rank `above` (every visible label too) under poly."""
+        if tree is None:
+            return False
+        for i in tree.query(poly):
+            o = owners[i]
+            if o is skip or not o.get_visible():
+                continue
+            if (ranks[i] > above or id(o) in label_ids) and \
+                    poly.intersection(geoms[i]).area > DECLUTTER_MIN_PX2:
+                return True
+        return False
+
+    label_ids = {id(t) for _cs, t in pairs}
+    hidden = []
+    for cs, t in pairs:
+        try:
+            poly = _declutter_text_poly(t, renderer)
+        except Exception:                                # noqa: BLE001
+            continue
+        if not map_poly.contains(poly) or _hits(poly, order.get(id(t), -1), skip=t):
+            t.set_visible(False)
+            hidden.append((cs, t))
+
+    # A second place for each: never a line left with no number on it
+    # because its one label happened to fall under a city name.
+    added = []
+    for cs, t in hidden:
+        mine = order.get(id(t), -1)
+
+        def _clear(poly, mine=mine):
+            return (map_poly.contains(poly) and not _hits(poly, mine)
+                    and not any(poly.intersection(q).area > DECLUTTER_MIN_PX2
+                                for q in added))
+        try:
+            new = _declutter_relocate(cs, t, renderer, map_poly, _clear)
+        except Exception as e:                           # noqa: BLE001
+            logging.debug(f"declutter: {t.get_text()!r} not re-placed ({e})")
+            new = None
+        if new is not None:
+            try:
+                added.append(_declutter_text_poly(new, renderer))
+            except Exception:                            # noqa: BLE001
+                pass
+    return len(hidden) - len(added)
+
+
+def declutter_labels(fig):
+    """The save-time pass (see the block above). Returns the number of labels
+    it hid or moved off; never raises."""
+    try:
+        renderer = fig.canvas.get_renderer()
+    except Exception:                                    # noqa: BLE001
+        return 0
+    hidden = 0
+    for ax in list(fig.axes):
+        try:
+            ax.apply_aspect()
+            map_poly = _declutter_map_poly(ax)
+            try:
+                _declutter_city_names(ax, renderer, map_poly)
+            except Exception as e:                       # noqa: BLE001
+                logging.debug(f"declutter: city names left as drawn ({e})")
+            hidden += _declutter_contour_labels(ax, renderer, map_poly)
+        except Exception as e:                           # noqa: BLE001
+            logging.debug(f"declutter: axes skipped ({e})")
+    return hidden
+
+
+from matplotlib.figure import Figure as _DeclutterFigure
+if not getattr(_DeclutterFigure, "_fb_declutter", False):
+    _declutter_inner_savefig = _DeclutterFigure.savefig
+
+    def _declutter_savefig(self, *args, **kwargs):
+        try:
+            declutter_labels(self)
+        except Exception as e:                           # noqa: BLE001
+            logging.debug(f"declutter: skipped ({e})")
+        return _declutter_inner_savefig(self, *args, **kwargs)
+    _DeclutterFigure.savefig = _declutter_savefig
+    _DeclutterFigure._fb_declutter = True
 
 
 if fb_pane.ON:
@@ -7973,7 +8394,7 @@ _FLTCAT_COLORS = {'VFR': '#00D26A', 'MVFR': '#35A7FF',
                   'IFR': '#FF4D4D', 'LIFR': '#D65CFF'}
 
 
-def draw_metar_obs(ax, extent=None, obs=None, fontsize=4.5,
+def draw_metar_obs(ax, extent=None, obs=None, fontsize=STATION_PLOT_FS,
                    zorder=Z_STATION_PLOTS, placed=None):
     """OPT-IN (--metar-plots) AWC-style METAR station plots.
 
@@ -8173,7 +8594,8 @@ MESO_TD_COLOR = '#9FE2B0'
 MESO_DOT_COLOR = '#E8A0FF'
 
 
-def draw_meso_obs(ax, obs, avoid=None, fontsize=4.5, zorder=Z_STATION_PLOTS):
+def draw_meso_obs(ax, obs, avoid=None, fontsize=STATION_PLOT_FS,
+                  zorder=Z_STATION_PLOTS):
     """Mesonet stations (fb_mesonet) as a small model in the gaps the METAR
     plots leave: an orchid diamond, temperature NW and dewpoint SW in the mesonet
     colors, and a barb where the network's wind is worth drawing (SYNOP,
@@ -14897,7 +15319,8 @@ def place_map_label(ax, lon, lat, text, color='white', extent=None, fontsize=11,
 
 
 def place_city_label(ax, lon, lat, name, extent, zorder=None,
-                     color=None, fontsize=CITY_LABEL_FS, stroke_lw=1.4):
+                     color=None, fontsize=CITY_LABEL_FS,
+                     stroke_lw=CITY_LABEL_STROKE):
     """The suite-wide city NAME style, in one place.
 
     Every regional module keeps its own gazetteer (AUNZ_LOCATIONS, EU_CITIES,
@@ -14906,15 +15329,14 @@ def place_city_label(ax, lon, lat, name, extent, zorder=None,
     one. They call this instead; the knobs stay for a chart that needs an
     exception.
 
-    The style: 10 pt at NORMAL weight behind a 1.4 px outline, in the dull warm
-    off-white CITY_LABEL_COLOR. City names stay the LARGEST text on the map --
-    they are the reader's geographic anchor, and everything else (heights,
-    isotherms, isotach rungs) is an annotation on the field -- but bold white
-    behind a 2.5 px halo made them the loudest as well as the largest, which
-    put reference geography on top of the analysis."""
+    The style: 10 pt normal weight in FrostByte cyan (CITY_LABEL_COLOR)
+    behind a 1.8 px black casing (CITY_LABEL_*). Bold was tried alongside the
+    bold contour numbers and made the names the loudest thing on the chart. It was 10 pt normal in a warm off-white
+    behind 1.4 px, kept deliberately quiet, and it washed out on the warm half
+    of the temperature fill."""
     return place_map_label(ax, lon, lat, name,
                            color=color or CITY_LABEL_COLOR, extent=extent,
-                           fontsize=fontsize, fontweight='normal',
+                           fontsize=fontsize, fontweight=CITY_LABEL_WEIGHT,
                            stroke_lw=stroke_lw,
                            zorder=Z_CITY_LABEL if zorder is None else zorder)
 
@@ -14951,7 +15373,8 @@ def draw_major_cities(ax):
     try:
         # SHOW_ROADS clears the road LINES and the Interstate shields together;
         # city dots/labels are reference geography, not roads, so they stay.
-        sat.draw_us_overlays(ax, bounds, roads=SHOW_ROADS, shields=SHOW_ROADS)
+        sat.draw_us_overlays(ax, bounds, roads=SHOW_ROADS, shields=SHOW_ROADS,
+                             city_style=CITY_STYLE)
     except Exception as e:
         logging.warning(f"Reference overlay draw failed ({e})")
 
@@ -14970,17 +15393,17 @@ def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
     white-on-black look remains available via the color knobs.
 
     THIN, matching the isotherm family (see draw_isotherms): 1.4 px of core
-    inside a 2.6 px casing, down from 2.4/4.5, and 7 pt NORMAL labels behind a
-    1.2 px outline rather than 10 pt bold behind 3 px. The old weight was sized
-    for a chart where the height/pressure line was the only analysis on it; on
-    a mesoanalysis panel it sits over frontogenesis, vorticity or moisture
-    fill, and a 4.5 px cased line with bold plates every few degrees hid the
-    field it was supposed to frame. It stays the HEAVIEST line family on the
-    chart -- 1.4 over the isotherms' 0.8 -- so the reading order is unchanged.
+    inside a 2.6 px casing, down from 2.4/4.5. The old weight was sized for a
+    chart where the height/pressure line was the only analysis on it; on a
+    mesoanalysis panel it sits over frontogenesis, vorticity or moisture fill,
+    and a 4.5 px cased line hid the field it was supposed to frame. It stays
+    the HEAVIEST line family on the chart -- 1.4 over the isotherms' 0.8 -- so
+    the reading order is unchanged. The NUMBERS are the house contour label
+    (CONTOUR_LABEL_*: 10 pt bold in a 2.6 px casing, in the casing color); they
+    spent a while at 7-8 pt normal behind 1.2 px, which did not read.
 
     Colors are untouched, and all five weights are keyword args: a product that
-    wants the old presentation back passes linewidth=2.4, casing_lw=4.5,
-    fontsize=10, label_stroke_lw=3, label_weight='bold'.
+    wants the old heavy line back passes linewidth=2.4, casing_lw=4.5.
 
     The caller's ``levels`` set the interval and phase only; the span is
     extended here to cover the smoothed field. Every product passes a fixed
@@ -15062,14 +15485,12 @@ def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
     line legible over a saturated fill, while the line itself reads as the
     hairline a secondary field should be.
 
-    The inline numbers are styled off the 300-hPa isotach labels (see the jet
-    streak block in generate_upper_air_map): 8 pt, NORMAL weight, and a 1.2 px
-    outline instead of 10 pt bold behind a 3 px halo. It is the WEIGHT that was
-    shouting, not the size -- 6 pt tested too small to read at a glance, and a
-    number you have to lean in for is worse than no number. Bold-in-a-halo is the
-    treatment for a chart's headline field, and at a 2 °C interval a dozen
-    '12°C' plates shouted louder than the frontogenesis or vorticity fill they
-    were annotating. Only the WEIGHT changes -- each number still wears its own
+    The inline numbers are the house contour label (CONTOUR_LABEL_*: 10 pt
+    bold in a 2.6 px casing). They spent a while at 8 pt normal behind 1.2 px,
+    on the theory that bold-in-a-halo shouted over the fill they annotate; in
+    practice they were the hardest type on the chart to read (Evan,
+    2026-09-30), and 6 pt had already tested too small -- a number you have to
+    lean in for is worse than no number. Each number still wears its own
     tier's colour, so the cold (cyan) / warm (orange-red) split across freezing
     reads exactly as before."""
     levels_cold = np.arange(-90, 1, levels_interval)
@@ -15110,11 +15531,11 @@ def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=0.8,
     only caller, using a thin, 2 °F, SST-isotherm-style overlay to contour its
     own dewpoint fill.
 
-    Same treatment as the isotherms it shares a map with (draw_isotherms): a
-    0.8 px core in a 1.8 px casing, and CONTOUR_LABEL_* numbers. The defaults
-    used to be the old 1.5/3.0 surface-analysis look with 10 pt bold labels,
-    which the one caller then overrode line-by-line -- the override is the
-    house style now, so it lives in the signature.
+    Same LINE as the isotherms it shares a map with (draw_isotherms): a 0.8 px
+    core in a 1.8 px casing. The NUMBERS are CONTOUR_LABEL_*, the temperature
+    stamps' look: they label the dewpoint fill itself, and at 8 pt in a 1.2 px
+    rim they were the hardest type on the chart to read. Opaque whatever the
+    line's alpha -- a faded number is the thing being fixed.
 
     Levels come off one even-anchored grid (…62, 64, 66…) rather than each
     tier's own np.arange(65,…)/np.arange(75,…). At the 2 °F interval the old
@@ -15155,8 +15576,10 @@ def draw_isodrosotherms(ax, grid_x, grid_y, dp_f, interval=5, linewidth=0.8,
                             inline_spacing=2, fontsize=fontsize, colors=color)
         for label in clabels:
             label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
-                                                  foreground='black'), pe.Normal()])
+                                                  foreground='black'),
+                                    pe.Normal()])
             label.set_fontweight(CONTOUR_LABEL_WEIGHT)
+            label.set_alpha(1.0)
             if label_zorder is not None:
                 label.set_zorder(label_zorder)
 
@@ -15184,7 +15607,8 @@ def draw_isohumes(ax, grid_x, grid_y, rh, interval=10, linewidth=0.8,
     overlay reads without crowding the isobar 'mb' numbers. Dashed hairlines
     keep them visually distinct from the solid white MSLP isobars sharing the
     map. label_zorder as in draw_isodrosotherms (lift above Interstate
-    shields)."""
+    shields). Numbers in CONTOUR_LABEL_*, opaque, as there: the upper-air RH
+    charts dim the LINES to 0.55 and the numbers used to fade with them."""
     smoothed = gaussian_filter(rh, sigma=sigma)
     rmin, rmax = float(np.nanmin(smoothed)), float(np.nanmax(smoothed))
     if not (np.isfinite(rmin) and np.isfinite(rmax)):
@@ -15209,8 +15633,10 @@ def draw_isohumes(ax, grid_x, grid_y, rh, interval=10, linewidth=0.8,
                             inline_spacing=2, fontsize=fontsize, colors=color)
         for label in clabels:
             label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
-                                                  foreground='black'), pe.Normal()])
+                                                  foreground='black'),
+                                    pe.Normal()])
             label.set_fontweight(CONTOUR_LABEL_WEIGHT)
+            label.set_alpha(1.0)
             if label_zorder is not None:
                 label.set_zorder(label_zorder)
 
@@ -15225,17 +15651,21 @@ def draw_labeled_isotherms(ax, grid_x, grid_y, temp_f, cmap, norm, interval=5,
                            fontsize=CONTOUR_LABEL_FS,
                            label_stroke_lw=CONTOUR_LABEL_STROKE):
     """Surface isotherms with inline numeric labels — the temperature counterpart
-    to the dew-point contours, but INVERSE: the line and the number both take
-    their colour from the temperature colormap (so each isotherm matches its
-    value on the colorbar), and they're outlined in WHITE instead of black.
+    to the dew-point contours, but INVERSE: the line takes its colour from the
+    temperature colormap (so each isotherm matches its value on the colorbar),
+    and it's outlined in WHITE instead of black.
+
+    The NUMBER is the inverse of its line: WHITE in a black casing
+    (ISOTHERM_LABEL_*, at CONTOUR_LABEL_*). It used to take the ramp's colour
+    too, but it sits on fill of its own value, so a hued number in a thin
+    white rim was a hollow outline of itself.
 
     Run lighter than they once were (0.8/1.8, via 1.1/2.2, was 1.4/3.0): the
     white halo means every isotherm lays down a stroke of its own, and at a
     5 °F interval over a summer continent that white mesh was drowning the
     political boundaries underneath it. The boundaries won the zorder (3.0 vs
-    2.25) but not the ink. Now on the same weights as the upper-air isotherms,
-    and on CONTOUR_LABEL_* for the numbers -- the halo stays WHITE, which is
-    this family's whole point."""
+    2.25) but not the ink. Now on the same weights as the upper-air isotherms
+    -- the halo stays WHITE, which is this family's whole point."""
     smoothed = gaussian_filter(temp_f, sigma=1.5)
     levels = np.arange(-40, 121, interval)
 
@@ -15245,17 +15675,12 @@ def draw_labeled_isotherms(ax, grid_x, grid_y, temp_f, cmap, norm, interval=5,
     # lines read against the same-hued temperature fill.
     cs.set_path_effects([pe.Stroke(linewidth=halo_lw, foreground='white'), pe.Normal()])
 
-    white_outline = [pe.withStroke(linewidth=label_stroke_lw, foreground='white'),
-                     pe.Normal()]
+    casing = [pe.withStroke(linewidth=label_stroke_lw,
+                            foreground=ISOTHERM_LABEL_CASING), pe.Normal()]
     clabels = ax.clabel(cs, fmt='%d°F', inline=True, inline_spacing=2,
-                        fontsize=fontsize)
+                        fontsize=fontsize, colors=ISOTHERM_LABEL_COLOR)
     for label in clabels:
-        try:
-            val = float(label.get_text().replace('°F', '').replace('\u2212', '-'))
-            label.set_color(cmap(norm(val)))     # dynamic text colour == colorbar
-        except Exception:
-            pass
-        label.set_path_effects(white_outline)
+        label.set_path_effects(casing)
         label.set_fontweight(CONTOUR_LABEL_WEIGHT)
         label.set_zorder(4.0)                    # keep the numbers readable on top
     return cs
@@ -18238,7 +18663,12 @@ def render_geos_dust(f, sub, title, src, file_tag, stamp, extent=None):
                         linewidths=0.9, alpha=0.75,
                         transform=ccrs.PlateCarree(), zorder=2.2)
         try:
-            ax.clabel(cs, fmt='%d', fontsize=8, inline=True)
+            for lb in ax.clabel(cs, fmt='%d', fontsize=CONTOUR_LABEL_FS,
+                                inline=True):
+                lb.set_fontweight(CONTOUR_LABEL_WEIGHT)
+                lb.set_path_effects([pe.withStroke(
+                    linewidth=CONTOUR_LABEL_STROKE, foreground='black'),
+                    pe.Normal()])
         except Exception:
             # The isobars themselves drew -- only their numbers are missing,
             # and this chart carries them for the SHAPE of the flow that moves
@@ -23358,10 +23788,10 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             clabels_llj = ax.clabel(cs_llj, fmt='LLJ %d kt', inline=True,
                                     inline_spacing=2, fontsize=CONTOUR_LABEL_FS)
             for lbl in clabels_llj:
-                # A shade more outline than the house 1.2: this one is white on
-                # a bright cyan-magenta wind fill, where 1.2 px of black is not
-                # enough to hold the glyphs apart from it.
-                lbl.set_path_effects([pe.withStroke(linewidth=1.6, foreground='black'), pe.Normal()])
+                # The house casing: white on a bright cyan-magenta wind fill,
+                # where it once needed more than the old 1.2 px of black.
+                lbl.set_path_effects([pe.withStroke(linewidth=CONTOUR_LABEL_STROKE,
+                                                    foreground='black'), pe.Normal()])
                 lbl.set_fontweight(CONTOUR_LABEL_WEIGHT)
                 lbl.set_color('white')
 

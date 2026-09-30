@@ -2036,7 +2036,7 @@ def draw_interstate_shields(ax, extent, avoid_boxes=None, z_lift=0.0):
 
 
 def draw_us_overlays(ax, bounds, text_outline=None, roads=True, z_lift=0.0,
-                     shields=True):
+                     shields=True, city_style=None):
     """Draw the shared US reference layer -- primary roads, population-decluttered
     city dots+labels, and Interstate shields -- onto `ax`, all self-filtered to
     `bounds` (lon_min, lon_max, lat_min, lat_max). This is the one place the
@@ -2051,7 +2051,12 @@ def draw_us_overlays(ax, bounds, text_outline=None, roads=True, z_lift=0.0,
     above z12 -- radar_mrms draws WWA fills/hatches at 12.0/12.02, which would
     otherwise bury the place names that say WHERE the warning is. The road lines
     deliberately stay put: they read fine through a translucent hatch, and
-    lifting them would just fight the echoes underneath."""
+    lifting them would just fight the echoes underneath.
+
+    `city_style` is draw_city_labels' color/weight/stroke_lw for the names.
+    The weather charts pass weather_maps.CITY_STYLE (FrostByte cyan, 10 pt
+    normal, 1.8 px black casing); the imagery keeps this module's quiet off-white, which sits
+    better on grayscale IR and radar than an accent color would."""
     if text_outline is None:
         text_outline = TEXT_OUTLINE
     if roads and GLOBAL_ROAD_GEOMS:
@@ -2084,7 +2089,8 @@ def draw_us_overlays(ax, bounds, text_outline=None, roads=True, z_lift=0.0,
         ax.scatter([c['lon'] for c in vis], [c['lat'] for c in vis],
                    color=CITY_DOT_COLOR, s=25, edgecolors='black', linewidths=0.5,
                    transform=ccrs.PlateCarree(), zorder=11.2 + z_lift)
-        draw_city_labels(ax, vis, bounds, text_outline, z_lift=z_lift)
+        draw_city_labels(ax, vis, bounds, text_outline, z_lift=z_lift,
+                         **(city_style or {}))
         # The rectangle each label occupies (name reads rightward off its dot),
         # handed to the shield placer so shields dodge the city names. The box is
         # padded by ~one shield half-size (m_x/m_y) because the placer tests the

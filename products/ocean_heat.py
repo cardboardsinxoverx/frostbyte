@@ -272,12 +272,12 @@ def render(output_path, basin="atl", stride=STRIDE):
                          levels=[TCHP_SUPPORT, TCHP_RI],
                          colors=["#FFFFFF", "#111111"], linewidths=[1.3, 1.8],
                          zorder=2.4)
-        labels += ax.clabel(thr, inline=True, fontsize=9, fmt="%d",
+        labels += ax.clabel(thr, inline=True, fontsize=10, fmt="%d",  # weather_maps.CONTOUR_LABEL_FS
                             colors="white")
         d26 = ax.contour(lon, lat, smooth(box["d26"], 1.5), levels=[50, 100],
                          colors="#0B2545", linewidths=0.9,
                          linestyles="dashed", alpha=0.9, zorder=2.6)
-        labels += ax.clabel(d26, inline=True, fontsize=8, fmt="%d m",
+        labels += ax.clabel(d26, inline=True, fontsize=10, fmt="%d m",
                             colors="white")
     except Exception as e:                                     # noqa: BLE001
         log.warning("threshold contours not drawn (%s).", e)

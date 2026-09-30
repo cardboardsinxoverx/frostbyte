@@ -371,10 +371,12 @@ def _render_global(gx, gy, fld, *, cmap, levels, label, title, subtitle,
             cl = ax.contour(gx, gy, show, levels=band_edges, colors='black',
                             linewidths=0.9, alpha=0.55,
                             transform=ccrs.PlateCarree(), zorder=2.0)
-            lbls = ax.clabel(cl, fmt='%g', fontsize=8, inline=True)
+            lbls = ax.clabel(cl, fmt='%g', fontsize=wm.CONTOUR_LABEL_FS,
+                             inline=True)
             for t in lbls:
-                t.set_color('white'); t.set_fontweight('bold')
-                t.set_path_effects([pe.Stroke(linewidth=2.2, foreground='black'),
+                t.set_color('white'); t.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+                t.set_path_effects([pe.Stroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                              foreground='black'),
                                     pe.Normal()])
 
     if terminator:
