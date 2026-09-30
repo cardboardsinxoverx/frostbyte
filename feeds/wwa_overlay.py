@@ -58,7 +58,7 @@ import time
 import colorsys
 import logging
 import contextlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -1648,19 +1648,361 @@ def fetch_alerts(extent, timeout=15, winter=True, statements=True, tiers=None,
 
 
 # ---------------------------------------------------------------------------
+# Alerts IN TIME: what was in effect at each frame of a loop. /alerts/active
+# answers for this minute only, so a radar loop wore this minute's warnings on
+# every frame -- a tornado warning issued at the end of the loop sat on the
+# storm an hour before anyone warned it, and one that expired mid-loop was on
+# no frame at all (Evan, 2026-09-29: "the warnings should trail with the
+# loop"). The history endpoint lists every message SENT in a window,
+# superseded, cancelled and expired ones included, and AlertTimeline replays
+# them frame by frame.
+# ---------------------------------------------------------------------------
+ALERTS_HISTORY_URL = "https://api.weather.gov/alerts"
+# How far before a loop's oldest frame the history reaches: an event in effect
+# at that frame was last spoken of before it. Six hours holds a storm-based
+# product's whole life (a flash flood warning runs to six); a longer-lived one
+# updated since is fetched by the reference its update carries, and one never
+# updated since is still in the active feed.
+TIMELINE_LOOKBACK_H = 6.0
+_HISTORY_MAX_PAGES = 25          # ~250 messages a page; a busy day is ~3/hour-of-loop
+_PREDECESSOR_MAX = 40
+# A message that ends its event where it names it: never drawn itself. (EXP is
+# not here: "will be allowed to expire at 8:30" is issued BEFORE the end, and
+# the warning is still in effect until then -- its VTEC end says when.)
+_TERMINAL_ACTIONS = frozenset({"CAN", "UPG"})
+_FOREVER = datetime.max.replace(tzinfo=timezone.utc)
+
+
+def _parse_when(s):
+    """An aware datetime from an NWS ISO timestamp, or None."""
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def _vtec_end(props):
+    """The event's end off its P-VTEC (/...-260930T0130Z/), or None -- also
+    for 000000T0000Z, "until further notice"."""
+    raw = _first_param((props or {}).get("parameters", {}).get("VTEC")).strip()
+    tail = raw.strip("/").rsplit("-", 1)[-1] if "-" in raw else ""
+    if not tail.endswith("Z") or tail.startswith("000000"):
+        return None
+    try:
+        return datetime.strptime(tail, "%y%m%dT%H%MZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _iso_z(d):
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fetch_history_features(start, end, timeout=15):
+    """Every actual alert message SENT between `start` and `end`, national,
+    all pages. Raises on the first page's failure; a later page that fails
+    ends the walk with what came in (the newest messages come first)."""
+    url = ALERTS_HISTORY_URL
+    params = {"status": "actual", "start": _iso_z(start), "end": _iso_z(end),
+              "limit": 500}
+    out = []
+    for page in range(_HISTORY_MAX_PAGES):
+        try:
+            r = requests.get(url, params=params, timeout=timeout,
+                             headers={"User-Agent": _UA,
+                                      "Accept": "application/geo+json"})
+            r.raise_for_status()
+            j = r.json()
+        except Exception:
+            if not page:
+                raise
+            log.warning("Alert history stopped at page %d; the oldest "
+                        "messages are missing.", page + 1)
+            break
+        feats = j.get("features") or []
+        out += feats
+        nxt = (j.get("pagination") or {}).get("next")
+        if not feats or not nxt:
+            break
+        url, params = nxt, None
+    return out
+
+
+def _zone_ids(props):
+    return [u.rstrip("/").split("/")[-1]
+            for u in (props or {}).get("affectedZones") or () if u]
+
+
+def _feature_may_reach(f, extent):
+    """Whether an alert message can touch `extent`: its polygon does, or one
+    of its zones might (_zones_may_reach -- an unboxed zone counts)."""
+    geom = f.get("geometry")
+    if geom is not None and any(_ring_hits_extent(r, extent)
+                                for r in _geojson_rings(geom) if r):
+        return True
+    p = f.get("properties") or {}
+    if geom is not None and p.get("event") not in COASTAL_TC_EVENTS:
+        return False          # a storm polygon is its own whole footprint
+    zids = _zone_ids(p)
+    return bool(zids) and _zones_may_reach(zids, extent,
+                                           sketch=geom is not None)
+
+
+def _fetch_predecessors(feats, start, since, extent, timeout=15):
+    """The messages that in-view updates sent after `since` replaced, where
+    those were sent before the history reaches (`start`): each governed its
+    event from the loop's first frame until the update, and without it the
+    event is missing from those frames. One GET each, a few abreast, capped."""
+    have = {(f.get("properties") or {}).get("id") for f in feats}
+    want = {}
+    for f in feats:
+        p = f.get("properties") or {}
+        sent = _parse_when(p.get("sent"))
+        if sent is None or sent <= since:
+            continue
+        refs = [r for r in p.get("references") or ()
+                if r.get("identifier") not in have
+                and (_parse_when(r.get("sent")) or start) < start]
+        if refs and _feature_may_reach(f, extent):
+            for r in refs:
+                want.setdefault(r["identifier"], r.get("@id") or
+                                f"{ALERTS_HISTORY_URL}/{r['identifier']}")
+    urls = list(want.values())[:_PREDECESSOR_MAX]
+    if not urls:
+        return []
+
+    def one(url):
+        try:
+            r = requests.get(url, timeout=timeout,
+                             headers={"User-Agent": _UA,
+                                      "Accept": "application/geo+json"})
+            r.raise_for_status()
+            j = r.json()
+            return j if j.get("properties") else None
+        except Exception:
+            return None
+    with ThreadPoolExecutor(max_workers=min(6, len(urls))) as ex:
+        return [f for f in ex.map(one, urls) if f]
+
+
+class _TimelineMsg:
+    """One alert message on the timeline: in effect from `sent` until `end`
+    unless a later message of its event replaces it first."""
+    __slots__ = ("f", "p", "id", "event", "sent", "end", "terminal", "key",
+                 "zones", "geom")
+
+    def __init__(self, f, p, sent):
+        self.f, self.p, self.sent = f, p, sent
+        self.id = p.get("id") or f.get("id")
+        self.event = p.get("event", "") or ""
+        # The EVENT's end, not the message's: /alerts/active keeps a product
+        # past its `expires` until it `ends` (a Flood Watch update the
+        # office was late with, KMAF 2026-09-29). The VTEC end caps it, so
+        # an EXP sent after the hour ("has expired") draws nothing.
+        end = _parse_when(p.get("ends")) or _parse_when(p.get("expires"))
+        vend = _vtec_end(p)
+        self.end = min(end or _FOREVER, vend or _FOREVER)
+        v = _parse_vtec(p)
+        self.terminal = (p.get("messageType") == "Cancel"
+                         or v.get("action") in _TERMINAL_ACTIONS)
+        self.key = None
+        if v:
+            # An SPC watch is one event whoever speaks of it: the watch
+            # number is national, and the county updates come from the WFOs.
+            office = "" if (v["sig"] == "A" and v["phenom"] in ("TO", "SV")) \
+                else v["office"]
+            self.key = (office, v["phenom"], v["sig"], v["etn"])
+        self.zones = _zone_ids(p)
+        self.geom = f.get("geometry") is not None
+
+
+class AlertTimeline:
+    """Which NWS alerts were in effect when. `at(when)` answers what
+    fetch_alerts would have returned at that instant, with the same options
+    and in the same record shape, so a loop's frames each wear their own
+    moment's warnings: a polygon appears when it was issued, takes each
+    update's shape from the minute it was sent, and is gone when it was
+    cancelled or expired.
+
+    A VTEC product is one EVENT (office, phenomenon, significance, ETN) told
+    in messages. At any moment each part of it is governed by the latest
+    message sent about that part: the whole polygon for a storm-based
+    warning, each zone for a zone product -- a follow-up's segments split an
+    event's zones between continuing, extending and cancelling, and a watch
+    is trimmed county by county. A cancelling segment sent in the same
+    product as a continuing one yields to it (both carry the polygon). A
+    message without VTEC (the Special Weather Statement) stands alone and is
+    replaced by any later message that references it.
+
+    Records are built once per (message, zones) and each distinct moment's
+    list once, so a 200-frame loop costs what its handful of changes cost."""
+
+    def __init__(self, feats, extent, *, winter=True, statements=True,
+                 tiers=None, convective=None):
+        self.extent = extent
+        self.winter = winter
+        self._opts = dict(statements=statements, tiers=tiers,
+                          convective=convective)
+        msgs = {}
+        for f in feats:
+            p = f.get("properties") or {}
+            sent = _parse_when(p.get("sent") or p.get("effective"))
+            if sent is None:
+                continue
+            m = _TimelineMsg(f, p, sent)
+            if m.id and m.id not in msgs:
+                msgs[m.id] = m
+        replaced = {}
+        for m in msgs.values():
+            for r in m.p.get("references") or ():
+                rid = r.get("identifier")
+                if rid and m.sent < replaced.get(rid, _FOREVER):
+                    replaced[rid] = m.sent
+        events, loose = {}, []
+        for m in msgs.values():
+            if m.key:
+                events.setdefault(m.key, []).append(m)
+            else:
+                m.end = min(m.end, replaced.get(m.id, _FOREVER))
+                loose.append(m)
+        self._events = []           # (polygon?, {part: (sents, msgs)})
+        for ms in events.values():
+            if not any(_feature_may_reach(m.f, extent) for m in ms):
+                continue
+            polygon = self._is_polygon(ms[0].event, any(m.geom for m in ms))
+            parts = {}
+            for m in ms:
+                for part in (("*",) if polygon else m.zones):
+                    parts.setdefault(part, []).append(m)
+            for part, seq in parts.items():
+                # Oldest first; at one instant a live message after a
+                # terminal one, so the pick below prefers it.
+                seq.sort(key=lambda m: (m.sent, not m.terminal))
+                parts[part] = ([m.sent for m in seq], seq)
+            self._events.append((polygon, parts))
+        self._loose = [m for m in loose
+                       if not m.terminal and _feature_may_reach(m.f, extent)]
+        self._records = {}
+        self._moments = {}
+
+    def _is_polygon(self, event, has_geom):
+        # fetch_alerts' split: a polygon is the product unless it is the
+        # coastal TC family's sketch of the zones the zone pass draws.
+        return has_geom and not (self.winter and event in COASTAL_TC_EVENTS)
+
+    def in_effect(self, when):
+        """[(message, zones or None)] in effect at `when` (aware datetime)."""
+        from bisect import bisect_right
+        out = []
+        for polygon, parts in self._events:
+            gov = {}
+            for part, (sents, seq) in parts.items():
+                i = bisect_right(sents, when) - 1
+                if i < 0:
+                    continue
+                m = seq[i]
+                if m.terminal or when >= m.end:
+                    continue
+                gov.setdefault(m.id, (m, []))[1].append(part)
+            for m, zs in gov.values():
+                out.append((m, None if polygon else frozenset(zs)))
+        for m in self._loose:
+            if m.sent <= when < m.end:
+                out.append((m, None if self._is_polygon(m.event, m.geom)
+                            else frozenset(m.zones)))
+        return out
+
+    def at(self, when):
+        """The alert records in effect at `when`, severe last (a new list;
+        the records are shared between the moments that hold them)."""
+        held = self.in_effect(when)
+        sig = frozenset((m.id, zs) for m, zs in held)
+        if sig not in self._moments:
+            alerts = []
+            for m, zs in held:
+                alerts += self._records_for(m, zs)
+            alerts.sort(key=lambda a: a["rank"])
+            self._moments[sig] = alerts
+        return list(self._moments[sig])
+
+    def _records_for(self, m, zones):
+        k = (m.id, zones)
+        if k in self._records:
+            return self._records[k]
+        if zones is None:
+            recs = _build_polygon_alerts([m.f], self.extent, **self._opts)
+        elif not self.winter:
+            recs = []
+        else:
+            p = dict(m.p)
+            p["affectedZones"] = [u for u in m.p.get("affectedZones") or ()
+                                  if u.rstrip("/").split("/")[-1] in zones]
+            f = dict(m.f, properties=p)
+            try:
+                recs = _build_zone_alerts([f], self.extent, timeout=20,
+                                          **self._opts)
+            except Exception as e:
+                log.warning("Zone-based alert %s skipped (%s)", m.event, e)
+                # fetch_alerts' salvage: a coastal TC product's CAP sketch
+                # beats losing it with the zone pass.
+                recs = [a for a in _build_polygon_alerts([f], self.extent,
+                                                         **self._opts)
+                        if a["event"] in COASTAL_TC_EVENTS]
+        self._records[k] = recs
+        return recs
+
+
+def fetch_alert_timeline(extent, since, timeout=15, winter=True,
+                         statements=True, tiers=None, convective=None):
+    """An AlertTimeline for `extent` able to answer for any moment from
+    `since` (the oldest frame's time) to now; options as fetch_alerts.
+
+    The active feed is the one download that must succeed (it raises, as
+    fetch_alerts does). The history is best-effort: without it every alert
+    still appears when it was issued, but none that ended before now is on
+    any frame. The replaced messages are the last, capped step
+    (_fetch_predecessors)."""
+    now = datetime.now(timezone.utc)
+    since = min(since or now, now)
+    start = since - timedelta(hours=TIMELINE_LOOKBACK_H)
+    # Side by side: the two feeds are a second or three each.
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        hist = ex.submit(_fetch_history_features, start, now, timeout)
+        feats = _fetch_active_features(timeout=timeout)
+        try:
+            feats = feats + hist.result()
+        except Exception as e:
+            log.warning("Alert history unavailable (%s); each frame shows "
+                        "the alerts in effect now that had been issued by "
+                        "then.", e)
+    try:
+        feats = feats + _fetch_predecessors(feats, start, since, extent,
+                                            timeout=timeout)
+    except Exception as e:
+        log.warning("Replaced alert messages not fetched (%s)", e)
+    return AlertTimeline(feats, extent, winter=winter, statements=statements,
+                         tiers=tiers, convective=convective)
+
+
+# ---------------------------------------------------------------------------
 # Draw
 # ---------------------------------------------------------------------------
-def alert_legend_handles(alerts, limit=8):
+def alert_legend_handles(alerts, limit=8, fill=True):
     """Ordered (most-severe-first) legend Patches for pre-fetched `alerts`, plus
     the count of events beyond `limit`. Shared by draw_alerts' own legend and by
     callers that build ONE combined legend (e.g. the CONUS WWA product, which
-    merges these with the SPC watch/MD handles)."""
+    merges these with the SPC watch/MD handles). fill=False keys draw_alerts'
+    rims-only look."""
     seen = {}
     for a in alerts:
         seen.setdefault(a["event"], wwa_style(a["event"], a["color"]))
     ordered = sorted(seen.items(), key=lambda kv: -_SEVERITY_RANK.get(kv[0], 10))
-    handles = [mpatches.Patch(facecolor=mcolors.to_rgba(c, 0.35), edgecolor=c,
-                              linewidth=2, hatch=h, label=ev,
+    handles = [mpatches.Patch(facecolor=mcolors.to_rgba(c, 0.35 if fill else 0.0),
+                              edgecolor=c, linewidth=2,
+                              hatch=h if fill else None, label=ev,
                               linestyle="--" if _is_statement(ev) else "-")
                for ev, (c, h) in ordered[:limit]]
     return handles, max(0, len(ordered) - limit)
@@ -1944,7 +2286,7 @@ def _poly_path(ring, holes=()):
 def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
                 accent="#00BFFF", label_statements=True,
                 tag_zorder=TAG_ZORDER, label_warnings=True, label_limit=10,
-                spots=None, legend_box=None):
+                spots=None, legend_box=None, fill=True):
     """Draw pre-fetched `alerts` onto PlateCarree axis `ax`: a translucent fill
     plus a bold outline (black-stroked so it reads over both dark bed and bright
     echoes), highest-severity last. Statements (SPS/MWS) draw DASHED at a lighter
@@ -1962,6 +2304,10 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
 
     Adds a compact hazard legend unless legend=False. Returns the number of
     alerts drawn. Pure draw -- no network.
+
+    fill=False draws the rims alone: no translucent fill and no hatch, one
+    patch per ring. The NEXRAD pane's look (Evan, 2026-09-29) -- a fill
+    over reflectivity shifts the colors the echoes are read by.
 
     `spots` is a caller-owned occupancy list of (lon, lat, w, h) chip rectangles
     -- pre-seed it via seed_spots() with the city dots the host chart is about
@@ -2002,12 +2348,14 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
             path = _poly_path(ring, holes[k] if k < len(holes) else ())
             if path is None:
                 continue
-            ax.add_patch(mpatches.PathPatch(
-                path, facecolor=color, edgecolor="none",
-                alpha=fill_a, zorder=zorder, transform=ccrs.PlateCarree()))
+            if fill:
+                ax.add_patch(mpatches.PathPatch(
+                    path, facecolor=color, edgecolor="none",
+                    alpha=fill_a, zorder=zorder, transform=ccrs.PlateCarree()))
             outline = mpatches.PathPatch(
                 path, facecolor="none", edgecolor=color,
-                linewidth=lw, alpha=1.0, zorder=zorder + 0.02, hatch=hatch,
+                linewidth=lw, alpha=1.0, zorder=zorder + 0.02,
+                hatch=hatch if fill else None,
                 linestyle=ls, transform=ccrs.PlateCarree(), **_ROUND_JOIN)
             outline.set_path_effects(stroke)
             ax.add_patch(outline)
@@ -2031,7 +2379,7 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
                  "wording is in the hazard list panel.", yielded, len(tag_later))
 
     if legend and seen:
-        handles, extra = alert_legend_handles(alerts)
+        handles, extra = alert_legend_handles(alerts, fill=fill)
         title = f"Active Hazards{f'  (+{extra} more)' if extra > 0 else ''}"
         if legend_box is None:
             leg = ax.legend(handles=handles, loc="lower left", fontsize=8,

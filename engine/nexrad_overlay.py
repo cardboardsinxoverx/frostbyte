@@ -700,8 +700,9 @@ def alert_info(alert):
 
 def pair_alert_patches(alerts, patches):
     """draw_alerts adds a fill and an outline patch per drawable ring of
-    each alert, in alert order. The alert each new patch belongs to, or
-    None when the counts do not line up (then nothing is paired)."""
+    each alert, in alert order -- or the outline alone (fill=False, the
+    NEXRAD look). The alert each new patch belongs to, or None when the
+    counts fit neither (then nothing is paired)."""
     try:
         import wwa_overlay as wo
     except Exception:                                    # noqa: BLE001
@@ -712,7 +713,9 @@ def pair_alert_patches(alerts, patches):
         for k, ring in enumerate(a.get("rings") or ()):
             if wo._poly_path(ring, holes[k] if k < len(holes) else ()) is None:
                 continue
-            seq += [a, a]
-    if len(seq) != len(patches):
-        return [None] * len(patches)
-    return seq
+            seq.append(a)
+    if len(patches) == len(seq):
+        return seq
+    if len(patches) == 2 * len(seq):
+        return [a for a in seq for _ in (0, 1)]
+    return [None] * len(patches)

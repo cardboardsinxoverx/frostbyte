@@ -1256,9 +1256,11 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         try:
             # Simple keeps the polygons and drops the key band — the live
             # hazard count still rides the data bar's text.
+            # Rims only (Evan, 2026-09-29): a fill or hatch over the
+            # echoes shifts the colors they are read by.
             n_wwa = wwa_overlay.draw_alerts(
                 ax, alerts, extent_deg, legend=not simple, zorder=12.0,
-                accent=GLASS_ACCENT, legend_box=wwa_legend_box)
+                accent=GLASS_ACCENT, legend_box=wwa_legend_box, fill=False)
         except Exception as e:                           # noqa: BLE001
             log.warning("WWA draw failed: %s", e)
         pieces["wwa"] = _added(ax, snap)
@@ -2026,7 +2028,11 @@ def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
     panes all draw one) and a reflectivity threshold."""
     if stamp is None:
         stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
-    tag = 'w' if wwa else 'nw'
+    # wt: its warnings are the ones in effect at its own scan, drawn as rims
+    # (2026-09-29). A 'w' frame wore the alerts of the minute its loop was
+    # drawn, filled and hatched; replayed, it would put a warning on a
+    # storm an hour before anyone issued it.
+    tag = 'wt' if wwa else 'nw'
     try:
         key = product_row(code)[2]
     except KeyError:
@@ -2160,6 +2166,7 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
     # come in: a lane whose every download failed has nothing to draw them
     # on, and must not pull the national feed to find that out.
     wwa_job = None
+    since = min((v for v, *_ in todo if v is not None), default=None)
     if todo:
         _say("PANEL_NOTE", f"fetching {len(todo)} scans…")
         paths = {}
@@ -2175,7 +2182,7 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
                     failed = failed or e
                     continue
                 if wwa_job is None and wwa and _HAVE_WWA:
-                    wwa_job = _start_wwa_fetch(icao)
+                    wwa_job = _start_wwa_fetch(icao, since)
         ready = [(valid, paths[k], out)
                  for k, (valid, _f, _u, out) in enumerate(todo) if k in paths]
         if not ready:
@@ -2198,18 +2205,21 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
         served += _panel_render(icao, code, ready, panel_view_km, wwa,
                                 wwa_alerts, counties, threshold, aspect,
                                 pane_h, overlay, vector_map, jobs=jobs,
-                                smooth=smooth)
+                                smooth=smooth,
+                                live_from=_parse_valid(files[-1][0]))
     # The pane holds every frame just spoken, and decodes them lazily.
     _prune_cache(panel_dir(icao, code), suffix='.png', protect=served)
     _say("PANEL_DONE", len(served))
     return len(served)
 
 
-def _start_wwa_fetch(icao):
+def _start_wwa_fetch(icao, since=None):
     """The site's warnings, fetched on a thread from now: returns a call
-    that waits for them ([] on failure, or where the NWS issues none --
-    fetch_alerts reads the national feed, so a site abroad would pay for
-    it and keep nothing)."""
+    that waits for them -- a wwa_overlay.AlertTimeline reaching back to
+    `since`, the oldest frame to be drawn, so each frame can wear the
+    warnings of its own scan (_frame_alerts). [] on failure, or where the
+    NWS issues none: the feeds are national, so a site abroad would pay
+    for them and keep nothing."""
     _lat, _lon = SITES[icao][2], SITES[icao][3]
     extent = _degree_extent(_lat, _lon, 230.0)
     if not wwa_overlay.nws_alerts_can_reach(extent):
@@ -2218,8 +2228,8 @@ def _start_wwa_fetch(icao):
 
     def work():
         try:
-            box["alerts"], _ = wwa_overlay.fetch_alerts(
-                extent, winter=True, tiers=WWA_TIERS)
+            box["alerts"] = wwa_overlay.fetch_alert_timeline(
+                extent, since, winter=True, tiers=WWA_TIERS)
         except Exception as e:                           # noqa: BLE001
             log.warning("WWA fetch failed (%s); frames render without.", e)
     t = threading.Thread(target=work, name="panel-wwa", daemon=True)
@@ -2229,6 +2239,33 @@ def _start_wwa_fetch(icao):
         t.join()
         return box.get("alerts") or []
     return wait
+
+
+# How fresh a loop's newest scan must be to wear the warnings in effect as
+# it is drawn rather than at its scan (_frame_alerts).
+LIVE_EDGE_S = 15 * 60
+
+
+def _frame_alerts(alerts, valid, live_from=None):
+    """The alerts one frame wears. From a timeline (_start_wwa_fetch):
+    those in effect at the frame's scan, so a loop's polygons appear as
+    they were issued, change shape with each update and go when they were
+    cancelled or ran out (Evan, 2026-09-29: "the warnings should trail
+    with the loop"). The newest frame -- its scan at or after `live_from`
+    and under LIVE_EDGE_S old -- takes the moment it is drawn instead: a
+    tornado warning issued since that scan is on the picture now, not a
+    volume later, as on COD, whose newest image is drawn as its scan lands.
+    A plain list (or None) is every frame's, as before."""
+    at = getattr(alerts, "at", None)
+    if at is None:
+        return alerts
+    now = datetime.now(timezone.utc)
+    if valid is None:
+        return at(now)
+    if (live_from is not None and valid >= live_from
+            and (now - valid).total_seconds() <= LIVE_EDGE_S):
+        return at(now)
+    return at(valid)
 
 
 @contextlib.contextmanager
@@ -2254,7 +2291,7 @@ def _loop_caches():
 
 def _panel_render(icao, code, ready, panel_view_km, wwa, wwa_alerts,
                   counties, threshold, aspect, pane_h, overlay, vector_map,
-                  jobs=1, smooth=False):
+                  jobs=1, smooth=False, live_from=None):
     """panel()'s renders, newest scan first: each frame spoken as it lands.
     Returns the paths drawn.
 
@@ -2264,15 +2301,26 @@ def _panel_render(icao, code, ready, panel_view_km, wwa, wwa_alerts,
     `jobs` > 1 the rest are then drawn by that many workers forked off this
     process, which inherit all of that warm (a 24-scan loop was ~50 s one
     at a time after its first frame). Only this process speaks: a worker
-    hands its frame back and the lines stay whole."""
+    hands its frame back and the lines stay whole.
+
+    Each frame wears its own moment's warnings (_frame_alerts, `live_from`
+    its newest scan), picked here before any worker is forked, so the
+    zone unions behind them are made once."""
     tasks = list(reversed(ready))
     n = len(tasks)
     served = []
+    picked = {}
+
+    def alerts_for(valid):
+        if valid not in picked:
+            picked[valid] = _frame_alerts(wwa_alerts, valid, live_from)
+        return picked[valid]
 
     def one(valid, nids, out):
         tmp = out + ".tmp.png"
         try:
-            render_ppi(nids, icao, code, tmp, wwa=wwa, wwa_alerts=wwa_alerts,
+            render_ppi(nids, icao, code, tmp, wwa=wwa,
+                       wwa_alerts=alerts_for(valid),
                        counties=counties, style="simple", dpi=PANEL_DPI,
                        view_km=panel_view_km, threshold=threshold,
                        aspect=aspect, pane_h=pane_h, layers_to=out,
@@ -2308,6 +2356,8 @@ def _panel_render(icao, code, ready, panel_view_km, wwa, wwa_alerts,
     rest = tasks[k:] if k < n else []
     if not rest:
         return served
+    for valid, _nids, _out in rest:
+        alerts_for(valid)
     global _POOL_ONE
     _POOL_ONE = lambda i: one(*rest[i])                  # noqa: E731
     try:
@@ -2506,14 +2556,16 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
                 continue
             got.append((valid, L2Job(vol, moment, tilt, motion), out))
             if wwa_job is None and wwa and _HAVE_WWA:
-                wwa_job = _start_wwa_fetch(icao)
+                wwa_job = _start_wwa_fetch(
+                    icao, min(ref.valid for ref, _v, _o in todo))
         return sorted(got, key=lambda r: r[0])
 
     def draw(ready, wwa_alerts, jobs):
         with _loop_caches():
             return _panel_render(icao, code, ready, view_km, wwa, wwa_alerts,
                                  counties, threshold, aspect, pane_h, overlay,
-                                 vector_map, jobs=jobs, smooth=smooth)
+                                 vector_map, jobs=jobs, smooth=smooth,
+                                 live_from=vols[-1].valid)
 
     if todo:
         _say("PANEL_NOTE", f"fetching {len(todo)} Level II volumes"
@@ -2692,15 +2744,6 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
     extent_deg = _degree_extent(_lat, _lon, 230.0)
     warm_terrain_cache(extent_deg)
 
-    wwa_alerts = None
-    if wwa and _HAVE_WWA:
-        try:
-            wwa_alerts, _ = wwa_overlay.fetch_alerts(extent_deg, winter=True,
-                                                     tiers=WWA_TIERS)
-        except Exception as e:                           # noqa: BLE001
-            log.warning("WWA fetch failed (%s); loop renders without.", e)
-            wwa_alerts = []
-
     run_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     base_tag = f"{icao.lower()}_{code.lower()}_{run_stamp}"
     run_dir = f"{out_dir.rstrip('/').rstrip(os.sep)}_{run_stamp}"
@@ -2713,6 +2756,18 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
             f"Animation needs >=2 scans; THREDDS listed only {len(files)} "
             f"{code} files for {icao}.")
 
+    # Each frame wears the warnings of its own scan (_frame_alerts).
+    valids = [_parse_valid(fn) for fn, _u in files]
+    wwa_alerts = None
+    if wwa and _HAVE_WWA:
+        try:
+            wwa_alerts = wwa_overlay.fetch_alert_timeline(
+                extent_deg, min((v for v in valids if v), default=None),
+                winter=True, tiers=WWA_TIERS)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("WWA fetch failed (%s); loop renders without.", e)
+            wwa_alerts = []
+
     _emit(0.03, f"Downloading {len(files)} scans...")
     paths = {}
     with ThreadPoolExecutor(max_workers=min(8, len(files))) as ex:
@@ -2724,8 +2779,10 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
     n = len(files)
     payloads = [dict(i=i, path=paths[i], icao=icao, code=code,
                      out=os.path.join(run_dir, f"_off_{i:03d}.png"),
-                     wwa=wwa, wwa_alerts=wwa_alerts, counties=counties,
-                     style=style, threshold=threshold, smooth=smooth)
+                     wwa=wwa, wwa_alerts=_frame_alerts(wwa_alerts, valids[i],
+                                                       valids[-1]),
+                     counties=counties, style=style, threshold=threshold,
+                     smooth=smooth)
                 for i in range(n)]
     rendered = {}
     workers = _radar_worker_count(n)
@@ -2760,7 +2817,7 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
             i = p['i']
             try:
                 render_ppi(p['path'], icao, code, p['out'], wwa=wwa,
-                           wwa_alerts=wwa_alerts, counties=counties,
+                           wwa_alerts=p['wwa_alerts'], counties=counties,
                            style=style, threshold=threshold, smooth=smooth)
                 rendered[i] = p['out']
             except Exception as e:                       # noqa: BLE001

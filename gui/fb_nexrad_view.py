@@ -340,7 +340,9 @@ class Overlay:
             if path.isEmpty():
                 continue
             items.append((it.get("z", 12.0), "poly", (path, it)))
-            if it.get("info") and it.get("fill"):
+            # The rim answers too: the NEXRAD polygons are drawn without a
+            # fill since 2026-09-29, and hit() says each product once.
+            if it.get("info"):
                 self.hits.append((path, it["info"]))
         for it in spec.get("lines") or ():
             if "mark" in it:

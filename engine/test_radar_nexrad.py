@@ -322,13 +322,13 @@ def test_panel_cache_slots_key_on_the_warning_overlay():
     w = rn.panel_frame_path('KLOT', 'N0B', v, True)
     nw = rn.panel_frame_path('KLOT', 'N0B', v, False)
     assert w != nw
-    assert os.path.basename(w) == "klot_n0b_20260907_1105_w_vcp_L.png"
+    assert os.path.basename(w) == "klot_n0b_20260907_1105_wt_vcp_L.png"
     assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw_vcp_L.png"
     # velocity drawn before the knots fix must never be replayed, and no
     # product that folds replays a frame drawn before folds were painted
     assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_bv_rf2_vcp_L.png")
-    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf2_vcp_L.png")
-    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf2_vcp_L.png")
+    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_wt_rf2_vcp_L.png")
+    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_wt_rf2_vcp_L.png")
     # a frame whose labels ride beside it never shares a slot with one
     # that has them baked in
     assert rn.panel_frame_path('KLOT', 'N0B', v, True, overlay=True) == \
@@ -415,9 +415,9 @@ def _panel_rig(monkeypatch, tmp_path, icao, scans, cached, download=None):
             return download(fname)
         return str(tmp_path / fname)
 
-    def fake_fetch_alerts(extent, **kw):
+    def fake_fetch_alerts(extent, since=None, **kw):
         events.append(("fetch_alerts",))
-        return [], "12:00 UTC"
+        return []
 
     def fake_render(nids, icao_, code, out, wwa=True, wwa_alerts=None, **kw):
         events.append(("render", nids[-9:-5], wwa_alerts))
@@ -425,7 +425,8 @@ def _panel_rig(monkeypatch, tmp_path, icao, scans, cached, download=None):
             f.write(b"png")
 
     monkeypatch.setattr(rn, "download_nids", fake_download)
-    monkeypatch.setattr(rn.wwa_overlay, "fetch_alerts", fake_fetch_alerts)
+    monkeypatch.setattr(rn.wwa_overlay, "fetch_alert_timeline",
+                        fake_fetch_alerts)
     monkeypatch.setattr(rn, "render_ppi", fake_render)
     monkeypatch.setattr(rn, "_panel_window_km", lambda p: 230.0)
     monkeypatch.setattr(rn, "_say", lambda tag, *parts: events.append(
@@ -449,7 +450,7 @@ def test_cached_frames_replay_before_any_scan_or_warning_is_fetched(
                         cached=["1100", "1105"])
     assert rn.panel("KFFC", "N0B", 3) == 3
     cached = _at(events, lambda e: e[0] == "PANEL_FRAME"
-                 and e[2].endswith(("_1100_w_vcp_L.png", "_1105_w_vcp_L.png")))
+                 and e[2].endswith(("_1100_wt_vcp_L.png", "_1105_wt_vcp_L.png")))
     fetched = _at(events, lambda e: e[0] in ("download", "fetch_alerts"))
     assert len(cached) == 2 and fetched
     assert max(cached) < min(fetched), events
@@ -554,6 +555,51 @@ def test_a_site_the_nws_does_not_cover_renders_without_asking_it(
     renders = [e for e in events if e[0] == "render"]
     assert [e[1] for e in renders] == ["1105", "1100"]
     assert all(e[2] == [] for e in renders)
+
+
+class _Clock:
+    """A stand-in AlertTimeline: at(when) answers with the moment asked."""
+
+    def __init__(self):
+        self.asked = []
+
+    def at(self, when):
+        self.asked.append(when)
+        return [when]
+
+
+def test_each_frame_wears_the_warnings_of_its_own_scan(monkeypatch, tmp_path):
+    """Evan, 2026-09-29: "the warnings should trail with the loop". The
+    lane asks the timeline from the oldest frame it will draw, and every
+    render gets the alerts in effect at its own scan -- not one list, this
+    minute's, on all of them."""
+    events = _panel_rig(monkeypatch, tmp_path, "KAMA",
+                        scans=["1100", "1105", "1110"], cached=["1100"])
+    clock = _Clock()
+    since = []
+    monkeypatch.setattr(rn.wwa_overlay, "fetch_alert_timeline",
+                        lambda extent, s=None, **kw: since.append(s) or clock)
+    assert rn.panel("KAMA", "N0B", 3) == 3
+    assert since == [rn._parse_valid("x_20260917_1105.nids")]
+    renders = {e[1]: e[2] for e in events if e[0] == "render"}
+    assert set(renders) == {"1105", "1110"}
+    for hhmm, alerts in renders.items():
+        assert alerts == [rn._parse_valid(f"x_20260917_{hhmm}.nids")]
+
+
+def test_the_newest_fresh_scan_wears_the_warnings_out_now():
+    """A warning issued since the newest scan is on that frame now, as on
+    COD (drawn as its scan lands) -- not a volume later. Only the newest,
+    and only while its scan is fresh; a plain list is every frame's."""
+    now = _dt.datetime.now(_dt.timezone.utc)
+    fresh, older = now - _dt.timedelta(minutes=4), now - _dt.timedelta(minutes=9)
+    clock = _Clock()
+    assert rn._frame_alerts(clock, fresh, live_from=fresh)[0] >= now
+    assert rn._frame_alerts(clock, older, live_from=fresh) == [older]
+    stale = now - _dt.timedelta(seconds=rn.LIVE_EDGE_S + 60)
+    assert rn._frame_alerts(clock, stale, live_from=stale) == [stale]
+    assert rn._frame_alerts(clock, fresh) == [fresh]
+    assert rn._frame_alerts(["x"], fresh, live_from=fresh) == ["x"]
 
 
 def test_the_warning_gate_reaches_every_site_the_nws_covers():
@@ -1118,7 +1164,7 @@ def test_pane_drawn_frames_are_the_panes_shape_and_keyed_apart():
     v = _dt.datetime(2026, 9, 21, 12, 0, tzinfo=_dt.timezone.utc)
     p = rn.panel_frame_path('KHTX', 'N0B', v, True, view_km=300, aspect=2.5,
                             pane_h=300)
-    assert p.endswith("_w_r300_a2p5_p300_vcp_L.png")
+    assert p.endswith("_wt_r300_a2p5_p300_vcp_L.png")
     assert rn.panel_frame_path('KHTX', 'N0B', v, True, view_km=300) != p
 
 
