@@ -2112,7 +2112,7 @@ def _nomads_idx_blob(extra_params, fhr):
     # is downloaded once, from the file that also has the rest of the set.
     probe_both = bool(md.get('idx_probe_both'))
     seen = set()
-    out = []
+    jobs = []
     for which, is_prs in (('prs', True), ('sfc', False)):
         levs = (set(levels) if probe_both else
                 {l for l in levels
@@ -2146,18 +2146,70 @@ def _nomads_idx_blob(extra_params, fhr):
             else:
                 spans.append([off, end])
         for off, end in spans:
-            def go(off=off, end=end):
-                r = requests.get(url, timeout=180, headers={
-                    'Range': f"bytes={off}-{'' if end is None else end - 1}"})
-                r.raise_for_status()
-                return r.content
-            out.append(_retry(go, 'NOMADS byte range'))
-    blob = b''.join(out)
+            jobs.append((url, off, end))
+    # SIDE BY SIDE. A surface frame is an index read and four or five
+    # ranges; one after another, each behind _throttle()'s gap, the pacing
+    # alone was most of a 15 s frame. The machine-wide NOMADS gate
+    # (fb_nomads, hooked into requests) still meters the host, so the ranges
+    # here go unpaced by this process. Nothing is left running on return:
+    # the engine forks after frame 0.
+    blob = b''.join(_idx_pull_spans(jobs))
     if not blob.startswith(b'GRIB'):
         raise RuntimeError(f"{md['label']}: the index for F{int(fhr):03d} "
                            f"lists none of {sorted(wanted)} at "
                            f"{sorted(levels)}.")
     return blob
+
+
+def _idx_pull_spans(jobs):
+    """[(url, off, end|None)] -> the bytes of each, in order."""
+    def one(job):
+        url, off, end = job
+
+        def go(off=off, end=end):          # defaults: tests read the range here
+            r = requests.get(url, timeout=180, headers={
+                'Range': f"bytes={off}-{'' if end is None else end - 1}"})
+            r.raise_for_status()
+            return r.content
+        return _retry(go, 'NOMADS byte range', pace=False)
+
+    if len(jobs) <= 1:
+        return [one(j) for j in jobs]
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(4, len(jobs))) as ex:
+        return list(ex.map(one, jobs))
+
+
+# What this process asked the NOMADS roads for, as (hours from FHR, params,
+# box). Frame 0 fills it; the next piece's prefetch child replays it over
+# its own hours (_prefetch_child), the way the THREDDS windows and the ECMWF
+# requests are replayed -- the NOMADS models had nothing replayed, so every
+# piece of a NAM nest or RRFS fan started cold and every worker fetched its
+# own frame.
+_NOMADS_REQS = []
+
+
+def _note_nomads_request(extra_params, fhr, box):
+    try:
+        d = int(fhr) - int(FHR)
+    except (TypeError, ValueError):
+        return
+    rec = (d, dict(extra_params), dict(box) if box else None)
+    if rec not in _NOMADS_REQS:
+        _NOMADS_REQS.append(rec)
+
+
+def _nomads_replayable():
+    """The recorded requests the prefetch child may ask for another hour. A
+    `_time_re` that spells ONE hour's window ('6-12 hour acc fcst') is that
+    hour's alone and is skipped; the run-total pattern ('0-\\d+ ... acc')
+    names no hour and goes."""
+    out = []
+    for d, params, box in _NOMADS_REQS:
+        if re.search(r'\d+-\d+', str(params.get('_time_re') or '')):
+            continue
+        out.append((d, params, box))
+    return out
 
 
 def _nomads_grib_blob(extra_params, fhr, box=None):
@@ -2169,6 +2221,7 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
     190. `box` overrides the standard CONUS window for callers that know the
     map area up front — worth doing when the request is 26 levels deep."""
     md = _md()
+    _note_nomads_request(extra_params, fhr, box)
     if md.get('idx'):
         ck = _fc_cache().key(_model_tag(), RUN_DT, 'grib',
                              dict(extra_params, fhr=int(fhr), road='idx',
@@ -2374,7 +2427,13 @@ def _nomads_surface(extent):
         params = {'lev_2_m_above_ground': 'on', 'lev_10_m_above_ground': 'on',
                   'var_TMP': 'on', 'var_DPT': 'on', 'var_RH': 'on',
                   'var_WIND': 'on', 'var_WDIR': 'on'}
-    path = _nomads_grib(params, FHR)
+    # THE SECTOR, not the CONUS BOX. This asked the grib filter for the whole
+    # nest every frame and cropped at home: 18.5 MB and ~20 s of CGI time a
+    # frame on the NAM nest (measured 2026-10-01), paid by every frame
+    # worker, where the Southeast sector is 4.8 MB and 3.5 s. Same cushion
+    # the HRRR wrfsfc side door (_hrrr_wrfsfc) and the THREDDS series use;
+    # the .idx road ignores the box (whole-domain messages) and is unchanged.
+    path = _nomads_grib(params, FHR, box=_fetch_box())
     try:
         msgs = _read_grib_messages(path)
 
@@ -3204,7 +3263,8 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
             ec = list(fb_ecmwf_open.REQUESTS)
         except Exception:                                     # noqa: BLE001
             ec = []
-    if not hours2 or not (levels or series or ec):
+    nm = _nomads_replayable() if _md()['kind'] == 'nomads_filter' else []
+    if not hours2 or not (levels or series or ec or nm):
         return None
     sys.stdout.flush()
     sys.stderr.flush()
@@ -3224,15 +3284,26 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
         # Silent: the rota parses this process's output line by line.
         logging.disable(logging.CRITICAL)
         sys.stdout = open(os.devnull, 'w')
-        _prefetch_child(hours2, levels, series, ec, hour0)
+        _prefetch_child(hours2, levels, series, ec, hour0, nm)
     except BaseException:                                     # noqa: BLE001
         code = 1
     finally:
         os._exit(code)
 
 
-def _prefetch_child(hours2, levels, series, ec, hour0):
+def _prefetch_child(hours2, levels, series, ec, hour0, nm=()):
     global HOURS_SPAN
+    # The NOMADS frames first, in hour order: the next piece renders them in
+    # that order, and the child has the piece's render time plus 25 s.
+    for h in hours2:
+        for d, params, box in nm:
+            fh = int(h) + int(d)
+            if fh < 0:
+                continue
+            try:
+                _nomads_grib_blob(params, fh, box=box)
+            except Exception:                                 # noqa: BLE001
+                pass
     if (levels or series) and len(hours2) > 1 and RUN_DT is not None:
         HOURS_SPAN = (RUN_DT + timedelta(hours=hours2[0]),
                       RUN_DT + timedelta(hours=hours2[-1]))
