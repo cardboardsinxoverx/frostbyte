@@ -28227,7 +28227,11 @@ class WeatherLauncherApp(QMainWindow):
                                      "Collision-free: density follows the "
                                      "zoom like the city labels. The obs are "
                                      "assimilated into the contours either "
-                                     "way; this only draws them.")
+                                     "way; this only draws them. With the "
+                                     "models up, the gridded wind barbs, the "
+                                     "lattice temperature stamps and the "
+                                     "county lines stand down: the stations "
+                                     "carry the wind and the temperature.")
         overlayrow.addWidget(self.metar_models)
         # Road overlay on every regional chart (CONUS, the SPC sub-sectors and
         # all 9 OCONUS adapters). ON by default -- that is the historical

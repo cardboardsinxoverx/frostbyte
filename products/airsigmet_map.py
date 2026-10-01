@@ -504,10 +504,10 @@ def generate_map(region='conus', hazard='all', out_path=None):
         ax.scatter([c['lon'] for c in vis], [c['lat'] for c in vis], color=CITY_DOT_COLOR,
                    s=25, edgecolors='black', linewidths=0.5, transform=ccrs.PlateCarree(), zorder=12)
         for c in vis:
-            # The house city name (weather_maps.CITY_STYLE): FrostByte cyan,
+            # The house city name (weather_maps.CITY_STYLE): ice #AEE6FF,
             # 10 pt normal weight, in a 1.8 px black casing.
             ax.text(c['lon'] + 0.4, c['lat'] - 0.4, c['name'], transform=ccrs.PlateCarree(),
-                    color='#00BFFF', fontsize=10, weight='normal', ha='left', va='top',
+                    color='#AEE6FF', fontsize=10, weight='normal', ha='left', va='top',
                     zorder=12, path_effects=[pe.withStroke(linewidth=1.8,
                                                            foreground='black'),
                                              pe.Normal()])

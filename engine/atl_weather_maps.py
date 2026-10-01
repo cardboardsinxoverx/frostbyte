@@ -1266,7 +1266,7 @@ def run_mslp():
     except Exception as e:
         logging.error(f"Tropical waves overlay failed: {e}")
 
-    if g_u is not None and g_v is not None:
+    if g_u is not None and g_v is not None and not wm.stations_carry('barbs'):
         skip = wm.surface_barb_skip(grid_x, ATL_EXTENT)   # twice the thickness chart's count
         wm.barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
                                g_u[::skip, ::skip], g_v[::skip, ::skip],
@@ -1308,7 +1308,7 @@ def run_mslp():
     # GUI's Temps switch). LAST of the in-map furniture, and that is the whole
     # contract: a stamp drops itself where a label, a dot or an H/L already is,
     # so everything it has to miss has to be on the axes before it runs.
-    if wm.DRAW_TEMP_STAMPS and g_temp is not None:
+    if wm.DRAW_TEMP_STAMPS and g_temp is not None and not wm.stations_carry('stamps'):
         # MEASURED first, model second. The METAR numbers claim their slots,
         # then the lattice fills whatever is left -- which over land is the
         # gaps between stations and over water is everything. Guarded to F000

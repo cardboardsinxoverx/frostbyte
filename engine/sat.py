@@ -1715,7 +1715,8 @@ CITY_LABEL_GID = 'fb-city-label'
 
 
 def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift=0.0,
-                     color=CITY_LABEL_COLOR, weight='normal', stroke_lw=1.4):
+                     color=CITY_LABEL_COLOR, weight='normal', stroke_lw=1.4,
+                     stroke_color='black'):
     """City name labels that stay INSIDE the map. The old fixed offset
     (lon+0.5, lat-0.5, ha=left/va=top) let names near an edge spill onto the
     figure margin -- e.g. Havana, 0.1 deg above the CONUS composite's south
@@ -1738,7 +1739,8 @@ def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift
         dy, va = -off_y, 'top'
         if c['lat'] - lat_min < 0.06 * span_y:
             dy, va = off_y, 'bottom'
-        # zorder 12 keeps the name (which carries a black halo) ON TOP of the
+        # zorder 12 keeps the name (which carries a halo -- black here on the
+        # imagery, white when a chart hands weather_maps.CITY_STYLE) ON TOP of the
         # Interstate shields (11.5) so it stays readable in any residual overlap;
         # the shields already try to dodge the labels via draw_us_overlays.
         # `z_lift` raises the whole reference layer as one block (see
@@ -1751,7 +1753,8 @@ def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift
         t = ax.text(c['lon'] + dx, c['lat'] + dy, c['name'],
                     transform=ccrs.PlateCarree(), color=color, fontsize=fontsize,
                     weight=weight, ha=ha, va=va, zorder=12 + z_lift, clip_on=True,
-                    path_effects=[pe.withStroke(linewidth=stroke_lw, foreground='black'),
+                    path_effects=[pe.withStroke(linewidth=stroke_lw,
+                                                foreground=stroke_color),
                                   pe.Normal()])
         # Tagged, with its dot, so a layer drawn LATER that outranks a place
         # name (boxology_origin's air-mass codes) can swing the name to the

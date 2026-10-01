@@ -609,8 +609,9 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
         return
     spanx, spany = (x1 - x0) or 1.0, (y1 - y0) or 1.0
     thin = [pe.withStroke(linewidth=1.6, foreground='black'), pe.Normal()]
-    # City names wear the house city casing (weather_maps.CITY_STYLE: cyan,
-    # normal weight, 1.8 px black, 2026-09-30); islands and regions stay thin.
+    # City names wear the house city style (weather_maps.CITY_STYLE: ice
+    # #AEE6FF, normal weight, 1.8 px black, 2026-10-01); islands and regions
+    # stay cyan and thin.
     cased = [pe.withStroke(linewidth=1.8, foreground='black'), pe.Normal()]
     placed = []
     # --- collision fences from the data text already on the map ---------------------------
@@ -721,7 +722,7 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
             # marker off with it, instead of leaving a naked dot on the map.
             if not _keep(ax.text(lo + 0.006 * spanx, la + 0.004 * spany, name,
                     transform=ccrs.PlateCarree(),
-                    color=GLASS_ACCENT,
+                    color=('#AEE6FF' if _city else GLASS_ACCENT),
                     fontsize=(9.0 if _city else 8.2),
                     fontweight=('normal' if _city else 'bold'),
                     style=('normal' if _city else 'italic'),

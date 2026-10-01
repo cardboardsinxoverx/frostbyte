@@ -1523,29 +1523,34 @@ from matplotlib.patches import FancyBboxPatch
 
 GLASS_ACCENT = '#00BFFF'   # Cyan rim / highlight
 GLASS_FILL   = '#222A35'   # Cool dark slate for the frosted body
-# City NAMES, suite-wide (see place_city_label). FrostByte cyan, bold, in a
-# black casing -- the house accent the header, the frame and the key already
-# wear (Evan, 2026-09-30: "make cities frostbyte cyan wrapped in black, same
-# bold size as the isotherm text"; a few renders later, "take the bold out of
-# the cities"). Normal weight, then, at the 10 pt they always were, and a
-# 1.8 px casing rather than the contour numbers' 2.6: at normal weight a
-# casing that heavy floods the counters and the name reads as its outline
-# (sat.draw_city_labels learned the same). They were a dull warm off-white (#EFE3BE)
-# at normal weight, chosen to sit quieter than the fill; on the warm half of
-# the temperature ramp that off-white was the same value as the fill and the
-# names washed out. Cyan is the one hue the temperature ramp spends least of
-# its warm half on, so it separates from the fill and from the white isotherm
-# numbers beside it.
-CITY_LABEL_COLOR = GLASS_ACCENT    # (CITY_LABEL_FS is defined up with the barbs,
+# City NAMES, suite-wide (see place_city_label). ICE -- the pale cyan the
+# globe print already calls accent_bright -- normal weight, in a black casing.
+# Picked by Evan off a swatch sheet on 2026-10-01 (ten glyph/casing pairs
+# stamped over the warm, mid and cool patches of a Southeast surface
+# analysis) after a day of FrostByte cyan (2026-09-30: "make cities frostbyte
+# cyan wrapped in black, same bold size as the isotherm text", then "take the
+# bold out of the cities") and an hour of cyan-in-white ("i dont like that
+# contrast"). The saturated cyan vibrated against the orange half of the
+# temperature ramp; ice keeps a trace of the house accent and reads nearly as
+# white-in-black does, while the bold white isotherm numbers beside it still
+# read as a different thing. Before the cyan they were a dull warm off-white
+# (#EFE3BE) that washed out on the warm fill. 10 pt normal weight in a 1.8 px
+# casing rather than the contour numbers' 2.6: at normal weight a casing
+# that heavy floods the counters and the name reads as its outline
+# (sat.draw_city_labels learned the same).
+CITY_LABEL_ICE = '#AEE6FF'
+CITY_LABEL_COLOR = CITY_LABEL_ICE  # (CITY_LABEL_FS is defined up with the barbs,
                                    # which are measured against it)
 CITY_LABEL_WEIGHT = 'normal'
 CITY_LABEL_STROKE = 1.8
-# The same three, in the shape sat.draw_city_labels takes them: the CONUS and
+CITY_LABEL_CASING = 'black'        # the rim's color; every city drawer takes it
+# The same four, in the shape sat.draw_city_labels takes them: the CONUS and
 # sector charts draw their names through the imagery's shared overlay
 # (draw_major_cities -> sat.draw_us_overlays), which keeps its own quieter
 # style for the satellite and radar maps unless a chart hands it this.
 CITY_STYLE = {'color': CITY_LABEL_COLOR, 'weight': CITY_LABEL_WEIGHT,
-              'stroke_lw': CITY_LABEL_STROKE, 'fontsize': CITY_LABEL_FS}
+              'stroke_lw': CITY_LABEL_STROKE, 'stroke_color': CITY_LABEL_CASING,
+              'fontsize': CITY_LABEL_FS}
 
 # --- Base geographic-feature styling ---------------------------------------
 # Coastline / border / state line colors, overridable per-adapter (the WPac
@@ -1804,7 +1809,7 @@ def _draw_us_counties(ax, alpha=0.95, linewidth=0.65, zorder=3.0, halo_lw=None,
     geography BLACK, where a dotted hairline at reference alpha is invisible on
     the dark land fill and the darker data fills alike. A layer nobody can see
     is just render time. See COUNTY_COLOR."""
-    if not DRAW_US_COUNTIES:
+    if not DRAW_US_COUNTIES or stations_carry('counties'):
         return
     try:
         if not _is_us_view(ax, extent):
@@ -7878,6 +7883,26 @@ _METAR_PLOTS = False      # draw full WMO station models for the METARs that
                           # cache behind fetch_metar_obs is the global network.
 _BUOY_URL = 'https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt'
 _MS_TO_KT = 1.94384
+
+# WHAT THE STATION MODELS STAND IN FOR. A surface analysis with --metar-plots
+# used to print its wind three times (the gridded barbs, the METAR barbs, the
+# mesonet barbs) and its temperature five (the fill, the isotherm numbers, the
+# lattice stamps, the METAR plots, the mesonet plots), on top of a county web
+# that the plots then sat in -- and the Southeast with sixty stations up read
+# as noise (Evan, 2026-10-01: "this chart is a little busy"). The stations ARE
+# the wind and the temperature at a point; what a reader who asked for them
+# loses by dropping the model's barbs and the lattice is nothing. Counties go
+# with them because a 5 pt station plot over a dotted hairline mesh is the
+# worst of the clutter. Each layer that yields asks stations_carry(); a chart
+# without station models draws every one of them exactly as before.
+STATION_MODELS_CARRY = ('barbs', 'stamps', 'counties')
+
+
+def stations_carry(layer):
+    """True when the station models are being drawn (--metar-plots) and
+    `layer` ('barbs' = the gridded wind barbs, 'stamps' = the lattice
+    temperature stamps, 'counties' = the county lines) stands down for them."""
+    return bool(_METAR_PLOTS) and layer in STATION_MODELS_CARRY
 
 
 def fetch_buoy_obs(extent, max_age_h=2.0):
@@ -15290,7 +15315,7 @@ def register_label_anchors(points):
 
 def place_map_label(ax, lon, lat, text, color='white', extent=None, fontsize=11,
                     reach=0.5, zorder=6, avoid=True, path_effects=None,
-                    fontweight='bold', stroke_lw=None):
+                    fontweight='bold', stroke_lw=None, stroke_color='black'):
     """Stamp a point label that (a) stays INSIDE the map — near an edge the
     label flips onto its inside flank, with clip_on as a backstop, so names
     never run off the sides onto the figure background (ported from sat.py's
@@ -15342,7 +15367,7 @@ def place_map_label(ax, lon, lat, text, color='white', extent=None, fontsize=11,
     else:
         dx, dy, ha, va = viable[0]
     if path_effects is None and stroke_lw is not None:
-        path_effects = [pe.withStroke(linewidth=stroke_lw, foreground='black'),
+        path_effects = [pe.withStroke(linewidth=stroke_lw, foreground=stroke_color),
                         pe.Normal()]
     ax.text(lon + dx, lat + dy, text, color=color, fontsize=fontsize,
             fontweight=fontweight, ha=ha, va=va, clip_on=True,
@@ -15354,7 +15379,7 @@ def place_map_label(ax, lon, lat, text, color='white', extent=None, fontsize=11,
 
 def place_city_label(ax, lon, lat, name, extent, zorder=None,
                      color=None, fontsize=CITY_LABEL_FS,
-                     stroke_lw=CITY_LABEL_STROKE):
+                     stroke_lw=CITY_LABEL_STROKE, stroke_color=None):
     """The suite-wide city NAME style, in one place.
 
     Every regional module keeps its own gazetteer (AUNZ_LOCATIONS, EU_CITIES,
@@ -15363,7 +15388,7 @@ def place_city_label(ax, lon, lat, name, extent, zorder=None,
     one. They call this instead; the knobs stay for a chart that needs an
     exception.
 
-    The style: 10 pt normal weight in FrostByte cyan (CITY_LABEL_COLOR)
+    The style: 10 pt normal weight in ice #AEE6FF (CITY_LABEL_COLOR)
     behind a 1.8 px black casing (CITY_LABEL_*). Bold was tried alongside the
     bold contour numbers and made the names the loudest thing on the chart. It was 10 pt normal in a warm off-white
     behind 1.4 px, kept deliberately quiet, and it washed out on the warm half
@@ -15372,6 +15397,7 @@ def place_city_label(ax, lon, lat, name, extent, zorder=None,
                            color=color or CITY_LABEL_COLOR, extent=extent,
                            fontsize=fontsize, fontweight=CITY_LABEL_WEIGHT,
                            stroke_lw=stroke_lw,
+                           stroke_color=stroke_color or CITY_LABEL_CASING,
                            zorder=Z_CITY_LABEL if zorder is None else zorder)
 
 
@@ -16069,7 +16095,7 @@ def generate_mslp_temp_map():
         draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
                                mcolors.Normalize(vmin=-40.0, vmax=120.0), interval=5)
         
-    if g_u is not None and g_v is not None:
+    if g_u is not None and g_v is not None and not stations_carry('barbs'):
         skip = surface_barb_skip(grid_x)   # twice the thickness chart's count
         u_kts, v_kts = g_u[::skip, ::skip], g_v[::skip, ::skip]
         barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
@@ -16144,8 +16170,9 @@ def generate_mslp_temp_map():
     # MEASURED first, model second. The METARs claim their slots, then the
     # lattice fills what is left: over land that is the gaps between stations,
     # over water it is everything, and the dot under a number is what says
-    # which of the two you are reading.
-    if DRAW_TEMP_STAMPS and g_temp is not None:
+    # which of the two you are reading. With the station models up the whole
+    # pass stands down (stations_carry): the plots print the temperature.
+    if DRAW_TEMP_STAMPS and g_temp is not None and not stations_carry('stamps'):
         # The ramp comes off the FILL ITSELF -- every number is coloured by its
         # own value, and reading cf_temp's own cmap/norm is the only way that
         # cannot drift from what was drawn.

@@ -252,7 +252,13 @@ SCRIPT_EPOCH = {"weather_maps.py": "2026-09-19-rrfs",
 #              plots 5 pt, and the save-time declutter that hides or re-places
 #              a number the frame cuts or a plot buries -- every chart (Evan:
 #              "yeah bump it")
-EPOCH_ALL = "2026-09-30"
+#   2026-10-01 city names ice #AEE6FF in black (weather_maps.CITY_STYLE), on
+#              every chart that names a city; and on every surface analysis
+#              drawn with station models, the gridded barbs, the lattice
+#              temperature stamps and the county lines stand down for them
+#              (weather_maps.stations_carry) -- Evan: "do 1 and 2 and bump
+#              the epoch"
+EPOCH_ALL = "2026-10-01"
 
 
 def refresh_s(region_key):
