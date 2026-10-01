@@ -113,3 +113,70 @@ def test_a_nomads_model_with_requests_recorded_gets_a_prefetch_child(monkeypatch
     assert fm._start_next_piece_prefetch('13-24/1', 'mslp', 1) == 4242
     assert forked == [1]
     fm._PREFETCH_PID = None
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-01, "its stuck loading": a 24-hour RRFS piece resolved 'Latest' to
+# the 06Z because the 12Z had posted through F033, not F036 -- and the rota,
+# refusing to splice two runs, waited ten minutes, twice, with twenty-one of
+# the hours on the wire. A rota lane now takes the newest cycle part-posted.
+# ---------------------------------------------------------------------------
+class _Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 10, 1, 14, 31, tzinfo=timezone.utc)
+
+
+def _posting(monkeypatch, posted_12z_through):
+    """NOMADS as it stood: the 12Z posted through `posted_12z_through`, the
+    06Z whole. Returns the list of hours probed."""
+    probed = []
+
+    class R:
+        def __init__(self, code):
+            self.status_code = code
+
+    def head(url, timeout=None, allow_redirects=True):
+        import re
+        m = re.search(r'/(\d{2})/rrfs\.t\d{2}z\.prslev\.3km\.f(\d{3})', url)
+        hh, fhr = int(m.group(1)), int(m.group(2))
+        probed.append((hh, fhr))
+        if hh == 12:
+            return R(200 if fhr <= posted_12z_through else 404)
+        return R(200)
+    monkeypatch.setattr(fm.requests, 'head', head)
+    monkeypatch.setattr(fm, 'datetime', _Clock)
+    monkeypatch.setattr(fm, 'MODEL', 'rrfs')
+    monkeypatch.setattr(fm, 'RUN_DT', None)
+    monkeypatch.setattr(fm, '_throttle', lambda: None)
+    return probed
+
+
+def test_a_rota_lane_takes_the_newest_cycle_part_posted(monkeypatch):
+    probed = _posting(monkeypatch, 33)
+    monkeypatch.setenv('FB_FRAMES_LIVE', '1')
+    fm._nomads_resolve_run(36, first_fhr=13)
+    assert fm.RUN_DT.hour == 12 and fm.RUN_DT.day == 1
+    assert fm.POSTED_TO == 33
+    assert len([p for p in probed if p[0] == 12]) <= 8, probed   # a binary search, not a walk
+
+
+def test_outside_a_lane_latest_is_still_the_cycle_that_has_the_last_hour(monkeypatch):
+    _posting(monkeypatch, 33)
+    monkeypatch.delenv('FB_FRAMES_LIVE', raising=False)
+    fm._nomads_resolve_run(36, first_fhr=13)
+    assert fm.RUN_DT.hour == 6 and fm.POSTED_TO is None
+
+
+def test_a_lane_whose_first_hour_is_not_posted_either_falls_back(monkeypatch):
+    _posting(monkeypatch, 33)
+    monkeypatch.setenv('FB_FRAMES_LIVE', '1')
+    fm._nomads_resolve_run(57, first_fhr=34)
+    assert fm.RUN_DT.hour == 6 and fm.POSTED_TO is None
+
+
+def test_a_whole_cycle_is_taken_whole(monkeypatch):
+    _posting(monkeypatch, 60)
+    monkeypatch.setenv('FB_FRAMES_LIVE', '1')
+    fm._nomads_resolve_run(36, first_fhr=13)
+    assert fm.RUN_DT.hour == 12 and fm.POSTED_TO is None

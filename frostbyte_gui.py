@@ -3229,6 +3229,7 @@ def _fan_park(owner, why=""):
         "hours": list(getattr(owner, "_fan_hours", []) or []),
         "run": getattr(owner, "_fan_run", "") or "",
         "tried": getattr(owner, "_fan_tried", None),
+        "pending": getattr(owner, "_fan_pending", None),
         "live": dict(getattr(owner, "_fan_live", None) or {}),
         "paused_at": time.time(),
         "run_s": run_s,
@@ -3240,6 +3241,7 @@ def _fan_park(owner, why=""):
     owner._fan_hours = []
     owner._fan_run = ""
     owner._fan_tried = None
+    owner._fan_pending = None
     owner._fan_live = {}
     owner._fan_run_at = 0.0
     owner._fan_run_s = 0.0
@@ -3348,6 +3350,7 @@ def _fan_unpark(owner, key=None):
     owner._fan_hours = list(rec.get("hours") or [])
     owner._fan_run = rec.get("run") or ""
     owner._fan_tried = rec.get("tried")
+    owner._fan_pending = rec.get("pending")
     owner._fan_live = dict(rec.get("live") or {})
     owner._fan_run_s = float(rec.get("run_s") or 0.0)
     owner._fan_run_at = time.time()
@@ -23004,7 +23007,8 @@ class WeatherLauncherApp(QMainWindow):
         return out
 
     def _fan_register(self, key, frames_dir, fps=8, command=None, hours=None,
-                      asked=None, run="", frames=None, tried=None):
+                      asked=None, run="", frames=None, tried=None,
+                      pending=None):
         """File a built piece of a fan, HOUR BY HOUR, under its product key.
         Returns "filed", "behind" (the piece is off an older cycle than the
         hours already filed, so nothing was), or None (nothing of THIS piece
@@ -23104,7 +23108,15 @@ class WeatherLauncherApp(QMainWindow):
         # with the declined ones, or an hour that can never render would be
         # the F213 stall all over again. (No `tried`: an engine that does not
         # say, judged the old way.)
+        #
+        # ...AND NOT POSTED YET IS NEITHER. `pending` is the engine's list of
+        # the hours its cycle had not posted when it looked (ANIM_PENDING: a
+        # rota lane took the newest cycle part-posted rather than wait on an
+        # older whole one, see forecast_maps._nomads_resolve_run). They are
+        # not skipped and not counted as lost; they stay missing, and the
+        # next piece asks for them as if for the first time.
         have = {int(x) for x in got}
+        not_yet = {int(h) for h in (pending or [])}
         skip = {h: at for h, at in self._fan_skips(rec, now_, stale_s).items()
                 if int(h) not in have}
         fails = {str(h): int(n) for h, n in (rec.get("fails") or {}).items()
@@ -23112,7 +23124,7 @@ class WeatherLauncherApp(QMainWindow):
         on_ladder = None if tried is None else {int(h) for h in tried}
         for h in (asked or []):
             h = int(h)
-            if h in have:
+            if h in have or h in not_yet:
                 continue
             if on_ladder is not None and h in on_ladder:
                 fails[str(h)] = fails.get(str(h), 0) + 1
@@ -23588,6 +23600,7 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_hours = []             # what the engine says it rendered
         self._fan_run = ""               # ...and which model cycle (ANIM_RUN)
         self._fan_tried = None           # ...and the hours it tried (ANIM_HOURS)
+        self._fan_pending = None         # ...and the ones its cycle had not posted
         self._fan_run_at = time.time()
         self._fan_run_s = 0.0
         deadlines = getattr(self, "_fan_deadlines", None)
@@ -23712,6 +23725,12 @@ class WeatherLauncherApp(QMainWindow):
         m = re.search(r"^ANIM_HOURS ([\d,]+)\s*$", chunk, re.M)
         if m:
             self._fan_tried = [int(t) for t in m.group(1).split(",") if t]
+        # ...and the hours its cycle had NOT POSTED YET (ANIM_PENDING): a
+        # lane that took the newest cycle part-posted rather than an older
+        # whole one. Neither declined nor lost -- simply asked for again.
+        m = re.search(r"^ANIM_PENDING ([\d,]+)\s*$", chunk, re.M)
+        if m:
+            self._fan_pending = [int(t) for t in m.group(1).split(",") if t]
         run = getattr(self, "_fan_run", "")
         landed = False
         for m in re.finditer(r"^ANIM_FRAME (\d+) (\d+) (.+)$", chunk, re.M):
@@ -23881,12 +23900,14 @@ class WeatherLauncherApp(QMainWindow):
             (ln.split()[1] for ln in lines
              if re.match(r"ANIM_RUN \d{10}\s*$", ln)), "")
         tried = getattr(self, "_fan_tried", None)
+        pending = getattr(self, "_fan_pending", None)
         self._fan_proc = None
         self._fan_spec = None
         self._fan_out = []
         self._fan_hours = []
         self._fan_run = ""
         self._fan_tried = None
+        self._fan_pending = None
         self._fan_live = {}
         if proc is not None:
             try:
@@ -23942,7 +23963,8 @@ class WeatherLauncherApp(QMainWindow):
                                    os.path.dirname(next(iter(announced.values()))),
                                    spec["fps"], command=spec["command"],
                                    hours=made, asked=spec.get("hours"),
-                                   run=run, frames=announced, tried=tried)
+                                   run=run, frames=announced, tried=tried,
+                                   pending=pending)
             # A ↻ Build pledge ends at a failure: it would otherwise walk the
             # cooldown ladder past the budget for good, with the switch off.
             (getattr(self, "_fan_pledged", None) or set()).discard(spec["key"])
@@ -23956,7 +23978,8 @@ class WeatherLauncherApp(QMainWindow):
         filed = self._fan_register(spec["key"], fdir, spec["fps"],
                                    command=spec["command"], hours=made,
                                    asked=spec.get("hours"), run=run,
-                                   frames=announced, tried=tried)
+                                   frames=announced, tried=tried,
+                                   pending=pending)
         if filed is None:
             # RENDERED, BUT NOTHING FILED: no frame of the piece could be put
             # on an hour. Announcing "Pre-built" and going straight back for

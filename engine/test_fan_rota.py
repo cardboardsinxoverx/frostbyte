@@ -1697,3 +1697,48 @@ def test_an_sref_window_starts_at_its_width(card):
     assert spec["hours"][0] == 24 and spec["hours"][-1] == 48
     _ens_card(card, "SREF Mean 2 m Temperature", "SREF")
     assert card._fcst_anim_spec()[0]["hours"][0] == 0
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-01 — "its stuck loading": a piece whose cycle had not posted its
+# far hours. The engine takes the newest cycle part-posted in a rota lane and
+# says which hours were not there yet (ANIM_PENDING); those are a third
+# state -- neither declined nor lost -- and are simply asked for again.
+# ---------------------------------------------------------------------------
+def test_an_hour_the_cycle_has_not_posted_is_neither_declined_nor_lost(card,
+                                                                       tmp_path):
+    card.fcst_step.setCurrentText("3")
+    card.fcst_rng.set_handles(0, 12)               # asked: 0 3 6 9 12
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    d = _frames(tmp_path, "anim_fcst_gfs_vort500_p", 3)
+    landed = {0: str(d / "frame_000.png"), 3: str(d / "frame_001.png"),
+              6: str(d / "frame_002.png")}
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"], landed)
+    card._fan_tried = [0, 3, 6]                    # the cycle reached F006
+    card._fan_pending = [9, 12]                    # ...and had not posted these
+    card._fan_done(spec, 0, proc)
+    warm = card._fan_lookup(spec["key"])
+    assert sorted(warm["hours"]) == [0, 3, 6]
+    assert warm["skip"] == set(), "an hour not posted yet was filed as declined"
+    assert not (card._fan_index()[spec["key"]].get("fails") or {}), \
+        "an hour not posted yet was counted as lost"
+    nxt = card._fan_next_piece(spec)
+    assert nxt is not None and nxt["hours"][0] == 9, \
+        "the hours the cycle had not posted were not asked for again"
+
+
+def test_the_lane_hears_the_hours_the_cycle_had_not_posted(card):
+    class _P:
+        def __init__(self, text):
+            self._t = text.encode()
+
+        def readAllStandardOutput(self):
+            return self._t
+    spec, _why = card._fcst_anim_spec()
+    card._fan_spec, card._fan_out, card._fan_hours = spec, [], []
+    card._fan_live, card._fan_run, card._fan_tried = {}, "", None
+    card._fan_pending = None
+    card._fan_read(_P("ANIM_RUN 2026100112\nANIM_HOURS 13,14,15\nANIM_PENDING 16,17\n"))
+    assert card._fan_tried == [13, 14, 15]
+    assert card._fan_pending == [16, 17]

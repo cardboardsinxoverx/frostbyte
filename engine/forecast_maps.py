@@ -1907,19 +1907,75 @@ def fetch_thredds_upper(level):
 NOMADS_CGI = 'https://nomads.ncep.noaa.gov/cgi-bin/'
 
 
-def _nomads_resolve_run(need_fhr=0):
+# The hour the active NOMADS cycle has posted THROUGH when it was taken
+# part-posted (see _nomads_resolve_run); None when the whole ask is on the
+# wire. main() drops the hours past it and announces them as ANIM_PENDING.
+POSTED_TO = None
+
+
+def _rota_lane():
+    """Is this process a fan rota lane? The rota sets FB_FRAMES_LIVE, and it
+    is the one caller that can file part of a piece and ask for the rest."""
+    return bool(os.environ.get("FB_FRAMES_LIVE"))
+
+
+def _nomads_hour_posted(run, fhr):
+    """Is this cycle's file for hour ``fhr`` on NOMADS? HEADs the .idx."""
+    md = _md()
+    args = _nomads_path_args(run, fhr)
+    url = (md['pub'].format(**args)
+           + md['file_tpl'].format(**args) + '.idx')
+    try:
+        def go():
+            return requests.head(url, timeout=20, allow_redirects=True).status_code
+        return _retry(go, 'NOMADS probe', tries=2) == 200
+    except Exception:
+        return False
+
+
+def _nomads_posted_to(run, lo, hi, step):
+    """The last hour of ``run`` on the wire, knowing ``lo`` is posted and
+    ``hi`` is not: a binary search of .idx HEADs on the model's ladder, so a
+    24-hour piece costs five probes, not twenty-four."""
+    lo, hi = int(lo), int(hi)
+    while hi - lo > step:
+        mid = lo + ((hi - lo) // 2) // step * step
+        if mid <= lo:
+            break
+        if _nomads_hour_posted(run, mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _nomads_resolve_run(need_fhr=0, first_fhr=None):
     """Newest cycle whose file FOR THE HOUR BEING ASKED is posted (probe the
     tiny .idx). The first hour used to stand for the whole run, which is true
     of a model that lands all at once and false of one that posts for two
     hours: the GEFS mean's F000 is up long before its F108, and "latest"
     picked a cycle that could not answer the chart. Only models read down the
     .idx road are asked about the far hour; the filter models keep the probe
-    they have always had."""
-    global RUN_DT
+    they have always had.
+
+    IN A ROTA LANE, PART OF A CYCLE IS WORTH HAVING. The rota builds a fan a
+    piece at a time, each piece resolving 'Latest' for itself, and refuses a
+    piece drawn off an older cycle than the hours already filed. So while the
+    12Z RRFS was posting (F033 up at 1431Z) its F013-F036 piece resolved to
+    the 06Z, was refused, and waited ten minutes -- twice -- with twenty-one
+    of its hours on the wire the whole time (Evan, 2026-10-01: "its stuck
+    loading"). A lane that asks for a window whose FIRST hour the newest
+    cycle has posted takes that cycle, finds how far it reaches
+    (_nomads_posted_to -> POSTED_TO), and main() files what is there and
+    announces the rest as pending. Every other caller keeps the old answer:
+    a hand-run loop wants the cycle that has its last hour."""
+    global RUN_DT, POSTED_TO
     md = _md()
+    POSTED_TO = None
     probe = md.get('first_fhr', 0)
-    if md.get('idx') and need_fhr:
-        step = max(1, _feed_step(int(need_fhr)))
+    partial = _rota_lane() and first_fhr is not None and need_fhr
+    step = max(1, _feed_step(int(need_fhr))) if need_fhr else 1
+    if (md.get('idx') or partial) and need_fhr:
         probe = max(probe, min(int(need_fhr) // step * step, md['max_fhr']))
     now = datetime.now(timezone.utc)
     for back in range(0, 2):
@@ -1928,18 +1984,19 @@ def _nomads_resolve_run(need_fhr=0):
             run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
             if run > now - timedelta(hours=2):
                 continue
-            args = _nomads_path_args(run, probe)
-            url = (md['pub'].format(**args)
-                   + md['file_tpl'].format(**args) + '.idx')
-            try:
-                def go():
-                    return requests.head(url, timeout=20, allow_redirects=True).status_code
-                if _retry(go, 'NOMADS probe', tries=2) == 200:
-                    RUN_DT = run
-                    logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ} (NOMADS)")
-                    return
-            except Exception:
-                continue
+            if _nomads_hour_posted(run, probe):
+                RUN_DT = run
+                logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ} (NOMADS)")
+                return
+            first = max(int(md.get('first_fhr', 0) or 0), int(first_fhr or 0))
+            if partial and first < probe and _nomads_hour_posted(run, first):
+                RUN_DT = run
+                POSTED_TO = _nomads_posted_to(run, first, probe, step)
+                logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ} "
+                             f"(NOMADS), posted through F{POSTED_TO:03d} so "
+                             f"far -- the hours past it are left for the "
+                             f"next ask rather than drawn off an older run.")
+                return
     raise RuntimeError(f"No recent {md['label']} cycle reachable on NOMADS.")
 
 
@@ -3250,6 +3307,8 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
     try:
         hours2 = _preflight_hours(
             _parse_fhr_spec(next_spec, MODELS[MODEL]['max_fhr']), command)
+        if POSTED_TO is not None:
+            hours2 = [h for h in hours2 if h <= POSTED_TO]
     except Exception:                                         # noqa: BLE001
         return None
     levels = [lv for (m, lv) in _TR_CACHE if m == MODEL]
@@ -11541,7 +11600,7 @@ def _apply_model_patches():
     wm.fetch_goes_wv_single = lambda *a, **k: None
 
 
-def _resolve_run(command=None, need_fhr=0):
+def _resolve_run(command=None, need_fhr=0, first_fhr=None):
     kind = _md()['kind']
     if RUN_PIN is not None:
         _apply_run_pin(command, need_fhr)
@@ -11554,7 +11613,7 @@ def _resolve_run(command=None, need_fhr=0):
     elif kind == 'ukmo':
         _ukmo_resolve_run(need_fhr)
     elif kind == 'nomads_filter':
-        _nomads_resolve_run(need_fhr)
+        _nomads_resolve_run(need_fhr, first_fhr=first_fhr)
     else:
         _ecmwf_resolve_run()
     if RUN_DT is not None:
@@ -12146,13 +12205,27 @@ def main(argv=None):
         # the wire before it counts as posted.
         _resolve_run(args.command,
                      (subh_file_hour(max(hours)) if by_minute else max(hours))
-                     if hours else 0)
+                     if hours else 0,
+                     first_fhr=(None if (by_minute or not hours)
+                                else min(hours)))
     except Exception as e:
         logging.error(f"Couldn't work out which {_md()['label']} run to use: {e}")
         sys.exit(1)
 
     hours = (subh_minutes(hours) if by_minute
              else _preflight_hours(hours, args.command))
+    # The hours the cycle has not posted yet (a rota lane that took the
+    # newest cycle part-posted, see _nomads_resolve_run): not asked for, so
+    # no frame is lost on them, and said apart from the hours the model
+    # declines (ANIM_PENDING vs ANIM_HOURS) so the rota asks for them again.
+    pending = []
+    if POSTED_TO is not None and not by_minute:
+        pending = [h for h in hours if h > POSTED_TO]
+        hours = [h for h in hours if h <= POSTED_TO]
+        if pending:
+            logging.info(f"{_md()['label']} {RUN_DT:%HZ} has not posted "
+                         + ", ".join(f"hour {h}" for h in pending)
+                         + " yet; they will be asked for again.")
     if not hours:
         _explain_no_hours(args.command)
         sys.exit(1)
@@ -12399,6 +12472,9 @@ def main(argv=None):
     # hour the model declined from one the render lost.
     if animate:
         print("ANIM_HOURS " + ",".join(str(int(h)) for h in hours), flush=True)
+        if pending:
+            print("ANIM_PENDING " + ",".join(str(int(h)) for h in pending),
+                  flush=True)
 
     made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label,
                            on_frame=_live_frame if live else None)
