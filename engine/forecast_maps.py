@@ -3247,6 +3247,7 @@ def _prefetch_child(hours2, levels, series, ec, hour0):
                 _thredds_load(lv)
             except Exception:                                 # noqa: BLE001
                 pass
+        _series_prefetch([(list(v), st, vl) for (_m, v, st, _nb, vl) in series])
         for (_m, varnames, st, _nb, vlevel) in series:
             try:
                 _thredds_series(list(varnames), need_bounds=False,
@@ -3542,61 +3543,87 @@ def _find_var(available, options):
     return None
 
 
+# The fields the THREDDS surface charts read: the name each feed spells
+# them under, and the height each sits at. NCSS pins the height axis -- without
+# the pin the 10/80 m wind reply interleaves both heights into the time axis
+# (see _thredds_series). The MSLP has no height axis at all.
+_SFC_SERIES = (
+    ('t_k', ['Temperature_height_above_ground'], 2.0),
+    ('dp_k', ['Dewpoint_temperature_height_above_ground'], 2.0),
+    ('rh', ['Relative_humidity_height_above_ground'], 2.0),
+    ('u_ms', ['u-component_of_wind_height_above_ground'], 10.0),
+    ('v_ms', ['v-component_of_wind_height_above_ground'], 10.0),
+    ('p_pa', ['Pressure_reduced_to_MSL_msl', 'MSLP_Eta_model_reduction_msl',
+              'MSLP_MAPS_System_Reduction_msl'], None),
+)
+_SFC_CHECKED = set()    # catalogs whose variable list was re-read for this set
+
+
 def _thredds_surface(extent):
-    """Surface fields off the latest THREDDS run at VALID_DT. Candidate-name
-    lists absorb the GFS/NAM/HRRR MSLP naming differences."""
+    """Surface fields off the active THREDDS run at VALID_DT -- 2 m T/Td/RH,
+    10 m wind, MSLP -- each read as a WINDOWED SERIES through _thredds_series.
+
+    This was one NCSS request a frame for the whole CONUS BOX at the model's
+    native mesh: no stride, no window, no disk cache -- the one surface fetch
+    in this file still built that way. On the HRRR that request is 40 MB and
+    UCAR takes ~48 s to cut it (measured 2026-10-01), paid again by every
+    frame worker, so a sector fan lit one square every few minutes and the
+    Charts page read as "won't load" (Evan, same day). The same six fields
+    for one hour of the sector box at the model stride are 1.6 MB and 1.4 s;
+    one variable's whole 18-hour window is 2 MB and 3.5 s, pulled once per
+    piece, kept on disk and sliced by every frame after -- the road the rest
+    of this file's instantaneous fields already ride. The display regrid is
+    0.1 deg (_surface_to_display), so the stride loses nothing that was ever
+    drawn. The windows come down side by side (_series_prefetch), and the
+    next piece's child replays them while this one renders.
+
+    Candidate-name lists absorb the GFS/NAM/HRRR MSLP naming differences. A
+    field the feed does not post (the HRRR has no 2 m RH) is None, as
+    before; an hour the run does not reach raises the same 'skipping frame'
+    error a time-snapped reply used to."""
     md = _md()
-    ds = _retry(lambda: TDSCatalog(_active_catalog()).datasets[0].subset(),
-                f"{md['label']} catalog")
-    avail = set(ds.variables)
-    t_var = _find_var(avail, ['Temperature_height_above_ground'])
-    dp_var = _find_var(avail, ['Dewpoint_temperature_height_above_ground'])
-    rh_var = _find_var(avail, ['Relative_humidity_height_above_ground'])
-    u_var = _find_var(avail, ['u-component_of_wind_height_above_ground'])
-    v_var = _find_var(avail, ['v-component_of_wind_height_above_ground'])
-    p_var = _find_var(avail, ['Pressure_reduced_to_MSL_msl',
-                              'MSLP_Eta_model_reduction_msl',
-                              'MSLP_MAPS_System_Reduction_msl'])
-    query = ds.query()
-    query.lonlat_box(**BOX)
-    query.accept('netcdf4')
-    query.add_lonlat(True)
-    query.variables(*[x for x in (t_var, dp_var, rh_var, u_var, v_var, p_var) if x])
-    if VALID_DT is not None:
-        query.time(VALID_DT)
-    data = _retry(lambda: ds.get_data(query), f"{md['label']} surface NCSS")
-    actual = _log_actual_valid(data)
-    if (actual is not None and VALID_DT is not None
-            and abs((actual - VALID_DT).total_seconds()) > 5400):
-        # NCSS snapped to a different posted hour: refuse to render old-hour
-        # data under the requested F-label (same skip rule as the upper-air
-        # path in fetch_thredds_upper).
-        raise RuntimeError(
-            f"F{FHR:03d} (valid {VALID_DT:%d %b %HZ}) is not in this run — "
-            f"the server returned {actual:%d %b %HZ}; skipping frame")
-
-    def get(name):
-        if not name:
-            return None
-        v = data.variables[name][:].squeeze()
-        if v.ndim == 3:
-            v = v[0]
-        return _unmask(v)
-
-    t_k = get(t_var)
-    lon = get('lon') if 'lon' in data.variables else get('longitude')
-    lat = get('lat') if 'lat' in data.variables else get('latitude')
-    lon2d, lat2d = _meshgrid_coords(lon, lat, t_k.shape)
-    # GFS (global 0.25°) returns longitude in 0–360; the CONUS display grid in
-    # _surface_to_display is built in −180..180, so without this wrap the
-    # western-hemisphere source points (230–300°E) never match the −125..−66
-    # grid and the coverage mask NaNs the entire field (the 'GFS lon 0-360
-    # regrid' bug). The NOMADS/grib path already wraps in _grib_subset; the
-    # regional NAM/HRRR grids are already negative so np.where is a no-op there.
-    lon2d = np.where(lon2d > 180.0, lon2d - 360.0, lon2d)
-    return dict(t_k=t_k, dp_k=get(dp_var), rh=get(rh_var),
-                u_ms=get(u_var), v_ms=get(v_var), p_pa=get(p_var),
-                lon2d=lon2d, lat2d=lat2d)
+    names = _ds_variables()
+    cat = _active_catalog()
+    if (cat not in _SFC_CHECKED
+            and any(_find_var(names, c) is None for _k, c, _v in _SFC_SERIES)):
+        # Once per catalog per process: a kept list is re-read when it lacks
+        # a name (a cycle still posting grows variables) -- but not once a
+        # frame in every worker for a field this feed will never carry.
+        names = _ds_variables(fresh=True)
+        _SFC_CHECKED.add(cat)
+    present = [(k, c, v) for k, c, v in _SFC_SERIES if _find_var(names, c)]
+    _series_prefetch([(c, None, v) for _k, c, v in present])
+    out = {k: None for k, _c, _v in _SFC_SERIES}
+    out.update(lon2d=None, lat2d=None)
+    actual = None
+    for key, cands, vlevel in present:
+        entry = _thredds_series(cands, need_bounds=False, vlevel=vlevel)
+        if entry is None or not entry['times']:
+            continue
+        i = 0
+        if VALID_DT is not None:
+            diffs = [abs((t - VALID_DT).total_seconds()) for t in entry['times']]
+            i = int(np.argmin(diffs))
+            if diffs[i] > 5400:
+                # The run does not reach this hour: refuse to render another
+                # hour's data under the requested F-label (same skip rule as
+                # the upper-air path in fetch_thredds_upper).
+                if key == 't_k':
+                    raise RuntimeError(
+                        f"F{FHR:03d} (valid {VALID_DT:%d %b %HZ}) is not in "
+                        f"this run — the server returned "
+                        f"{entry['times'][i]:%d %b %HZ}; skipping frame")
+                continue
+        if actual is None:
+            actual = entry['times'][i]
+            logging.info(f"    {md['label']} surface fields valid "
+                         f"{actual:%Y-%m-%d %HZ}.")
+        out[key] = np.asarray(
+            entry['fields'][min(i, entry['fields'].shape[0] - 1)],
+            dtype='float64')
+        if out['lat2d'] is None:
+            out['lat2d'], out['lon2d'] = entry['lat2d'], entry['lon2d']
+    return out
 
 
 # ====================================================================
@@ -4887,6 +4914,96 @@ def _hi_res_stride():
     return ms
 
 
+# Bytes _series_prefetch already pulled, under _thredds_series' own key, for
+# that function to decode on the main thread (netCDF4 is not safe across
+# threads). Popped on use, so a later miss cannot serve a stale pull.
+_S2D_RAW = {}
+
+
+def _series_query(ds, var, st, vlevel, need_bounds, box):
+    """The NCSS query one _thredds_series request sends: the fetch box, the
+    stride, the pinned height, and the window -- the variable's whole posted
+    axis (need_bounds), the animation window (HOURS_SPAN), or one hour."""
+    q = ds.query()
+    q.lonlat_box(**box)
+    q.accept('netcdf4')
+    q.add_lonlat(True)
+    q.variables(var)
+    if vlevel is not None:
+        q.vertical_level([vlevel])
+    if st > 1:
+        q.add_query_parameter(horizStride=st)
+    if need_bounds:
+        q.all_times()
+    elif HOURS_SPAN:
+        q.time_range(HOURS_SPAN[0], HOURS_SPAN[1])
+    elif VALID_DT is not None:
+        q.time(VALID_DT)
+    return q
+
+
+def _series_ck(var, st, vlevel, need_bounds, box):
+    """Disk key for one _thredds_series reply. Unchanged from the 2026-09-19
+    key: a window already on disk must still be found."""
+    return _fc_cache().key(
+        _model_tag(), RUN_DT, 'ncss',
+        {'cat': _active_catalog(), 'var': var, 'stride': st, 'box': box,
+         'vlevel': vlevel, 'bounds': bool(need_bounds),
+         'span': ([HOURS_SPAN[0], HOURS_SPAN[1]] if HOURS_SPAN and not
+                  need_bounds else None),
+         'valid': (None if (need_bounds or HOURS_SPAN) else VALID_DT)},
+        ext='nc')
+
+
+def _series_prefetch(specs):
+    """Pull the instantaneous series a product is about to read SIDE BY SIDE.
+    ``specs`` is [(varnames, stride | None, vlevel), ...]; the bytes wait in
+    _S2D_RAW for _thredds_series, which decodes them on this thread and keeps
+    them on disk as if it had pulled them itself. Same shape as
+    _ncss_prefetch, for the same reason: UCAR serves three windows at once,
+    and a surface chart reads five or six one after another. Nothing is left
+    running when this returns -- the engine forks after frame 0."""
+    n = _ncss_parallel()
+    md = _md()
+    names = _ds_variables()
+    box = _fetch_box()
+    todo, seen = [], set()
+    for varnames, stride, vlevel in specs:
+        var = _find_var(names, varnames)
+        if var is None:
+            continue
+        st = int(stride if stride is not None else md.get('stride', 1))
+        key = (MODEL, tuple(varnames), st, False, vlevel)
+        if key in _S2D_CACHE or key in _S2D_RAW or key in seen:
+            continue
+        if _fc_cache().lookup(_series_ck(var, st, vlevel, False, box),
+                              min_bytes=1024) is not None:
+            continue
+        seen.add(key)
+        todo.append((key, var, st, vlevel))
+    if n <= 1 or len(todo) < 2:
+        return
+    logging.info(f"    {md['label']}: downloading {len(todo)} series side "
+                 f"by side.")
+
+    def one(job):
+        key, var, st, vlevel = job
+        try:
+            ds = TDSCatalog(_active_catalog()).datasets[0].subset()
+            q = _series_query(ds, var, st, vlevel, False, box)
+            return key, ds.get_data_raw(q), None
+        except Exception as e:                                 # noqa: BLE001
+            return key, None, e
+
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(n, len(todo))) as ex:
+        got = list(ex.map(one, todo))
+    for key, raw, _err in got:
+        if raw:
+            _S2D_RAW[key] = raw
+        # a miss is left to _thredds_series, which retries with pacing
+
+
 def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
     """Level-free 2-D variable series off the active THREDDS model.
     ``varnames`` is a candidate list (first present in the dataset wins).
@@ -4937,21 +5054,7 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
         if not _ds:
             _ds.append(TDSCatalog(_active_catalog()).datasets[0].subset())
         ds = _ds[0]
-        q = ds.query()
-        q.lonlat_box(**box)
-        q.accept('netcdf4')
-        q.add_lonlat(True)
-        q.variables(var)
-        if vlevel is not None:
-            q.vertical_level([vlevel])
-        if st > 1:
-            q.add_query_parameter(horizStride=st)
-        if need_bounds:
-            q.all_times()
-        elif HOURS_SPAN:
-            q.time_range(HOURS_SPAN[0], HOURS_SPAN[1])
-        elif VALID_DT is not None:
-            q.time(VALID_DT)
+        q = _series_query(ds, var, st, vlevel, need_bounds, box)
         return ds.get_data_raw(q)          # raw bytes, so they can be cached
 
     def decode(data):
@@ -5000,14 +5103,7 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
                 except OSError:
                     pass
 
-    ck = _fc_cache().key(
-        _model_tag(), RUN_DT, 'ncss',
-        {'cat': _active_catalog(), 'var': var, 'stride': st, 'box': box,
-         'vlevel': vlevel, 'bounds': bool(need_bounds),
-         'span': ([HOURS_SPAN[0], HOURS_SPAN[1]] if HOURS_SPAN and not
-                  need_bounds else None),
-         'valid': (None if (need_bounds or HOURS_SPAN) else VALID_DT)},
-        ext='nc')
+    ck = _series_ck(var, st, vlevel, need_bounds, box)
     entry = None
     raw = _fc_cache().lookup(ck, min_bytes=1024)
     if raw is not None:
@@ -5024,6 +5120,17 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
         else:
             logging.info(f"    Cached {md['label']} {var} was written before "
                          f"the run finished posting; downloading it again.")
+    pulled = _S2D_RAW.pop(key, None)
+    if entry is None and pulled is not None:
+        # _series_prefetch pulled these bytes a moment ago; asking again
+        # cannot grow the window, so they are decoded here and kept as if
+        # this call had pulled them.
+        try:
+            entry = decode_bytes(pulled)
+            _fc_cache().store(ck, pulled, min_bytes=1024)
+        except Exception as e:
+            logging.debug(f"fcst_cache: prefetched {var} unreadable ({e}).")
+            entry = None
     if entry is None:
         raw = _retry(go, f"{md['label']} {var} NCSS")
         entry = decode_bytes(raw)

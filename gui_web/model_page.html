@@ -100,15 +100,21 @@ button{font-family:inherit}
   color:var(--fb-text);box-shadow:none}
 #nav div.panel.plist .lvl{margin:0 0 1px;padding:6px 4px 1px;font-size:10px;font-weight:700;
   letter-spacing:1px;color:var(--fb-cyan);border-bottom:1px solid var(--fb-border)}
-/* COD's table.runlinks: a date row, then the cycles newest-rightmost */
-#runPanel table{width:100%;border-collapse:collapse;font-size:12px;text-align:center}
-#runPanel th{padding:4px;color:var(--fb-muted);font-weight:700;border-bottom:2px solid var(--fb-border)}
-#runPanel td{height:25px;line-height:25px;cursor:pointer;color:var(--fb-text)}
-#runPanel td:hover{background:var(--fb-border);color:var(--fb-cyan)}
-#runPanel td.selected{background:var(--fb-accent);font-weight:700}
-#runPanel td.current{text-decoration:underline}
-#runPanel td.empty{cursor:default}
-#runPanel td.empty:hover{background:transparent;color:var(--fb-text)}
+/* COD's run panel: a date header, then that date's cycles oldest to newest,
+   WRAPPING. COD draws one table row per date, as wide as the longest day;
+   an hourly model posts 24 cycles a day and that row is three panels wide,
+   so it was clipped at the panel's edge -- 00Z 01Z showing from one day,
+   06Z..13Z from the next, the date headers (centered on the whole row)
+   off-screen (Evan, 2026-10-01: "06z to 01z doesnt make any sense"). A
+   strip that does not fit wraps; it never scrolls sideways. */
+#runPanel .rundate{padding:6px 8px 2px;color:var(--fb-muted);font-size:11px;font-weight:700;
+  letter-spacing:1px;border-bottom:1px solid var(--fb-border)}
+#runPanel .runcells{display:flex;flex-wrap:wrap;gap:2px;padding:4px 6px;font-size:12px}
+#runPanel .runcell{flex:0 0 auto;min-width:34px;height:25px;line-height:25px;text-align:center;
+  border-radius:4px;cursor:pointer;color:var(--fb-text)}
+#runPanel .runcell:hover{background:var(--fb-border);color:var(--fb-cyan)}
+#runPanel .runcell.selected{background:var(--fb-accent);font-weight:700}
+#runPanel .runcell.current{text-decoration:underline}
 #runPanel .item.reload{color:var(--fb-muted);font-size:11px;text-align:center}
 #runPanel .item.error{color:var(--fb-warn);font-size:11px;white-space:normal;cursor:default}
 #runPanel .item.error:hover{background:transparent;color:var(--fb-warn)}
@@ -1182,10 +1188,10 @@ function buildModels() {
   });
   qm.style.display = (S.mode === "Forecast") ? "" : "none";
 }
-/* COD's run panel: one header row per date, the cycles of that date as
-   cells newest-rightmost, the pinned one selected and the newest marked;
-   "Latest" stands alone at the top. Items may be bare labels (an older
-   host) or {label, stamp}. */
+/* COD's run panel: a header per date, the cycles of that date as cells
+   oldest to newest (wrapping, so the newest is rightmost on the last line),
+   the pinned one selected and the newest marked; "Latest" stands alone at
+   the top. Items may be bare labels (an older host) or {label, stamp}. */
 function runItems() {
   var r = S.runs || {};
   return (r.items || []).map(function (it) {
@@ -1214,28 +1220,20 @@ function buildRuns() {
       byDate[d].push(it);
     });
     dates.sort().reverse();
-    var cols = 0;
-    dates.forEach(function (d) { cols = Math.max(cols, byDate[d].length); });
-    var table = mk("table", "runtable");
     dates.forEach(function (d) {
-      var trh = mk("tr");
-      var th = mk("th", null, null, d.slice(4, 6) + "/" + d.slice(6, 8) + "/" + d.slice(2, 4));
-      th.colSpan = cols;
-      trh.appendChild(th);
-      table.appendChild(trh);
-      var tr = mk("tr");
+      p.appendChild(mk("div", null, "rundate", d.slice(4, 6) + "/" + d.slice(6, 8) + "/" + d.slice(2, 4)));
+      var row = mk("div", null, "runcells");
       var cells = byDate[d].slice().sort(function (a, b) { return a.stamp < b.stamp ? -1 : 1; });
-      for (var i = cells.length; i < cols; i++) tr.appendChild(mk("td", null, "empty", ""));
       cells.forEach(function (it) {
-        var td = mk("td", "run-" + it.stamp, (it.label === cur_ ? "selected " : "") + (it.stamp === newest ? "current" : ""),
-                    it.stamp.slice(8, 10) + "Z");
-        td.title = it.label;
-        td.addEventListener("click", function () { emit({kind: "run", value: it.label}); });
-        tr.appendChild(td);
+        var cell = mk("div", "run-" + it.stamp,
+                      "runcell" + (it.label === cur_ ? " selected" : "") + (it.stamp === newest ? " current" : ""),
+                      it.stamp.slice(8, 10) + "Z");
+        cell.title = it.label;
+        cell.addEventListener("click", function () { emit({kind: "run", value: it.label}); });
+        row.appendChild(cell);
       });
-      table.appendChild(tr);
+      p.appendChild(row);
     });
-    p.appendChild(table);
   }
   /* a listing that failed says so HERE, where it was asked for — never in a
      dialog over whatever the reader went on to do meanwhile */
