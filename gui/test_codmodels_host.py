@@ -1512,11 +1512,14 @@ def test_saving_a_pane_frame_renders_the_hour_again_at_full_size(host,
     assert cmd[cmd.index("--run") + 1] == "2026091900", \
         "the saved chart must be off the cycle that was on screen"
     assert "full size" in mb._status and "Rendering F012" in mb._status
+    assert "15 s" not in mb._status, "no promised number: the page keeps time instead"
+    assert mb._save_clock is not None and mb._save_clock.isActive()
 
     out = tmp_path / "fcst_gfs_mslp_f012.png"
     out.write_bytes(b"PNG...")
     done(str(out), "")
-    assert "Saved F012 at full size" in mb._status
+    assert "Saved F012 at full size in 0:0" in mb._status
+    assert mb._save_clock is None
     assert popped == [([str(out)], "Model Frame (F012)")]
     done(None, "the render exited 1")
     assert "Could not save F012" in mb._status and "exited 1" in mb._status

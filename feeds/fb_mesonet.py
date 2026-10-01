@@ -49,11 +49,22 @@ WHAT COMES BACK
     blend keeps its model wind, as it does with the METARs.
 
 COST
-    The table is the whole of IEM's current conditions: about 47,000 stations
-    and 50 MB of JSON, 30 to 60 seconds to arrive. It is fetched at most once
-    every CACHE_TTL_S across every process on the machine (a lock serializes
-    the lanes, the loser reads what the winner wrote) and kept on disk in the
-    compact form below, about 1.5 MB.
+    IEM's whole current-conditions table is about 47,000 stations and 54 MB
+    of JSON, served uncompressed at well under a megabyte a second: 30 s on
+    a good day and, on 2026-10-01, 45 s to get 22 MB of it before the pass
+    gave up -- for every surface chart, all afternoon, with nothing to show.
+    A request for ONE network answers in under a second, so the table is
+    pulled a network at a time (pull: the DCP and RWIS network of each
+    state, province and country, plus the fixed few; a few side by side)
+    and published as it grows. A network that fails keeps its last answer
+    while that answer is young enough to draw with.
+
+    NO CHART WAITS FOR IT. The pull runs in a process of its own
+    (`fb_mesonet.py --pull`, started by whichever chart first finds the
+    table older than CACHE_TTL_S and held to one at a time by a machine
+    lock); the chart draws with the table on disk, and the next chart finds
+    the fresh one. Only a chart that finds NOTHING usable on disk waits, up
+    to WAIT_S, for the pull to publish its first networks.
 """
 # --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
@@ -67,10 +78,12 @@ _fb_sources.install()
 # --- end FrostByte paths ---
 
 import os
+import sys
 import json
 import time
 import logging
 import threading
+import subprocess
 from datetime import datetime, timezone
 
 import requests
@@ -87,21 +100,24 @@ HEADERS = {"User-Agent": "FrostByte-mesonet/1.0 (weather analysis)"}
 IEM_CURRENTS = "https://mesonet.agron.iastate.edu/api/1/currents.json"
 
 CACHE_TTL_S = 1200.0       # the stations report hourly; twenty minutes is fresh
-STALE_OK_S = 5400.0        # a failed fetch may fall back this far
-FETCH_TIMEOUT_S = 150
-# ...and a WALL CLOCK on the whole download. The timeout above is per read:
-# a server trickling 50 MB at a megabyte a second passes it every time and
-# held a globe build 50 s before the connection broke anyway (2026-10-01,
-# twice in a row). Past this many seconds the pass gives up and the stale
-# table stands in, as it does for any other failure. FB_MESONET_WALL_S.
-FETCH_WALL_S = float(os.environ.get("FB_MESONET_WALL_S", "") or 45.0)
-# ...and how long a caller WAITS on a fetch someone else already has in
-# flight (the globe's warm-up thread, another lane) before drawing with the
-# table on disk. A chart that arrives at the obs pass with the pull still
-# crawling used to sit out the whole wall clock behind it (2026-10-01: a
-# 48 s globe build, 45 of them waiting on IEM). The pull goes on; whoever
-# asks next finds its answer. FB_MESONET_WAIT_S.
+STALE_OK_S = 5400.0        # a table (or one network's answer) may stand in this far
+MEMO_S = 60.0              # how long a process trusts its own last read of the table
+FETCH_TIMEOUT_S = 150      # per read, inside one request
+# A WALL CLOCK on the whole pull, and one on each network's request. The pull
+# is a background process now, so the wall is generous: it is there so a
+# server that trickles cannot hold the lock for ever. FB_MESONET_WALL_S.
+FETCH_WALL_S = float(os.environ.get("FB_MESONET_WALL_S", "") or 240.0)
+NET_WALL_S = 60.0          # one network (WMO_BUFR_SRF is the big one, ~6 MB)
+PULL_THREADS = 4           # requests side by side
+RECENT_MIN = 120           # IEM leaves older obs out; fetch_obs keeps 90 min
+KICK_MIN_S = 90.0          # a new background pull at most this often
+# ...and how long a caller that finds NOTHING usable on disk waits for the
+# pull it just started (or someone else's) to publish something. A caller
+# with a table on disk never waits. FB_MESONET_WAIT_S.
 WAIT_S = float(os.environ.get("FB_MESONET_WAIT_S", "") or 20.0)
+NETWORKS_URL = "https://mesonet.agron.iastate.edu/api/1/networks.json"
+NETWORKS_TTL_S = 86400.0   # the list of networks, kept a day
+FIXED_NETWORKS = ("WMO_BUFR_SRF", "USCRN", "SCAN", "ISUSM")
 
 # What each network is called on a chart's source line and in a globe
 # station's detail window.
@@ -164,7 +180,12 @@ def compact(rows):
     least a temperature or a dewpoint. Two networks at the same spot (to
     about a kilometer) keep the better-ranked one.
     """
-    best = {}
+    return _dedupe(_records(rows))
+
+
+def _records(rows):
+    """IEM rows -> compact records, every one kept (see compact)."""
+    out = []
     for x in rows:
         net = network_of(x.get("network"))
         if net is None:
@@ -193,8 +214,18 @@ def compact(rows):
             # network, whatever the station reported in.
             rec["ws"] = _num(x.get("sknt"), 0, 200)
             rec["wg"] = _num(x.get("gust"), 0, 250)
-        key = (round(lat, 2), round(lon, 2))
+        out.append(rec)
+    return out
+
+
+def _dedupe(recs):
+    """One record per station spot (to about a kilometer): the better-ranked
+    network, else the newer report."""
+    best = {}
+    for rec in recs:
+        key = (round(rec["lat"], 2), round(rec["lon"], 2))
         prev = best.get(key)
+        net, ts = rec["net"], rec["ts"]
         if (prev is None or _RANK[net] < _RANK[prev["net"]]
                 or (net == prev["net"] and ts > prev["ts"])):
             best[key] = rec
@@ -281,8 +312,8 @@ class _MachineLock:
 
 
 def _download(url, wall_s):
-    """The currents table as parsed JSON, or a TimeoutError once `wall_s`
-    seconds have gone by -- read in chunks so the clock can be looked at."""
+    """One request's JSON, or a TimeoutError once `wall_s` seconds have gone
+    by -- read in chunks so the clock can be looked at."""
     t0 = time.time()
     buf = bytearray()
     with requests.get(url, headers=HEADERS, stream=True,
@@ -296,14 +327,216 @@ def _download(url, wall_s):
     return json.loads(bytes(buf))
 
 
+# ===========================================================================
+# THE PULL: a network at a time, in a process of its own
+# ===========================================================================
+def _networks_path():
+    return os.path.join(CACHE_DIR, "networks.json")
+
+
+def _by_network_path():
+    return os.path.join(CACHE_DIR, "by_network.json")
+
+
+def _status_path():
+    return os.path.join(CACHE_DIR, "last_pull.json")
+
+
+def network_ids(force=False):
+    """Every IEM network this feed pulls: the DCP (HADS) and RWIS network of
+    each state, province and country, plus FIXED_NETWORKS -- from IEM's
+    network list, kept a day. The last list on disk when IEM will not give
+    one; FIXED_NETWORKS alone when there has never been one."""
+    path = _networks_path()
+    ids = None
+    try:
+        if not force and time.time() - os.path.getmtime(path) < NETWORKS_TTL_S:
+            with open(path, "r", encoding="utf-8") as f:
+                ids = json.load(f)
+    except (OSError, ValueError):
+        ids = None
+    if isinstance(ids, list) and ids:
+        return [str(i) for i in ids]
+    try:
+        r = requests.get(NETWORKS_URL, headers=HEADERS, timeout=(20, 60))
+        r.raise_for_status()
+        rows = (r.json() or {}).get("data") or []
+        ids = sorted({str(x.get("id")) for x in rows
+                      if network_of(x.get("id")) is not None}
+                     | set(FIXED_NETWORKS))
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            tmp = path + ".%d.tmp" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(ids, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        return ids
+    except Exception as e:                                 # noqa: BLE001
+        log.warning("IEM networks list not fetched (%s)", e)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            ids = json.load(f)
+        if isinstance(ids, list) and ids:
+            return [str(i) for i in ids]
+    except (OSError, ValueError):
+        pass
+    return list(FIXED_NETWORKS)
+
+
+def _network_url(net):
+    return "%s?network=%s&minutes=%d" % (IEM_CURRENTS, net, RECENT_MIN)
+
+
+def _pull_network(net, wall_s=None):
+    """One network's current obs as compact records."""
+    rows = _download(_network_url(net),
+                     NET_WALL_S if wall_s is None else wall_s).get("data") or []
+    return _records(rows)
+
+
+def _read_by_network():
+    try:
+        with open(_by_network_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _publish(table):
+    """Write the per-network table and the deduplicated union the readers
+    use (currents.json)."""
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        path = _by_network_path()
+        tmp = path + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(table, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    recs = []
+    for v in table.values():
+        recs.extend(v.get("recs") or [])
+    _write_disk(_dedupe(recs))
+
+
+def pull(nets=None, threads=None, wall_s=None, publish_every_s=3.0):
+    """Pull every network, a few side by side, and publish the union as it
+    grows so a chart waiting on an empty cache gets something early. A
+    network that fails keeps its previous answer while that is younger than
+    STALE_OK_S. Returns (pulled, failed). The caller holds the machine
+    lock."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    nets = list(nets if nets is not None else network_ids())
+    # The big one first, so it rides under the small ones.
+    nets.sort(key=lambda n: (n != "WMO_BUFR_SRF", n))
+    wall_s = FETCH_WALL_S if wall_s is None else float(wall_s)
+    t0 = time.time()
+    table = {k: v for k, v in _read_by_network().items()
+             if t0 - float((v or {}).get("t", 0)) < STALE_OK_S}
+    pulled = failed = 0
+    last_pub = 0.0
+
+    def one(net):
+        left = wall_s - (time.time() - t0)
+        if left <= 0:
+            raise TimeoutError("the pull's wall clock ran out")
+        return _pull_network(net, min(NET_WALL_S, left))
+
+    with ThreadPoolExecutor(max_workers=int(threads or PULL_THREADS)) as ex:
+        futs = {ex.submit(one, n): n for n in nets}
+        for fut in as_completed(futs):
+            net = futs[fut]
+            try:
+                table[net] = {"t": time.time(), "recs": fut.result()}
+                pulled += 1
+            except Exception as e:                         # noqa: BLE001
+                failed += 1
+                log.info("IEM currents: %s not pulled (%s)", net, e)
+            if time.time() - last_pub > publish_every_s:
+                _publish(table)
+                last_pub = time.time()
+    _publish(table)
+    n = sum(len(v.get("recs") or []) for v in table.values())
+    secs = time.time() - t0
+    log.info("IEM currents: %d of %d networks pulled in %.0f s; %d stations",
+             pulled, len(nets), secs, n)
+    try:
+        with open(_status_path(), "w", encoding="utf-8") as f:
+            json.dump({"at": time.time(), "pulled": pulled, "failed": failed,
+                       "networks": len(nets), "secs": round(secs, 1),
+                       "stations": n}, f)
+    except OSError:
+        pass
+    return pulled, failed
+
+
+def _kick_path():
+    return os.path.join(CACHE_DIR, ".kicked")
+
+
+def _kicked_recently():
+    try:
+        return time.time() - os.path.getmtime(_kick_path()) < KICK_MIN_S
+    except OSError:
+        return False
+
+
+def _kick(force=False):
+    """Start a background pull (`fb_mesonet.py --pull`) unless one was started
+    within KICK_MIN_S. The pull takes the machine lock itself and leaves at
+    once if another holds it. Never under pytest. True when started."""
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return False
+    if not force and _kicked_recently():
+        return False
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(_kick_path(), "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    try:
+        kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+              "stderr": subprocess.DEVNULL, "close_fds": True}
+        if os.name == "nt":
+            kw["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                                   | getattr(subprocess,
+                                             "CREATE_NEW_PROCESS_GROUP", 0))
+        else:
+            kw["start_new_session"] = True
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--pull"],
+                         **kw)
+        log.info("IEM currents: refreshing the table in the background")
+        return True
+    except Exception as e:                                 # noqa: BLE001
+        log.warning("IEM currents: background pull not started (%s)", e)
+        return False
+
+
+def _wait_for_table(wait_s):
+    """The table on disk, polled for up to `wait_s`; None when none came."""
+    deadline = time.time() + max(0.0, float(wait_s))
+    while True:
+        recs = _read_disk(STALE_OK_S)
+        if recs is not None or time.time() >= deadline:
+            return recs
+        time.sleep(0.5)
+
+
 def currents(force=False, wait_s=None):
-    """Every compact record, fresh within CACHE_TTL_S. [] when IEM cannot be
+    """Every compact record from the table on disk. [] when IEM cannot be
     reached and nothing usable is cached: the analysis then runs on METARs
     and buoys exactly as before.
 
-    A fetch already in flight -- this process's warm-up thread, or another
-    lane holding the machine lock -- is waited on for `wait_s` (WAIT_S),
-    then the table on disk stands in for this pass."""
+    A table older than CACHE_TTL_S is handed back as it is and refreshed in
+    the background (_kick); the next caller finds the fresh one. A caller
+    that finds NOTHING younger than STALE_OK_S waits up to `wait_s` (WAIT_S)
+    for the pull to publish its first networks. `force` pulls here and now,
+    in this process (the CLI's --force)."""
     now = time.time()
     wait_s = WAIT_S if wait_s is None else float(wait_s)
     if not _memo_lock.acquire(timeout=wait_s):
@@ -313,28 +546,35 @@ def currents(force=False, wait_s=None):
         return recs
     try:
         if (not force and _memo["recs"] is not None
-                and now - _memo["t"] < CACHE_TTL_S):
+                and now - _memo["t"] < MEMO_S):
             return _memo["recs"]
         recs = None if force else _read_disk(CACHE_TTL_S)
-        if recs is None:
+        if recs is None and force:
             with _MachineLock(wait_s) as lock:
-                recs = None if force else _read_disk(CACHE_TTL_S)
-                if recs is None and not lock.held:
-                    recs = _read_disk(STALE_OK_S) or []
+                if lock.held:
+                    pull()
+                else:
                     log.info("IEM currents: another process is pulling the "
-                             "table; %d stations from the cache this pass",
-                             len(recs))
-                    return recs
+                             "table; reading what it has published")
+            recs = _read_disk(STALE_OK_S) or []
+        elif recs is None:
+            recs = _read_disk(STALE_OK_S)
+            if recs is not None:
+                try:
+                    age = (now - os.path.getmtime(_cache_path())) / 60.0
+                except OSError:
+                    age = 0.0
+                if _kick():
+                    log.info("IEM currents: the table is %.0f min old; "
+                             "%d stations from it this pass", age, len(recs))
+            else:
+                _kick()
+                recs = _wait_for_table(wait_s)
                 if recs is None:
-                    try:
-                        recs = compact(_download(IEM_CURRENTS, FETCH_WALL_S)
-                                       .get("data") or [])
-                        _write_disk(recs)
-                        log.info("IEM currents: %d non-METAR stations", len(recs))
-                    except Exception as e:                 # noqa: BLE001
-                        recs = _read_disk(STALE_OK_S) or []
-                        log.warning("IEM currents fetch failed (%s); %d "
-                                    "stations from the cache", e, len(recs))
+                    recs = []
+                    log.warning("IEM currents: nothing usable on disk and "
+                                "no pull landed in %.0f s; this pass runs "
+                                "without mesonets", wait_s)
         _memo["t"], _memo["recs"] = time.time(), recs
         return recs
     finally:
@@ -391,10 +631,20 @@ def main(argv=None):
     import argparse
     import collections
     ap = argparse.ArgumentParser(description="IEM non-METAR surface stations")
-    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--force", action="store_true",
+                    help="pull the table here and now, then report")
+    ap.add_argument("--pull", action="store_true",
+                    help="the background pull: take the machine lock, pull "
+                         "every network, publish, exit (silent)")
     ap.add_argument("--extent", type=float, nargs=4,
                     metavar=("W", "E", "S", "N"))
     a = ap.parse_args(argv)
+    if a.pull:
+        with _MachineLock(wait_s=0) as lock:
+            if not lock.held:
+                return 0
+            pulled, _failed = pull()
+        return 0 if pulled else 1
     if a.force:
         currents(force=True)
     obs = fetch_obs(a.extent)

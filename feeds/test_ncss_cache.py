@@ -196,6 +196,41 @@ def test_a_reply_for_the_wrong_hour_is_only_believed_briefly(scratch,
     assert [r[0] for r in nc.REQUESTS].count("data") == 2
 
 
+def test_a_near_miss_past_its_belief_asks_the_servers_clock_before_its_bytes(
+        scratch, monkeypatch):
+    """Ten minutes on, the kept 20Z reply is still the nearest hour the
+    server has until the 21Z analysis posts. Its dataset description says
+    so in a few KB; the reply is 54 MB (RTMA, 2026-10-01). So the clock is
+    asked first, and the bytes only once it has moved on."""
+    now = datetime.now(timezone.utc)
+    want = (now + timedelta(minutes=30)).replace(minute=0, second=0,
+                                                 microsecond=0)
+    held = want - timedelta(hours=2)
+    stale = _reply(held)
+    right = _reply(want)
+    _cat, clients = _owner(monkeypatch, [stale, right])
+    ncss = nc.latest_dataset("https://example.invalid/y/latest.xml").subset()
+    ncss.get_data(_query(ncss))
+    assert [r[0] for r in nc.REQUESTS].count("data") == 1
+
+    class _Meta:
+        time_span = {"begin": "2026-01-01T00:00:00Z",
+                     "end": held.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    for c in clients:
+        c.metadata = _Meta()
+    monkeypatch.setattr(_FakeNCSS, "metadata", _Meta(), raising=False)
+    monkeypatch.setattr(nc, "NEAR_MISS_TTL_S", 0.0)
+    got = ncss.get_data(_query(ncss))          # the clock says: nothing newer
+    assert [r[0] for r in nc.REQUESTS].count("data") == 1
+    assert nc.reply_valid_times(got) == [held]
+
+    _Meta.time_span = {"begin": "2026-01-01T00:00:00Z",
+                       "end": want.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    got = ncss.get_data(_query(ncss))          # it moved on: asked again
+    assert [r[0] for r in nc.REQUESTS].count("data") == 2
+    assert nc.reply_valid_times(got) == [want]
+
+
 def test_gfs_steps_are_three_hours_wide():
     want = datetime(2026, 9, 20, 13, tzinfo=timezone.utc)
 

@@ -25,7 +25,14 @@ WHAT IS KEPT, AND FOR HOW LONG IT IS BELIEVED
     answers 13Z with 12Z, and an hour later would answer 13Z. So a reply whose
     valid time is the one that was wanted is kept for good (a posted step of a
     named run does not change), and one that is not is believed for
-    NEAR_MISS_TTL_S and then asked again.
+    NEAR_MISS_TTL_S -- and then the server's own dataset description (one
+    small dataset.xml, not the reply) is asked how far its clock runs. While
+    it ends at the hour already held, the reply is still what the server
+    would say and is kept for another NEAR_MISS_TTL_S; only once the server
+    has posted something later are the bytes asked for again. (The 54 MB
+    RTMA box was re-pulled every ten minutes for the forty minutes between
+    each hour and its analysis posting, by every chart and every Save that
+    happened along -- 2026-10-01.)
 
 Entries live under fb_fcst_cache's tree in `ana-*` folders, which that module
 drops after a few hours (SHORT_LIVED): an analysis is of no use tomorrow.
@@ -484,6 +491,41 @@ class CachedNCSS:
             parts["present"] = bucket
         return _fc.key(TAG, bucket, "ncss", parts, ext="nc"), bucket
 
+    def _server_end(self):
+        """The latest valid time the server's dataset description names
+        (siphon's metadata.time_span, off one small dataset.xml), or None
+        when it will not say."""
+        try:
+            meta = getattr(self._ncss(), "metadata", None)
+            end = (getattr(meta, "time_span", None) or {}).get("end")
+            if not end:
+                return None
+            d = datetime.fromisoformat(str(end).replace("Z", "+00:00"))
+            return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+        except Exception as e:                                # noqa: BLE001
+            logging.debug(f"ncss cache: no time span from the server ({e})")
+            return None
+
+    def _still_nearest(self, data, query, bucket, entry):
+        """A near-miss reply past its belief: is it still the nearest hour
+        the server has? Asked of the server's clock, not of its bytes. True
+        keeps the entry and restarts its belief."""
+        want = _wanted_time(query, bucket)
+        times = reply_valid_times(data)
+        if want is None or not times:
+            return False
+        end = self._server_end()
+        if end is None or end > max(times) + timedelta(seconds=60):
+            return False
+        try:
+            os.utime(entry, None)
+        except OSError:
+            pass
+        logging.info(f"    The server has nothing newer than the "
+                     f"{self._owner.name} reply on disk (its clock ends "
+                     f"{end:%d %H:%MZ}); keeping it.")
+        return True
+
     def get_data_raw(self, query):
         raw = self._get(query)[0]
         if isinstance(raw, str):                # a kept entry, by path
@@ -502,7 +544,9 @@ class CachedNCSS:
                     return False
             data = _open(entry)
             try:
-                return believable(data, query, name, bucket, written_at)
+                if believable(data, query, name, bucket, written_at):
+                    return True
+                return self._still_nearest(data, query, bucket, entry)
             finally:
                 data.close()
 

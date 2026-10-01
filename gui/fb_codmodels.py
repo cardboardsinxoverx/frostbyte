@@ -1739,21 +1739,42 @@ class ModelBrowser(QWidget):
         if not cmd:
             return False
 
+        t0 = time.time()
+
+        def clock():
+            # The sentence keeps time while the lane is silent on a
+            # download. It used to promise "about 15 s" and then sit there
+            # for three minutes (a surface analysis behind two slow feeds,
+            # 2026-10-01); a number that is wrong is worse than a clock.
+            secs = int(time.time() - t0)
+            self._say(f"💾 Rendering {what} at full size to save it… "
+                      f"{secs // 60}:{secs % 60:02d}")
+            self.refresh()
+
         def done(dest, why):
+            timer = getattr(self, "_save_clock", None)
+            if timer is not None:
+                timer.stop()
+                self._save_clock = None
+            secs = int(time.time() - t0)
+            took = f"{secs // 60}:{secs % 60:02d}"
             if dest:
-                self._say(f"💾 Saved {what} at full size · "
+                self._say(f"💾 Saved {what} at full size in {took} · "
                           f"{os.path.dirname(dest)}")
                 pop = getattr(owner, "_open_product_popup", None)
                 if callable(pop):
                     pop([dest], f"Model Frame ({what})" if forecast
                         else "Analysis chart")
             else:
-                self._say(f"⚠ Could not save {what} — {why}.")
+                self._say(f"⚠ Could not save {what} — {why} (after {took}).")
             self.refresh()
 
         if full(cmd, done):
-            self._say(f"💾 Rendering {what} at full size to save it "
-                      f"(about 15 s)…")
+            self._say(f"💾 Rendering {what} at full size to save it…")
+            timer = self._save_clock = QTimer(self)
+            timer.setInterval(5000)
+            timer.timeout.connect(clock)
+            timer.start()
         else:
             self._say("💾 Still rendering the last save — one at a time.")
         self.refresh()

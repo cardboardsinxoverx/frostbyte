@@ -24238,6 +24238,12 @@ class WeatherLauncherApp(QMainWindow):
                 return "building", (f"Rendering {spec['label']}… "
                                     f"{secs // 60}:{secs % 60:02d}"
                                     + (f" — {said}" if said else ""))
+            if busy.get("label") == spec["label"]:
+                # The same product for another sector or row (the keys
+                # differ, the names do not): "Rendering Surface Analysis
+                # first; Surface Analysis is next" read as a stammer.
+                return "queued", (f"Rendering another {spec['label']} "
+                                  f"first; this one is next.")
             return "queued", (f"Rendering {busy['label']} first; "
                               f"{spec['label']} is next.")
         cool = (getattr(self, "_ana_fail", None) or {}).get(spec["key"])

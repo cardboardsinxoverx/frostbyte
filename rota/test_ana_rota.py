@@ -218,6 +218,21 @@ def test_a_pick_builds_the_chart_on_screen_at_once(owner):
     assert owner._ana_state()[0] == "building"
 
 
+def test_the_queued_sentence_does_not_name_the_same_chart_twice(owner):
+    """The lane is on this product for another sector or row: the keys
+    differ, the names do not, and "Rendering Surface Analysis first; Surface
+    Analysis is next" read as a stammer (Evan's screen, 2026-10-01)."""
+    owner._ana_aim()
+    busy = dict(owner._ana_spec_now)
+    owner._ana_spec_now = dict(busy, key=busy["key"] + " --sector se")
+    word, said = owner._ana_state()
+    assert word == "queued"
+    assert said == "Rendering another 300 mb Wind Speed first; this one is next."
+    owner._ana_spec_now = dict(busy, key="other", label="500 mb Wind Speed")
+    assert owner._ana_state()[1] == ("Rendering 500 mb Wind Speed first; "
+                                     "300 mb Wind Speed is next.")
+
+
 def test_a_click_builds_with_the_switch_off_but_the_walk_does_not(owner, tmp_path):
     owner.fan_prebuild_enabled = False
     owner._ana_tick()
