@@ -275,6 +275,27 @@ def test_the_casing_is_always_black(axes):
     assert ts._ink(0.5, None, None, 'white') == ('white', ts.STAMP_STROKE)
 
 
+def test_a_station_plot_is_text_the_stamps_can_see(axes):
+    """metpy draws each corner of every station model as ONE TextCollection
+    whose own get_text() is empty -- to the plain text test, no station plots
+    at all, and the lattice stamped numbers straight onto them. Measured per
+    station now, so a model's temperature keeps its ground."""
+    from metpy.plots import StationPlot
+    wm._shim_metpy_textcollection()
+    gx, gy, t = temp_field()
+    bare = ts.stamp_temperatures(axes, gx, gy, t, extent=EXTENT)
+    spots = [(lon, lat) for lon, lat, _ in placed(axes)]
+    for a in list(axes.texts):
+        a.remove()
+    axes.figure.canvas.draw()
+    sp = StationPlot(axes, [s[0] for s in spots], [s[1] for s in spots],
+                     transform=ccrs.PlateCarree(), fontsize=12)
+    sp.plot_text('C', ['8888'] * len(spots))
+    assert ts._text_boxes(axes), "the station plot's text went unmeasured"
+    stamped = ts.stamp_temperatures(axes, gx, gy, t, extent=EXTENT)
+    assert stamped < bare
+
+
 # --------------------------------------------------------------------------
 # Observed stamps (the METAR layer)
 # --------------------------------------------------------------------------

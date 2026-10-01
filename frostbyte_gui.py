@@ -33503,6 +33503,20 @@ class WeatherLauncherApp(QMainWindow):
                 and self.metar_models.isChecked()):
             cmd.append("--metar-plots")
 
+    def _maybe_temp_stamps(self, cmd, subcommand):
+        """Append --temp-stamps to a surface map's command (analysis in every
+        region, and the forecast): the fill's own value printed at spots over
+        it, each number in its temperature's color wrapped in black
+        (fb_temp_stamps). Always on for the surface map (Evan, 2026-09-30, at
+        the Charts page: "i want text that shows random spots temperatures,
+        itll be the color of the temperature fill wrapped in black ... do it
+        for the surface map too"). A flag in the argv rather than an engine
+        default, so it is in every frame's key and a stamped frame can never
+        answer for an unstamped one. The map window pinned the same ON when
+        its Temps switch came off the rail (fb_mapwin.TEMP_STAMP_PARAMS)."""
+        if subcommand == "mslp":
+            cmd.append("--temp-stamps")
+
     def _sync_hatch_enabled(self):
         """Enable the Hatching toggle only when an SPC/WPC outlook — the only
         products that draw hatched overlays — is the current CONUS selection;
@@ -33596,6 +33610,7 @@ class WeatherLauncherApp(QMainWindow):
             cmd = [sys.executable, script_name, subcommand]
             self._maybe_itcz(cmd, subcommand)
             self._maybe_boxology(cmd, subcommand)
+            self._maybe_temp_stamps(cmd, subcommand)
             self._maybe_roads(cmd)
             self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
         else:
@@ -33667,6 +33682,7 @@ class WeatherLauncherApp(QMainWindow):
             cmd += ["--radar"]
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS", tag="conus_meso")
 
@@ -33686,6 +33702,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS",
                         tag="conus_meso")
@@ -33744,6 +33761,7 @@ class WeatherLauncherApp(QMainWindow):
         fps = self._read_fps(self.conus_fps, 8)
         cmd += ["--past", f"{b}-{a}/{step}", "--animate", "--fps", fps]
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, want_anim=True, tag="conus_meso")
 
@@ -33790,6 +33808,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -33830,6 +33849,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -33845,6 +33865,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -33860,6 +33881,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -33875,6 +33897,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -33889,6 +33912,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -33904,6 +33928,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -34965,6 +34990,7 @@ class WeatherLauncherApp(QMainWindow):
             args.append("--fronts")
         if not polar:       # the disc engines take neither flag
             self._maybe_boxology(args, subcommand)
+            self._maybe_temp_stamps(args, subcommand)
             self._maybe_roads(args)
         try:
             fps = (self._read_fps(self.fcst_fps, 8) if fps is None
@@ -35219,6 +35245,7 @@ class WeatherLauncherApp(QMainWindow):
             command.append("--fronts")
         if not polar:
             self._maybe_boxology(command, subcommand)
+            self._maybe_temp_stamps(command, subcommand)
             self._maybe_roads(command)
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 

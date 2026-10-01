@@ -65,6 +65,7 @@ class Card(QWidget):
                "_fcst_script_cmd",
                "_fcst_region_args", "_fcst_blend_base", "_fcst_anim_spec",
                "_read_fps", "_read_fhr", "_maybe_boxology", "_maybe_roads",
+               "_maybe_temp_stamps",
                "on_run_fcst", "_fan_generate", "run_fan_loop", "_pin_cycle",
                "_fan_index_path", "_fan_index", "_fan_on_run",
                "_fan_current", "_fan_skips", "_fan_register", "_fan_keep_s",

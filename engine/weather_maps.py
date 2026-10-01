@@ -3258,41 +3258,65 @@ def _declutter_points(artist, renderer):
 
 
 def _declutter_city_names(ax, renderer, map_poly):
-    """Move a shared-overlay city name off another name (see the block above)."""
+    """Move a shared-overlay city name off another name (see the block above).
+
+    A name that has to move takes the first other flank of its dot that is
+    clear of the names AND of every other number already on the map (a
+    temperature or precip stamp, an H/L, the source chip) -- the stamps were
+    placed around the name where it was, so a flank picked against the names
+    alone could land it on one ("My0.66\"each", 2026-09-30). Only when no
+    flank is clear of both does it settle for one clear of the names."""
+    from matplotlib.contour import ContourSet
     _sat = sys.modules.get('sat')       # only a chart that drew the overlay
     if _sat is None:                    # has names to move; never import it
         return
     names = [t for t in ax.texts if t.get_visible() and t.get_text()
              and t.get_gid() == _sat.CITY_LABEL_GID and hasattr(t, '_fb_city_dot')]
+    if not names:
+        return
+    name_ids = {id(t) for t in names}
+    contour_ids = {id(t) for cs in ax.collections if isinstance(cs, ContourSet)
+                   for t in (getattr(cs, 'labelTexts', None) or [])}
+    others = []
+    for a in ax.texts:
+        if not a.get_visible() or id(a) in name_ids or id(a) in contour_ids:
+            continue
+        try:
+            boxes = _declutter_text_collection(a, renderer)
+            others.extend(boxes or ([_declutter_text_poly(a, renderer)]
+                                    if a.get_text() else []))
+        except Exception:                                # noqa: BLE001
+            continue
     placed = []
 
-    def _clear(poly):
-        return (map_poly.contains(poly)
-                and not any(poly.intersection(p).area > DECLUTTER_MIN_PX2
-                            for p in placed))
+    def _off(poly, polys):
+        return not any(poly.intersection(p).area > DECLUTTER_MIN_PX2
+                       for p in polys)
 
     for t in names:
         poly = _declutter_text_poly(t, renderer)
-        if _clear(poly):
+        if map_poly.contains(poly) and _off(poly, placed):
             placed.append(poly)
             continue
         (x, y), (dlon, dlat) = t.get_position(), t._fb_city_dot
         dx, dy = x - dlon, y - dlat
         home = ((x, y), t.get_ha(), t.get_va())
-        moved = False
+        flanks = []
         for sx, sy in ((-1, 1), (1, -1), (-1, -1)):
-            nx, ny = dlon + sx * dx, dlat + sy * dy
             ha = t.get_ha() if sx > 0 else {'left': 'right', 'right': 'left'}.get(t.get_ha(), t.get_ha())
             va = t.get_va() if sy > 0 else {'top': 'bottom', 'bottom': 'top'}.get(t.get_va(), t.get_va())
-            t.set_position((nx, ny)); t.set_ha(ha); t.set_va(va)
-            poly = _declutter_text_poly(t, renderer)
-            if _clear(poly):
-                placed.append(poly)
-                moved = True
-                break
-        if not moved:
-            t.set_position(home[0]); t.set_ha(home[1]); t.set_va(home[2])
+            t.set_position((dlon + sx * dx, dlat + sy * dy)); t.set_ha(ha); t.set_va(va)
+            fp = _declutter_text_poly(t, renderer)
+            if map_poly.contains(fp) and _off(fp, placed):
+                flanks.append((_off(fp, others), (dlon + sx * dx, dlat + sy * dy), ha, va, fp))
+        t.set_position(home[0]); t.set_ha(home[1]); t.set_va(home[2])
+        if not flanks:
             t.set_visible(False)
+            continue
+        flanks.sort(key=lambda f: not f[0])          # clear of everything first
+        _clean, pos, ha, va, fp = flanks[0]
+        t.set_position(pos); t.set_ha(ha); t.set_va(va)
+        placed.append(fp)
 
 
 def _declutter_box(cx, cy, w, h, angle):
@@ -7614,6 +7638,13 @@ def stamp_metar_temperatures(ax, extent=None, obs=None, **kw):
     get a slot, the more recent report keeps it."""
     if not observed_now():
         return 0            # hour 0 of a forecast run: see observed_now
+    # NOT OVER THE STATION PLOTS. A chart that drew the METAR models already
+    # prints every station's temperature at its NW corner; a second number on
+    # the same station, colored and larger, sat on top of the model and read
+    # as clutter (the surface analysis with --metar-plots --temp-stamps,
+    # 2026-09-30). The lattice still fills the gaps between them.
+    if getattr(ax, '_fb_metar_plots', 0):
+        return 0
     if extent is None:
         extent = EXTENT
     if obs is None:
@@ -8582,6 +8613,9 @@ def draw_metar_obs(ax, extent=None, obs=None, fontsize=STATION_PLOT_FS,
 
     logging.info(f"Plotted {len(kept)} METAR station plots "
                  f"({len(obs) - len(kept)} thinned for overlap).")
+    # Left on the axes for stamp_metar_temperatures: the station models
+    # already print each station's temperature.
+    ax._fb_metar_plots = len(kept)
     return len(kept)
 
 
@@ -15377,6 +15411,17 @@ def draw_major_cities(ax):
                              city_style=CITY_STYLE)
     except Exception as e:
         logging.warning(f"Reference overlay draw failed ({e})")
+        return
+    # Settle colliding names NOW, not only at save: the stamps placed after
+    # this measure the names where they are, so a name the save-time pass
+    # moved later could land on a stamp that had stepped around it (the
+    # declutter block at savefig). Never raises.
+    try:
+        ax.apply_aspect()
+        _declutter_city_names(ax, ax.figure.canvas.get_renderer(),
+                              _declutter_map_poly(ax))
+    except Exception as e:                               # noqa: BLE001
+        logging.debug(f"City names left as drawn ({e})")
 
 def draw_isobars(ax, grid_x, grid_y, grid_p, levels, fmt='%d mb',
                  line_color='black', casing_color='white',

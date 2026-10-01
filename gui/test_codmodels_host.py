@@ -1366,7 +1366,8 @@ class PolarCard(QWidget):
                "_fcst_script_cmd", "_fcst_region_args", "_fcst_anim_spec",
                "_FCST_BLEND_LABEL", "_FCST_OCONUS_MODELS",
                "_fcst_models_for", "_fcst_model_for", "_fcst_blend_region",
-               "_fcst_world_sector", "_FCST_MODEL_ARG", "_read_fps", "_maybe_boxology", "_maybe_roads"):
+               "_fcst_world_sector", "_FCST_MODEL_ARG", "_read_fps", "_maybe_boxology", "_maybe_roads",
+               "_maybe_temp_stamps"):
         locals()[_n] = W.__dict__[_n]
     del _n
 

@@ -230,7 +230,7 @@ def test_every_chart_draws_from_one_record(monkeypatch):
                             "REFC": 45.0, "CAPE": 1500.0,
                             "CIN": -40.0}.get(var, 60.0))
 
-    def finish(fig, ax, tray, title, tag, src_line=None):
+    def finish(fig, ax, tray, title, tag, src_line=None, stamps=None):
         titles[tag] = (title, src_line)
         plt.close(fig)
 

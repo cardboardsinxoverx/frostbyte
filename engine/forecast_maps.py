@@ -6623,10 +6623,13 @@ def _glass_cbar(fig, ax, mappable, label, ticks=None, ticklabels=None,
     return cb
 
 
-def _finish_chart(fig, ax, tray, title, file_tag, src_line=None):
+def _finish_chart(fig, ax, tray, title, file_tag, src_line=None,
+                  stamps=None):
     """Cities, source chip, glass header, save via wm.save_map_buf (side-crop
     + the GUI 'Saved:' line). Title passed RAW — draw_glass_map_header
-    sector_titles it itself."""
+    sector_titles it itself. `stamps`, if given, is _stamp_amounts' argument
+    tuple: the field's own values printed over it, placed LAST so they can
+    step around the city names and the chip."""
     wm.reset_label_anchors()
     wm.draw_major_cities(ax)
     if src_line:
@@ -6637,6 +6640,8 @@ def _finish_chart(fig, ax, tray, title, file_tag, src_line=None):
                                          pe.Normal()],
                 bbox=dict(facecolor=wm.LAND_COLOR, edgecolor='black',
                           boxstyle='round,pad=0.35', alpha=0.85))
+    if stamps is not None:
+        _stamp_amounts(ax, *stamps)
     valid = VALID_DT or datetime.now(timezone.utc)
     _banner_run_stamp()
     wm.draw_glass_map_header(fig, title, valid.strftime('%d %B %Y %H:%MZ'),
@@ -7323,6 +7328,60 @@ def _explain_window_floor(hours_back, menu_name):
         f"card; for this run's total so far, use ptotal.")
 
 
+class _Inches:
+    """Stamp format for an amount in inches: hundredths under an inch, where
+    0.25 and 0.30 are different stories, tenths above it, where they are not
+    -- and every number five glyphs or fewer, like "100°F"."""
+    def format(self, v):
+        return f'{v:.2f}"' if v < 1.0 else f'{v:.1f}"'
+
+
+STAMP_FLOOR_IN = 0.01      # below this the fill is blank, and so is the stamp
+
+
+def _stamp_amounts(ax, lo, la, inches, cmap, norm, floor=STAMP_FLOOR_IN):
+    """The amount the fill shows, printed at spots across the map -- each
+    number in its own band's color, wrapped in black: the temperature stamps
+    (fb_temp_stamps) on the precip charts (Evan, 2026-09-30, at Total Precip
+    Accumulation: "have something similar for precip charts"). Same lattice,
+    same collision rules; dry ground gets no number at all rather than a
+    field of 0.00s.
+
+    `lo`/`la`/`inches` are what was contoured. The lattice reads a REGULAR
+    lat/lon mesh, so a projected grid (the HRRR's and NAM's Lambert) or a
+    0-360 longitude axis is put onto a plain 0.05-degree one first, nearest
+    neighbour, which keeps every value one the fill actually drew. Never
+    raises: a precip chart with no numbers is still the chart."""
+    try:
+        v = np.ma.filled(np.ma.asarray(inches, dtype='float64'), np.nan)
+        v = np.where(v >= floor, v, np.nan)
+        lo = np.asarray(lo, dtype='float64')
+        la = np.asarray(la, dtype='float64')
+        if lo.ndim == 1 and la.ndim == 1:
+            lo, la = np.meshgrid(lo, la)
+        lo = ((lo + 180.0) % 360.0) - 180.0
+        if lo.shape != v.shape or la.shape != v.shape:
+            return 0
+        regular = (np.allclose(lo, lo[:1, :], equal_nan=True)
+                   and np.allclose(la, la[:, :1], equal_nan=True)
+                   and np.all(np.diff(lo[0]) > 0))
+        if not regular:
+            from scipy.interpolate import NearestNDInterpolator
+            x0, x1, y0, y1 = ax.get_extent(ccrs.PlateCarree())
+            ok = (np.isfinite(lo) & np.isfinite(la)
+                  & (lo > x0 - 1) & (lo < x1 + 1) & (la > y0 - 1) & (la < y1 + 1))
+            if not ok.any():
+                return 0
+            near = NearestNDInterpolator(np.column_stack([lo[ok], la[ok]]), v[ok])
+            gx, gy = np.meshgrid(np.arange(x0, x1, 0.05), np.arange(y0, y1, 0.05))
+            lo, la, v = gx, gy, near(gx, gy)
+        return wm.stamp_temperatures(ax, lo, la, v, cmap=cmap, norm=norm,
+                                     fmt=_Inches())
+    except Exception as e:                                # noqa: BLE001
+        logging.warning(f"Amount stamps skipped ({e})")
+        return 0
+
+
 def _run_accum_window(hours_back, tag, menu_name):
     """Shared body for p6/p12/p24: rolling accumulation ENDING at F, MRMS-QPE
     ramp so model QPF reads on the same scale as the radar module's QPE."""
@@ -7352,7 +7411,8 @@ def _run_accum_window(hours_back, tag, menu_name):
     _glass_cbar(fig, ax, pf, f'{hours_back}-h Precip Accumulation (in)',
                 ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0], extend='max')
     _finish_chart(fig, ax, tray, _title(f'{hours_back}-h Precip Accumulation'),
-                  f"fcst_{MODEL}_{tag}_f{F:03d}", src_line=src)
+                  f"fcst_{MODEL}_{tag}_f{F:03d}", src_line=src,
+                  stamps=(lo_s, la_s, inches, cmap, norm))
 
 
 def run_p6():
@@ -7423,7 +7483,8 @@ def run_ptotal():
                 ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0], extend='max')
     _finish_chart(fig, ax, tray,
                   _title(f'Total Precip Accumulation (F000→F{F:03d})'),
-                  f"fcst_{MODEL}_ptotal_f{F:03d}", src_line=src)
+                  f"fcst_{MODEL}_ptotal_f{F:03d}", src_line=src,
+                  stamps=(lo_s, la_s, inches, cmap, norm))
 
 
 # ====================================================================
@@ -7590,7 +7651,8 @@ def _draw_inches(mm, la, lo, bounds, colors, cb_label, ticks, title, tag,
                      transform=ccrs.PlateCarree(), alpha=0.92, zorder=1.6,
                      extend='max')
     _glass_cbar(fig, ax, pf, cb_label, ticks=ticks, extend='max')
-    _finish_chart(fig, ax, tray, _title(title), tag, src_line=src)
+    _finish_chart(fig, ax, tray, _title(title), tag, src_line=src,
+                  stamps=(lo, la, inches, cmap, norm, bounds[0]))
 
 
 _FROZEN = {'ten': ('Snowfall (10:1)', '10:1 ratio', 'sn'),
@@ -8144,7 +8206,8 @@ def run_ensqpf():
                   f"fcst_{MODEL}_ensqpf_f{F:03d}",
                   src_line=f"{_label()} \u00b7 {len(mem)} members \u00b7 fill: "
                            f"mean \u00b7 black: wettest member 1 in (dashed) "
-                           f"and 3 in \u00b7 max {_frame_max(max_in, la, lo):.2f}\"")
+                           f"and 3 in \u00b7 max {_frame_max(max_in, la, lo):.2f}\"",
+                  stamps=(lo, la, mean_in, cmap, norm))
 
 
 def run_ensgust():
@@ -8806,6 +8869,7 @@ def run_spreadqpf():
                   _title(f'24-h QPF: Ensemble Mean & Spread '
                          f'(F{F - 24:03d}\u2192F{F:03d})'),
                   f"fcst_{MODEL}_spreadqpf_f{F:03d}",
+                  stamps=(lo_s, la_s, mm_s / 25.4, cmap, norm),
                   src_line=f"{_md()['label']} \u00b7 {red.n} members \u00b7 "
                            f"fill: mean \u00b7 lines: spread (1 std dev, in) "
                            f"\u00b7 max mean "

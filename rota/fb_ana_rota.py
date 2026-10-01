@@ -170,6 +170,21 @@ CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-29",
                "scp": "2026-09-24", "scplm": "2026-09-24",
                "sigtor": "2026-09-24", "sigtorf": "2026-09-24"}
 
+# forecast_maps' precip and snow AMOUNT charts, 2026-09-30p: each prints its
+# own amount at spots across the map, in its band's color wrapped in black
+# (forecast_maps._stamp_amounts; Evan, at Total Precip Accumulation: "have
+# something similar for precip charts"). forecast_maps' own entries only --
+# no other engine draws these.
+for _sub in ("ptotal", "p6", "p12", "p24",
+             "sn6", "sn12", "sn24", "sntot", "snk6", "snk12", "snk24",
+             "snktot", "fzra", "snod", "snowchg",
+             "ensqpf", "spreadqpf",
+             "hrefpmm", "hrefpmm3", "hreflpmm", "hreflpmm3", "hrefavg",
+             "hrefavg3", "srefqpf3", "srefqpf6", "srefqpf12", "srefqpf24",
+             "srefqpfmax24", "srefsnow24"):
+    CHART_EPOCH[f"forecast_maps.py:{_sub}"] = "2026-09-30p"
+del _sub
+
 # ...AND THE CHANGE THAT IS ONE ENGINE'S WHOLE CATALOG.
 #
 # Between a single product and the entire app sits the case that actually
