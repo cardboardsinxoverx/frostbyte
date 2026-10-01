@@ -98,6 +98,15 @@ HORIZON_MIN = 60.0
 ZONE_STEP_MIN = 15.0
 ZONE_START_KM = 4.0
 ZONE_SPREAD_DEG = 12.0
+# A mesocyclone or rotation earns a timing zone (and a threat) only once
+# the same storm has carried it on an earlier volume within PERSIST_MIN --
+# the MDA and the couplet search both flash one-volume detections inside
+# a line (Evan, 2026-10-01, a rank-5 NMD ring on a KTLX cell for one
+# volume, "there's no tornado or spin there"). The earlier volume's
+# rotating cell is the same storm by NST id, or within PERSIST_KM of where
+# this cell was then (its past positions). A TVS or debris counts at once.
+PERSIST_MIN = 15.0
+PERSIST_KM = 8.0
 # FrostByte's own TVSs (nexrad_tvs) on the newest this-many volumes: each is
 # ~8-10 MB of Level II front and a few seconds.
 ROT_VOLUMES = 12
@@ -872,11 +881,13 @@ def threat_kind(cell):
 
 
 def threats(body, places, horizon_min=HORIZON_MIN, start_km=ZONE_START_KM,
-            spread_deg=ZONE_SPREAD_DEG):
+            spread_deg=ZONE_SPREAD_DEG, history=()):
     """The saved places inside a rotating cell's timing zone: [{place,
     cell, kind, eta_min, at, miss_km}] soonest first. `places` are
     (name, lat, lon) (saved_places()); the zone starts at the cell's
-    circulation like the drawn one. What the Location Watch alerts on
+    circulation like the drawn one, and only a corroborated cell has one
+    (corroborated: a TVS now, or rotation on this volume and an earlier
+    one in `history`, newest first). What the Location Watch alerts on
     (location_watch.storm_alerts)."""
     if not body or not places:
         return []
@@ -889,7 +900,8 @@ def threats(body, places, horizon_min=HORIZON_MIN, start_km=ZONE_START_KM,
     out = []
     for c in body.get("cells") or ():
         kind = threat_kind(c)
-        if kind is None or motion(c) is None:
+        if kind is None or motion(c) is None \
+                or not corroborated(c, body, history):
             continue
         _b, kmmin = motion(c)
         circ = circulation(c, body)
@@ -909,14 +921,15 @@ def threats(body, places, horizon_min=HORIZON_MIN, start_km=ZONE_START_KM,
     return out
 
 
-def attach_threats(body, places=None):
-    """body["threats"] = threats(body, places) (the saved places when
-    `places` is None). In place; returns body."""
+def attach_threats(body, places=None, history=()):
+    """body["threats"] = threats(body, places, history=history) (the
+    saved places when `places` is None; `history` the volumes before this
+    one, newest first). In place; returns body."""
     if body is None:
         return body
     if places is None:
         places = saved_places()
-    body["threats"] = threats(body, places)
+    body["threats"] = threats(body, places, history=history)
     return body
 
 
@@ -961,11 +974,58 @@ def hail_points(volume, min_in=HAIL_MIN_IN, grid_km=HAIL_GRID_KM,
 
 
 def rotating(cell):
-    """Whether a cell carries rotation worth a timing zone: a mesocyclone
+    """Whether a cell carries rotation on this volume: a mesocyclone
     (NMD), the radar's TVS, or FrostByte's own TVS or rotation
-    (nexrad_tvs)."""
+    (nexrad_tvs). One volume's word -- corroborated() is what earns a
+    timing zone."""
     return bool(cell.get("meso_rank") is not None or cell.get("tvs")
                 or cell.get("rot"))
+
+
+def rotation_before(cell, body, history=(), within_min=PERSIST_MIN,
+                    km=PERSIST_KM):
+    """The earlier volume (from `history`, newest first) within
+    `within_min` of `body` on which the same storm was rotating: the cell
+    with `cell`'s NST id, or any rotating cell within `km` of where this
+    one was then (its past positions, and where it is now). None when
+    there is none, or no history."""
+    try:
+        t0 = datetime.fromisoformat(str(body.get("valid")))
+    except (TypeError, ValueError):
+        return None
+    cid = cell.get("id")
+    spots = [(float(cell["x"]), float(cell["y"]))] if "x" in cell else []
+    spots += [(float(x), float(y)) for x, y in cell.get("past") or ()]
+    for old in history or ():
+        try:
+            age = (t0 - datetime.fromisoformat(str(old.get("valid")))
+                   ).total_seconds() / 60.0
+        except (TypeError, ValueError):
+            continue
+        if age <= 0 or age > within_min:
+            continue
+        for c in old.get("cells") or ():
+            if not rotating(c):
+                continue
+            if cid is not None and c.get("id") == cid:
+                return old
+            if "x" in c and any(math.hypot(float(c["x"]) - x,
+                                           float(c["y"]) - y) <= km
+                                for x, y in spots):
+                return old
+    return None
+
+
+def corroborated(cell, body, history=()):
+    """Whether `cell`'s rotation has earned a timing zone: a TVS (the
+    radar's or FrostByte's) or debris on this volume, or a mesocyclone /
+    rotation here AND on an earlier volume (rotation_before). A cell that
+    is not rotating is never corroborated."""
+    if not rotating(cell):
+        return False
+    if cell.get("tvs") or fb_tvs(cell) or fb_tds(cell):
+        return True
+    return rotation_before(cell, body, history) is not None
 
 
 def attach_rotation(body, dets):
@@ -1136,6 +1196,11 @@ def panel(icao, n):
         valid = rn._parse_valid(fname)
         out = volume_path(icao, valid)
         if read_volume(out) is None:
+            # The volumes served before this one (oldest first), newest
+            # first: what corroborates this one's rotation (PERSIST_MIN
+            # back is the last two or three).
+            before = [b for b in (read_volume(q) for q in served[-3:][::-1])
+                      if b]
             try:
                 parts = {"NST": decode(rn.download_nids(url, fname, icao,
                                                         "NST"))}
@@ -1155,7 +1220,7 @@ def panel(icao, n):
                 lat = parts["NST"].get("lat") or slat
                 lon = parts["NST"].get("lon") or slon
                 body = volume(parts, lat, lon, icao=icao, eet=eet)
-                attach_threats(body, places)
+                attach_threats(body, places, history=before)
                 tmp = out + ".part"
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(body, f)
@@ -1246,13 +1311,24 @@ def rotation_pass(icao, paths, places=None):
             fixed = grown
             write_fixed(icao, fixed)
         kept = nexrad_tvs.drop_fixed(run, fixed)
+        # Rotation first on every volume, threats after: a volume's
+        # threats need the rotation on the ones before it (corroborated).
+        changed = set()
         for i, (p, b) in enumerate(bodies):
             if "rot_cand" not in b:
                 continue
             before = _rot_key(b) if "rot" in b else None
             attach_rotation(b, kept[i])
             if _rot_key(b) != before:
-                attach_threats(b, places)
+                changed.add(i)
+        for i, (p, b) in enumerate(bodies):
+            if "rot_cand" not in b or not (
+                    i in changed or changed & set(range(i + 1, i + 4))):
+                continue
+            was = b.get("threats")
+            attach_threats(b, places,
+                           history=[b2 for _q, b2 in bodies[i + 1:i + 4]])
+            if i in changed or b.get("threats") != was:
                 _write_volume(p, b)
                 _say("STORMS_VOLUME", b["valid"], os.path.abspath(p))
 

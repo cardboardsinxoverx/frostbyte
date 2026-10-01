@@ -365,7 +365,7 @@ KEY_ROWS = (
     ("hail", "Hail: filled = severe likely (POSH 50%+), hollow = any"),
     ("pick", "The picked cell (click it, or its row in the table)"),
     ("zone_tvs", "Timing zone, the next hour by 15 min: a TVS storm"),
-    ("zone_meso", "  … a rotating cell (mesocyclone or rotation)"),
+    ("zone_meso", "  … a mesocyclone or rotation held two volumes running"),
     ("zone_pick", "  … the picked cell"),
     ("zone_from", "  zones start at the circulation, else the centroid"),
     ("warn_to", "Tornado Warning"),

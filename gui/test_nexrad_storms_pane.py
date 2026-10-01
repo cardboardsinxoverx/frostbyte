@@ -307,6 +307,40 @@ def test_rotating_cells_and_the_pick_get_timing_zones(vol, frame):
     assert quiet and not plain & set(quiet)
 
 
+def test_a_one_volume_mesocyclone_draws_no_zone(vol, frame):
+    """Evan, 2026-10-01, a KTLX cell with a rank-5 NMD ring for one
+    volume and a yellow cone off it: "there's no tornado or spin there".
+    A mesocyclone's zone waits for the volume before to agree; picked, the
+    cell still gets its cone, but the pick's blue, not rotation's yellow.
+    A TVS storm's zone never waits."""
+    # Every mesocyclone in the outbreak volume carries a TVS: give a quiet
+    # moving cell the MDA's rank-5 ring and nothing else, KTLX K3's case.
+    vol = json.loads(json.dumps(vol))
+    cells = {c["id"]: c for c in vol["cells"]}
+    cid = next(c["id"] for c in vol["cells"]
+               if not ns.rotating(c) and ns.motion(c) is not None)
+    cells[cid].update(meso_rank=5, meso_low=False, meso_id="568")
+    alone = nv.storm_layer(vol, frame, 1200)
+    assert cid not in {z["id"] for z in alone["zones"]}
+    assert "K2" in {z["id"] for z in alone["zones"]}        # the TVS storm
+    picked = {z["id"]: z for z in
+              nv.storm_layer(vol, frame, 1200, selected=cid)["zones"]}
+    assert picked[cid]["pick"] and picked[cid]["kind"] == "pick"
+    # The volume before, with the same storm rotating: yellow.
+    t0 = datetime.fromisoformat(vol["valid"])
+    before = {"valid": (t0 - timedelta(minutes=6)).isoformat(),
+              "cells": [{"id": cid, "x": cells[cid]["x"] - 2.0,
+                         "y": cells[cid]["y"] - 2.0, "meso_rank": 3}]}
+    held = {z["id"]: z for z in
+            nv.storm_layer(vol, frame, 1200, history=[before])["zones"]}
+    assert held[cid]["kind"] == "meso" and not held[cid]["pick"]
+    # A quiet volume before is no corroboration.
+    quiet = dict(before, cells=[{"id": cid, "x": 0.0, "y": 0.0}])
+    assert cid not in {z["id"] for z in
+                       nv.storm_layer(vol, frame, 1200,
+                                      history=[quiet])["zones"]}
+
+
 def test_a_zone_is_rims_only(vol, frame):
     """No fill: the echoes under a zone keep the colors they are read by
     (Evan, the same evening, on the warning polygons)."""

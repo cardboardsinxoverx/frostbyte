@@ -683,10 +683,56 @@ def test_the_picked_cells_trend_runs_through_the_volumes_it_was_in():
     assert ns.cell_trend("U9", None, history) == []
 
 
+def test_a_mesocyclone_must_hold_two_volumes_to_earn_a_zone():
+    """Evan, 2026-10-01: a rank-5 NMD ring on a KTLX cell for ONE volume
+    drew a timing zone -- "there's no tornado or spin there". A
+    mesocyclone or FrostByte's rotation is corroborated only when the same
+    storm rotated on an earlier volume within PERSIST_MIN: by NST id, or
+    within PERSIST_KM of where this cell was then. A TVS or debris counts
+    at once; a quiet cell never does."""
+    now = {"valid": "2026-10-01T06:42:42+00:00",
+           "cells": [{"id": "K3", "x": 9.5, "y": 155.25, "past": [[6.5,
+                      151.75]], "meso_rank": 5, "meso_id": "568"}]}
+    k3 = now["cells"][0]
+    assert ns.rotating(k3)
+    assert not ns.corroborated(k3, now)                 # no history at all
+    quiet = {"valid": "2026-10-01T06:35:48+00:00",
+             "cells": [{"id": "K3", "x": 6.5, "y": 151.75}]}
+    assert not ns.corroborated(k3, now, [quiet])        # was quiet before
+    held = {"valid": "2026-10-01T06:35:48+00:00",
+            "cells": [{"id": "K3", "x": 6.5, "y": 151.75, "meso_rank": 4}]}
+    assert ns.corroborated(k3, now, [held])
+    # The gate looks through every volume in reach (newest first): a
+    # quiet newer one does not hide an older one that held.
+    assert ns.corroborated(k3, now, [quiet, held])
+    # Re-labelled by NST: the same spot under another id still counts...
+    relabel = {"valid": "2026-10-01T06:35:48+00:00",
+               "cells": [{"id": "Q1", "x": 7.0, "y": 150.0, "meso_rank": 4}]}
+    assert ns.corroborated(k3, now, [relabel])
+    # ...a rotating cell 30 km away does not.
+    other = {"valid": "2026-10-01T06:35:48+00:00",
+             "cells": [{"id": "Q1", "x": 36.0, "y": 150.0, "meso_rank": 4}]}
+    assert not ns.corroborated(k3, now, [other])
+    # Too long ago is no corroboration either.
+    stale = dict(held, valid="2026-10-01T06:20:00+00:00")
+    assert not ns.corroborated(k3, now, [stale])
+    # A TVS or debris is a zone the moment it shows.
+    assert ns.corroborated(dict(k3, tvs=True), now)
+    assert ns.corroborated(dict(k3, rot={"kind": "tvs", "dv_kt": 80}), now)
+    assert ns.corroborated(dict(k3, meso_rank=None,
+                                rot={"kind": "rot", "dv_kt": 50, "tds": True}),
+                           now)
+    # FrostByte's rotation alone is held to the same bar.
+    r = dict(k3, meso_rank=None, rot={"kind": "rot", "dv_kt": 50})
+    assert not ns.corroborated(r, now) and ns.corroborated(r, now, [held])
+    assert not ns.corroborated({"id": "Z0", "x": 0.0, "y": 0.0}, now, [held])
+
+
 def test_threats_are_the_saved_places_inside_a_rotating_cells_zone():
     """A rotating cell whose timing zone (from its circulation) covers a
     saved place is a threat to it, with the ETA; a quiet cell is none; a
-    place off the zone is none; debris outranks a TVS at equal ETA."""
+    place off the zone is none; debris outranks a TVS at equal ETA; and
+    rotation short of a TVS needs the volume before to back it."""
     lat0, lon0 = 35.23, -101.71
     kmmin = 30.0 * ns.KT_TO_KMMIN
     ux = uy = math.sqrt(0.5)
@@ -698,20 +744,27 @@ def test_threats_are_the_saved_places_inside_a_rotating_cells_zone():
                        "spd_kt": 30.0, "rot": {"kind": "tvs", "dv_kt": 80,
                                                "tds": True}}],
             "rot": [{"storm_id": "Q6", "x": 12.0, "y": 22.0, "kind": "rot"}]}
+    before = {"valid": "2026-09-30T01:16:00+00:00",
+              "cells": [dict(NE_CELL, x=6.0, y=16.0,
+                             rot={"kind": "rot", "dv_kt": 44})]}
 
     def place(x, y):
         la, lo = ns.xy_to_latlon(lat0, lon0, x, y)
         return float(la), float(lo)
     ahead = place(12.0 + ux * kmmin * 30, 22.0 + uy * kmmin * 30)
     aside = place(12.0 + ux * kmmin * 30 + 30.0, 22.0 + uy * kmmin * 30)
-    got = ns.threats(body, [("Home", *ahead), ("Cabin", *aside)])
+    got = ns.threats(body, [("Home", *ahead), ("Cabin", *aside)],
+                     history=[before])
     assert [(t["place"], t["cell"], t["kind"]) for t in got] == [
         ("Home", "T1", "tds"), ("Home", "Q6", "rot")]
     assert got[0]["eta_min"] == pytest.approx(30, abs=1.5)
     assert datetime.fromisoformat(got[0]["at"]).strftime("%H:%MZ") == "01:52Z"
+    # Without the volume before, Q6's one-volume rotation is no threat
+    # yet; T1's debris is.
+    assert [t["cell"] for t in ns.threats(body, [("Home", *ahead)])] == ["T1"]
     assert ns.threats(body, []) == []
     assert ns.threats({"cells": body["cells"]}, [("Home", *ahead)]) == []
-    ns.attach_threats(body, [("Home", *ahead)])
+    ns.attach_threats(body, [("Home", *ahead)], history=[before])
     assert [t["cell"] for t in body["threats"]] == ["T1", "Q6"]
     assert ns.threat_kind({"meso_rank": 3}) == "meso"
     assert ns.threat_kind({"tvs": True}) == "tvs"

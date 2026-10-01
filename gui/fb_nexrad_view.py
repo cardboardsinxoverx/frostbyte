@@ -1415,7 +1415,7 @@ def storm_layer(body, frame, width_px, selected=None, history=(),
             "mesos": body.get("mesos") or (), "tvs": body.get("tvs") or (),
             "rot": body.get("rot") or (), "sel": selected,
             "icao": body.get("icao"), "valid": body.get("valid"),
-            "zones": storm_zones(body, selected),
+            "zones": storm_zones(body, selected, history),
             "trails": tvs_trails(body, history),
             "swaths": swath_points(body, history) if swaths else None}
 
@@ -1464,6 +1464,8 @@ def _sprite_key(layer, pl, w, h, dpr):
             layer.get("swaths") is not None, tuple(layer["geo"]),
             tuple((d.get("storm_id"), d.get("dv_kt"))
                   for d in layer.get("rot") or ()),
+            tuple((z.get("id"), z.get("kind"))
+                  for z in layer.get("zones") or ()),
             round(pl[0], 5), round(pl[1], 2), round(pl[2], 2),
             int(w), int(h), round(dpr, 3))
 
@@ -1502,17 +1504,26 @@ def storm_sprites():
 _ZONES = {}
 
 
-def storm_zones(body, selected=None):
-    """The timing zones (nexrad_storms.timing_zone) of a volume's rotating
-    cells -- a mesocyclone, the radar's TVS or FrostByte's -- and of the
-    picked one, each with its kind ("tvs", "meso", "pick"), what it starts
-    from ("origin": the cell's circulation, nexrad_storms.circulation, or
-    "cell") and the towns inside it (zone_towns). Kept per volume and
-    pick: a loop asks every frame."""
+def storm_zones(body, selected=None, history=()):
+    """The timing zones (nexrad_storms.timing_zone) of a volume's
+    corroborated cells -- a TVS, the radar's or FrostByte's, or a
+    mesocyclone / rotation carried since an earlier volume in `history`
+    (newest first; nexrad_storms.corroborated) -- and of the picked one,
+    each with its kind ("tvs", "meso", "pick"), what it starts from
+    ("origin": the cell's circulation, nexrad_storms.circulation, or
+    "cell") and the towns inside it (zone_towns). A one-volume
+    mesocyclone gets none: the pick's zone is blue, not yellow, until the
+    rotation holds. Kept per volume, pick and history: a loop asks every
+    frame."""
     import nexrad_storms as ns
+    history = [b for b in (history or ()) if b]
     key = (body.get("icao"), body.get("valid"), selected,
            tuple((d.get("storm_id"), d.get("dv_kt"))
-                 for d in body.get("rot") or ()))
+                 for d in body.get("rot") or ()),
+           tuple((b.get("valid"),
+                  tuple(sorted(str(c.get("id")) for c in b.get("cells") or ()
+                               if ns.rotating(c))))
+                 for b in history[:3]))
     got = _ZONES.get(key)
     if got is not None:
         return got
@@ -1526,16 +1537,16 @@ def storm_zones(body, selected=None):
     out = []
     for c in body.get("cells") or ():
         pick = c.get("id") == selected
-        if not (pick or ns.rotating(c)):
+        held = ns.corroborated(c, body, history)
+        if not (pick or held):
             continue
         circ = ns.circulation(c, body)
         origin = circ[:2] if circ else None
         z = ns.timing_zone(c, valid, origin=origin)
         if z is None:
             continue
-        kind = ("tvs" if c.get("tvs") or ns.fb_tvs(c)
-                else "meso" if (c.get("meso_rank") is not None
-                                or c.get("rot")) else "pick")
+        kind = ("pick" if not held
+                else "tvs" if c.get("tvs") or ns.fb_tvs(c) else "meso")
         z.update(id=c["id"], kind=kind, pick=pick,
                  origin=circ[2] if circ else "cell",
                  towns=ns.zone_towns(c, lat, lon, towns, valid=valid,
