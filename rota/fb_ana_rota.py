@@ -258,7 +258,11 @@ SCRIPT_EPOCH = {"weather_maps.py": "2026-09-19-rrfs",
 #              temperature stamps and the county lines stand down for them
 #              (weather_maps.stations_carry) -- Evan: "do 1 and 2 and bump
 #              the epoch"
-EPOCH_ALL = "2026-10-01"
+#   2026-10-01b counties leave the sector tier of every gridded chart,
+#              analysis and forecast; the hazard charts keep theirs
+#              (weather_maps._draw_us_counties subject=True). Minutes after
+#              the "a" bump, so the frames it retires are few.
+EPOCH_ALL = "2026-10-01b"
 
 
 def refresh_s(region_key):

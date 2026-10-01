@@ -1773,7 +1773,7 @@ def _is_us_view(ax, extent=None):
 
 
 def _draw_us_counties(ax, alpha=0.95, linewidth=0.65, zorder=3.0, halo_lw=None,
-                      extent=None, scale=None, color=None):
+                      extent=None, scale=None, color=None, subject=False):
     """Dash-accent US county lines on any axes whose view is a US one.
 
     The suite's shared ground truth: counties are how every US warning, LSR and
@@ -1801,7 +1801,10 @@ def _draw_us_counties(ax, alpha=0.95, linewidth=0.65, zorder=3.0, halo_lw=None,
     span and both gates would (wrongly) reject it. Pass the E-hemisphere edge
     unwrapped past 180 there (166 -> 197) so the span stays a real width.
     ``scale`` overrides the span-derived county resolution; ``color`` overrides
-    COUNTY_COLOR for one call.
+    COUNTY_COLOR for one call. ``subject=True`` says the counties are what the
+    chart is ABOUT (watches, warnings, mesoscale discussions, reports -- the
+    products written by county) and draws them on a sector view that the
+    shared geography pass would leave bare; see the tiers below.
 
     Color does NOT follow STATE_COLOR (unless COUNTY_COLOR is 'auto'): counties
     are their own tier, and inheriting broke both ways -- on the cyan charts
@@ -1836,8 +1839,20 @@ def _draw_us_counties(ax, alpha=0.95, linewidth=0.65, zorder=3.0, halo_lw=None,
         # The CPC AK/Aleutian insets live in the same >26 deg span band but
         # keep their thin mesh (Evan asked for it, 2026-07-25): they announce
         # their view via `extent`, so an explicit extent opts out of the skip.
+        #
+        # 2026-10-01 the sector tier went bare too, for the gridded charts. A
+        # 1000-500 mb thickness or a 500 mb height field has nothing to say at
+        # county resolution, and on a 20-deg sector 500 cells of hairline read
+        # as texture under the fill -- what made the Southeast surface
+        # analysis "a little busy" (Evan, asked whether counties should all go:
+        # keep them where a county is the unit the product is written in).
+        # So the shared geography pass (extent None, subject False) draws
+        # counties only at the tight tier; the hazard charts say subject=True
+        # and keep theirs at sector scale; an explicit extent keeps its mesh
+        # at any scale as before.
         #   >26 deg  CONUS-wide  : NO counties (unless extent= says otherwise)
-        #   11-26    state/sector: ~0.77 lw, cased -- near state weight
+        #   11-26    state/sector: NO counties, unless extent= or subject=True
+        #                          (~0.77 lw, cased -- near state weight)
         #   <=11     tight zoom  : full weight, counties are the subject
         # The defaults ARE the tight-zoom treatment; tiers scale DOWN from
         # there multiplicatively, so explicit caller values (the CPC insets)
@@ -1847,6 +1862,8 @@ def _draw_us_counties(ax, alpha=0.95, linewidth=0.65, zorder=3.0, halo_lw=None,
                 return
             lw_z, a_z = linewidth * 0.62, alpha * 0.82
         elif span > 11:
+            if extent is None and not subject:
+                return
             lw_z, a_z = linewidth * 0.85, alpha * 0.92
         else:
             lw_z, a_z = linewidth, alpha
@@ -25890,9 +25907,11 @@ def generate_wwa_map(radar=False, kind='conv'):
     # hazard fills.
     draw_geo_cyan(ax)
 
-    # (Counties -- which is how the watches/warnings/advisories on this chart are
-    # written -- come in through _draw_geo_features above, at z3.0: over the
-    # optional radar underlay at z2, under the roads/cities/hazards.)
+    # Counties -- which is how the watches/warnings/advisories on this chart
+    # are written -- at z3.0: over the optional radar underlay at z2, under the
+    # roads/cities/hazards. subject=True keeps them on a sector view, where the
+    # shared geography pass above leaves the gridded charts bare (2026-10-01).
+    _draw_us_counties(ax, subject=True)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
@@ -26178,8 +26197,9 @@ def generate_md_map(radar=False):
     # Shared accent geography (matches the WWA chart).
     draw_geo_cyan(ax)
 
-    # (Counties come in through _draw_geo_features, so a discussion box ties to
-    # the ground it covers.)
+    # Counties, so a discussion box ties to the ground it covers; subject=True
+    # keeps them on a sector view (see _draw_us_counties, 2026-10-01).
+    _draw_us_counties(ax, subject=True)
 
     gl = ax.gridlines(draw_labels=True, linewidth=1.0, color=GRIDLINE_COLOR,
                       alpha=0.4, linestyle='--')
