@@ -89,6 +89,19 @@ IEM_CURRENTS = "https://mesonet.agron.iastate.edu/api/1/currents.json"
 CACHE_TTL_S = 1200.0       # the stations report hourly; twenty minutes is fresh
 STALE_OK_S = 5400.0        # a failed fetch may fall back this far
 FETCH_TIMEOUT_S = 150
+# ...and a WALL CLOCK on the whole download. The timeout above is per read:
+# a server trickling 50 MB at a megabyte a second passes it every time and
+# held a globe build 50 s before the connection broke anyway (2026-10-01,
+# twice in a row). Past this many seconds the pass gives up and the stale
+# table stands in, as it does for any other failure. FB_MESONET_WALL_S.
+FETCH_WALL_S = float(os.environ.get("FB_MESONET_WALL_S", "") or 45.0)
+# ...and how long a caller WAITS on a fetch someone else already has in
+# flight (the globe's warm-up thread, another lane) before drawing with the
+# table on disk. A chart that arrives at the obs pass with the pull still
+# crawling used to sit out the whole wall clock behind it (2026-10-01: a
+# 48 s globe build, 45 of them waiting on IEM). The pull goes on; whoever
+# asks next finds its answer. FB_MESONET_WAIT_S.
+WAIT_S = float(os.environ.get("FB_MESONET_WAIT_S", "") or 20.0)
 
 # What each network is called on a chart's source line and in a globe
 # station's detail window.
@@ -222,17 +235,36 @@ class _MachineLock:
     """One fetch at a time across processes. Several lanes build surface
     charts in the same minute, and each one pulling 50 MB from IEM would be
     rude to IEM and slow for all of them. Where file locking is unavailable
-    this degrades to no lock, which is only wasteful."""
+    this degrades to no lock, which is only wasteful.
 
-    def __init__(self):
+    `wait_s` bounds the wait for a holder: past it `held` is False and the
+    caller draws with what is on disk rather than sit behind the pull."""
+
+    def __init__(self, wait_s=None):
         self._f = None
+        self.held = True
+        self._wait = wait_s
 
     def __enter__(self):
         try:
             import fcntl
             os.makedirs(CACHE_DIR, exist_ok=True)
             self._f = open(os.path.join(CACHE_DIR, ".fetch.lock"), "a+")
-            fcntl.flock(self._f, fcntl.LOCK_EX)
+            if self._wait is None:
+                fcntl.flock(self._f, fcntl.LOCK_EX)
+                return self
+            deadline = time.time() + float(self._wait)
+            while True:
+                try:
+                    fcntl.flock(self._f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return self
+                except BlockingIOError:
+                    if time.time() >= deadline:
+                        self.held = False
+                        self._f.close()
+                        self._f = None
+                        return self
+                    time.sleep(0.25)
         except Exception:                                  # noqa: BLE001
             self._f = None
         return self
@@ -248,25 +280,55 @@ class _MachineLock:
         return False
 
 
-def currents(force=False):
+def _download(url, wall_s):
+    """The currents table as parsed JSON, or a TimeoutError once `wall_s`
+    seconds have gone by -- read in chunks so the clock can be looked at."""
+    t0 = time.time()
+    buf = bytearray()
+    with requests.get(url, headers=HEADERS, stream=True,
+                      timeout=(20, FETCH_TIMEOUT_S)) as r:
+        r.raise_for_status()
+        for chunk in r.iter_content(1 << 16):
+            buf += chunk
+            if time.time() - t0 > wall_s:
+                raise TimeoutError("%.0f MB in %.0f s; giving this pass up"
+                                   % (len(buf) / 1e6, wall_s))
+    return json.loads(bytes(buf))
+
+
+def currents(force=False, wait_s=None):
     """Every compact record, fresh within CACHE_TTL_S. [] when IEM cannot be
     reached and nothing usable is cached: the analysis then runs on METARs
-    and buoys exactly as before."""
+    and buoys exactly as before.
+
+    A fetch already in flight -- this process's warm-up thread, or another
+    lane holding the machine lock -- is waited on for `wait_s` (WAIT_S),
+    then the table on disk stands in for this pass."""
     now = time.time()
-    with _memo_lock:
+    wait_s = WAIT_S if wait_s is None else float(wait_s)
+    if not _memo_lock.acquire(timeout=wait_s):
+        recs = _read_disk(STALE_OK_S) or []
+        log.info("IEM currents: a pull is still in flight after %.0f s; "
+                 "%d stations from the cache this pass", wait_s, len(recs))
+        return recs
+    try:
         if (not force and _memo["recs"] is not None
                 and now - _memo["t"] < CACHE_TTL_S):
             return _memo["recs"]
         recs = None if force else _read_disk(CACHE_TTL_S)
         if recs is None:
-            with _MachineLock():
+            with _MachineLock(wait_s) as lock:
                 recs = None if force else _read_disk(CACHE_TTL_S)
+                if recs is None and not lock.held:
+                    recs = _read_disk(STALE_OK_S) or []
+                    log.info("IEM currents: another process is pulling the "
+                             "table; %d stations from the cache this pass",
+                             len(recs))
+                    return recs
                 if recs is None:
                     try:
-                        r = requests.get(IEM_CURRENTS, headers=HEADERS,
-                                         timeout=FETCH_TIMEOUT_S)
-                        r.raise_for_status()
-                        recs = compact(r.json().get("data") or [])
+                        recs = compact(_download(IEM_CURRENTS, FETCH_WALL_S)
+                                       .get("data") or [])
                         _write_disk(recs)
                         log.info("IEM currents: %d non-METAR stations", len(recs))
                     except Exception as e:                 # noqa: BLE001
@@ -275,6 +337,8 @@ def currents(force=False):
                                     "stations from the cache", e, len(recs))
         _memo["t"], _memo["recs"] = time.time(), recs
         return recs
+    finally:
+        _memo_lock.release()
 
 
 def fetch_obs(extent=None, max_age_h=1.5, nets=None):

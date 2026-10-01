@@ -119,7 +119,83 @@ def _ne_geoms(category, name):
     return shpreader.Reader(path).geometries()
 
 
+# --- the geometry layers, kept on disk between processes -------------------
+# Every globe bake used to re-read the Natural Earth and Census shapefiles
+# and re-simplify them: ~7 s of a lane (borders 1.7, roads 2.6, counties
+# 1.7 s, measured 2026-10-01), paid by every globe build, storm globe and
+# satellite globe, for strings that never change between two runs of the
+# same code over the same files. The finished JS is kept under the cache,
+# keyed by the code that made it: a change to a builder or to
+# _lines_from_geoms is a new key, and a build that came back empty (a
+# missing shapefile) is never kept, so the warning it logged stays honest.
+# FB_WEB_ASSETS_MEMO=0 turns the disk half off.
+ASSETS_MEMO_EPOCH = "2026-10-01"
+
+
+def _memo_dir():
+    try:
+        import fb_paths
+        return os.path.join(fb_paths.CACHE_DIR, "web_assets")
+    except Exception:                                   # noqa: BLE001
+        return os.path.join(_BASE_DIR, "cache", "web_assets")
+
+
+def _memo_sig(build):
+    import hashlib
+    import inspect
+    h = hashlib.blake2b(digest_size=8)
+    h.update(ASSETS_MEMO_EPOCH.encode("utf-8"))
+    for fn in (build, _lines_from_geoms):
+        try:
+            h.update(inspect.getsource(fn).encode("utf-8"))
+        except (OSError, TypeError):
+            h.update(getattr(fn, "__name__", "?").encode("utf-8"))
+    return h.hexdigest()
+
+
+def _disk_memo(name, build, min_bytes=2000):
+    """`build()`'s JS string, from disk when this code already made it."""
+    if os.environ.get("FB_WEB_ASSETS_MEMO", "") == "0":
+        return build()
+    path = os.path.join(_memo_dir(), "%s-%s.js" % (name, _memo_sig(build)))
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        if len(text) >= min_bytes:
+            return text
+    except OSError:
+        pass
+    text = build()
+    if len(text or "") >= min_bytes:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = "%s.%d.part" % (path, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, path)
+        except OSError as e:
+            logger.debug("web assets: could not keep %s (%s)", name, e)
+    return text
+
+
 _borders_memo = None
+
+
+def _build_borders():
+    import logging
+    b0, b1 = [], []
+    try:
+        b0 = _lines_from_geoms(
+            _ne_geoms("cultural", "admin_0_boundary_lines_land"), 0.01, 2)
+        b1 = _lines_from_geoms(
+            _ne_geoms("cultural", "admin_1_states_provinces"), 0.01, 2)
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("borders_js: no political borders for the viewer "
+                        "(%s) — the map ships without them", e)
+    return ("var BORDERS0 = "
+            + json.dumps(b0, separators=(",", ":")) + ";"
+            + "var BORDERS1 = "
+            + json.dumps(b1, separators=(",", ":")) + ";")
 
 
 def borders_js():
@@ -142,23 +218,8 @@ def borders_js():
     warning, and the viewer draws a map with no borders rather than no map
     — the same degrade rule the stitch applies to a region."""
     global _borders_memo
-    if _borders_memo is not None:
-        return _borders_memo
-    import logging
-
-    b0, b1 = [], []
-    try:
-        b0 = _lines_from_geoms(
-            _ne_geoms("cultural", "admin_0_boundary_lines_land"), 0.01, 2)
-        b1 = _lines_from_geoms(
-            _ne_geoms("cultural", "admin_1_states_provinces"), 0.01, 2)
-    except Exception as e:                                     # noqa: BLE001
-        logging.warning("borders_js: no political borders for the viewer "
-                        "(%s) — the map ships without them", e)
-    _borders_memo = ("var BORDERS0 = "
-                     + json.dumps(b0, separators=(",", ":")) + ";"
-                     + "var BORDERS1 = "
-                     + json.dumps(b1, separators=(",", ":")) + ";")
+    if _borders_memo is None:
+        _borders_memo = _disk_memo("borders", _build_borders)
     return _borders_memo
 
 
@@ -175,8 +236,12 @@ def lakes_js():
     Never fatal: a missing shapefile cache yields an empty array and a
     logged warning, same degrade rule as borders_js."""
     global _lakes_memo
-    if _lakes_memo is not None:
-        return _lakes_memo
+    if _lakes_memo is None:
+        _lakes_memo = _disk_memo("lakes", _build_lakes)
+    return _lakes_memo
+
+
+def _build_lakes():
     import logging
     lakes = []
     try:
@@ -184,8 +249,7 @@ def lakes_js():
     except Exception as e:                                     # noqa: BLE001
         logging.warning("lakes_js: no lake geometry for the viewer "
                         "(%s) — the map ships without them", e)
-    _lakes_memo = "var LAKES = " + json.dumps(lakes, separators=(",", ":")) + ";"
-    return _lakes_memo
+    return "var LAKES = " + json.dumps(lakes, separators=(",", ":")) + ";"
 
 
 _rivers_memo = None
@@ -203,8 +267,12 @@ def rivers_js():
     Never fatal: a missing shapefile cache yields an empty array and a
     logged warning, same degrade rule as borders_js."""
     global _rivers_memo
-    if _rivers_memo is not None:
-        return _rivers_memo
+    if _rivers_memo is None:
+        _rivers_memo = _disk_memo("rivers", _build_rivers)
+    return _rivers_memo
+
+
+def _build_rivers():
     import logging
     rivers = []
     try:
@@ -213,8 +281,7 @@ def rivers_js():
     except Exception as e:                                     # noqa: BLE001
         logging.warning("rivers_js: no river geometry for the viewer "
                         "(%s) — the map ships without them", e)
-    _rivers_memo = "var RIVERS = " + json.dumps(rivers, separators=(",", ":")) + ";"
-    return _rivers_memo
+    return "var RIVERS = " + json.dumps(rivers, separators=(",", ":")) + ";"
 
 
 _counties_memo = None
@@ -237,8 +304,12 @@ def counties_js():
     no county layer rather than a failed bake — same degrade rule as
     borders_js."""
     global _counties_memo
-    if _counties_memo is not None:
-        return _counties_memo
+    if _counties_memo is None:
+        _counties_memo = _disk_memo("counties", _build_counties)
+    return _counties_memo
+
+
+def _build_counties():
     import logging
     counties = []
     try:
@@ -248,9 +319,8 @@ def counties_js():
     except Exception as e:                                     # noqa: BLE001
         logging.warning("counties_js: no county geometry for the viewer "
                         "(%s) — the map ships without them", e)
-    _counties_memo = ("var COUNTIES = "
-                      + json.dumps(counties, separators=(",", ":")) + ";")
-    return _counties_memo
+    return ("var COUNTIES = "
+            + json.dumps(counties, separators=(",", ":")) + ";")
 
 
 _roads_memo = None
@@ -305,8 +375,12 @@ def roads_js():
     Never fatal: a missing shapefile cache yields two empty arrays and a
     logged warning — same degrade rule as borders_js."""
     global _roads_memo
-    if _roads_memo is not None:
-        return _roads_memo
+    if _roads_memo is None:
+        _roads_memo = _disk_memo("roads", _build_roads)
+    return _roads_memo
+
+
+def _build_roads():
     import logging
     trunks, rest = [], []
     try:
@@ -325,11 +399,10 @@ def roads_js():
     except Exception as e:                                     # noqa: BLE001
         logging.warning("roads_js: no road geometry for the viewer (%s) — "
                         "the map ships without them", e)
-    _roads_memo = ("var ROADS = "
-                   + json.dumps(trunks, separators=(",", ":")) + ";\n"
-                   + "var ROADS2 = "
-                   + json.dumps(rest, separators=(",", ":")) + ";")
-    return _roads_memo
+    return ("var ROADS = "
+            + json.dumps(trunks, separators=(",", ":")) + ";\n"
+            + "var ROADS2 = "
+            + json.dumps(rest, separators=(",", ":")) + ";")
 
 
 _cities_memo = None
@@ -379,8 +452,12 @@ def cities_js():
     Never fatal: a missing shapefile cache yields an empty array and a
     logged warning — same degrade rule as borders_js."""
     global _cities_memo
-    if _cities_memo is not None:
-        return _cities_memo
+    if _cities_memo is None:
+        _cities_memo = _disk_memo("cities", _build_cities)
+    return _cities_memo
+
+
+def _build_cities():
     import logging
     rows = []
     try:
@@ -388,9 +465,8 @@ def cities_js():
     except Exception as e:                                     # noqa: BLE001
         logging.warning("cities_js: no populated places for the viewer "
                         "(%s) — the map ships without them", e)
-    _cities_memo = ("var CITIES = "
-                    + json.dumps(rows, separators=(",", ":")) + ";")
-    return _cities_memo
+    return ("var CITIES = "
+            + json.dumps(rows, separators=(",", ":")) + ";")
 
 
 def coastline_js():

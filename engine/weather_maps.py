@@ -11331,6 +11331,62 @@ def _axes_engine_takes_key():
 # 3. Model Fetchers (Surface & Upper-Air)
 # ====================================================================
 
+# --- one reply an hour for the CONUS-only models ---------------------------
+# RAP and RTMA are fixed CONUS grids, and UCAR hands back the whole grid for
+# any box that covers it. Every chart used to ask for ITS box (a sector + 8
+# deg, CONUS + 8 deg, the globe's world + 8 deg), and the reply cache
+# (fb_ncss_cache) keys on the exact query -- so an hour's rota had the same
+# RTMA file cut again, 36-46 s at UCAR each time, once per distinct box, and
+# the globe's Refresh never found the chart's reply (2026-10-01). The ask is
+# now the model's whole domain from every caller, one key an hour, and the
+# box the caller wanted is cut out of the reply at home (_crop_grid_dict),
+# so the blends see the points they always did.
+RAP_DOMAIN_BOX = (-142.0, -56.0, 14.0, 60.0)      # w, e, s, n: holds the 13 km grid
+RTMA_DOMAIN_BOX = (-136.0, -58.0, 18.0, 59.0)     # ...and the 2.5 km NDFD grid
+
+
+def _domain_ask(dom):
+    """lonlat_box kwargs for a whole model domain."""
+    w, e, s, n = dom
+    return dict(north=n, south=s, east=e, west=w)
+
+
+def _crop_grid_dict(d, bbox):
+    """`d` cut to the [south, north, west, east] box the caller asked for:
+    every row and column with a point inside it (a curvilinear grid's
+    rectangle around the box, as UCAR's own cut would be). The dict itself
+    when the box holds the grid, or the coordinates are not a mesh."""
+    if not d:
+        return d
+    lat, lon = d.get('lat'), d.get('lon')
+    if lat is None or lon is None:
+        return d
+    la = np.ma.getdata(np.asarray(lat, dtype='float64'))
+    lo = np.ma.getdata(np.asarray(lon, dtype='float64'))
+    if la.ndim == 1 and lo.ndim == 1:
+        lo, la = np.meshgrid(lo, la)
+    if la.ndim != 2 or lo.shape != la.shape:
+        return d
+    lo = np.where(lo > 180.0, lo - 360.0, lo)
+    s_, n_, w_, e_ = bbox
+    inbox = (la >= s_) & (la <= n_) & (lo >= w_) & (lo <= e_)
+    if inbox.all():
+        return d
+    rows = np.flatnonzero(inbox.any(axis=1))
+    cols = np.flatnonzero(inbox.any(axis=0))
+    if rows.size < 2 or cols.size < 2:
+        return d
+    rs, cs = slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1)
+    out = {}
+    for k, v in d.items():
+        a = v if isinstance(v, np.ndarray) else None
+        if a is None and hasattr(v, 'shape') and v is not None:
+            a = np.asarray(v)
+        out[k] = (a[rs, cs] if (a is not None and a.ndim == 2
+                                and a.shape == la.shape) else v)
+    return out
+
+
 def fetch_rap_full(extent):
     logging.info("Fetching RAP Surface Variables & Elevation Geopotential...")
     try:
@@ -11360,7 +11416,7 @@ def fetch_rap_full(extent):
                            'Precipitable_water_entire_atmosphere'])
 
         query = ncss.query()
-        query.lonlat_box(north=bbox[1], south=bbox[0], east=bbox[3], west=bbox[2])
+        query.lonlat_box(**_domain_ask(RAP_DOMAIN_BOX))   # one key an hour; cut at home below
         query.accept('netcdf4')
         query.add_lonlat(True)
 
@@ -11391,14 +11447,14 @@ def fetch_rap_full(extent):
         
         calculated_mslp = (p_sfc / 100.0) if sfc_press_var else np.zeros_like(t_k)
 
-        return {
+        return _crop_grid_dict({
             'lat': lat, 'lon': lon,
             'temp': (t_k - 273.15) * 9/5 + 32,
             'dewpoint': dp_f,
             'u': get_val(u_var) * 1.94384, 'v': get_val(v_var) * 1.94384,
             'pressure': calculated_mslp,
             'pwat': get_val(pw_var) if pw_var else None   # kg/m^2 == mm
-        }
+        }, bbox)
     except Exception as e:
         logging.error(f"RAP Surface Fetch Failed: {e}")
         _drop_last_model()
@@ -11891,7 +11947,7 @@ def fetch_rtma_sfc(extent):
         orog_var = get_best_match(['Geopotential_height_surface', 'HGT_surface'], 'Geopotential_height_surface')
 
         query = ncss.query()
-        query.lonlat_box(north=bbox[1], south=bbox[0], east=bbox[3], west=bbox[2])
+        query.lonlat_box(**_domain_ask(RTMA_DOMAIN_BOX))   # one key an hour; cut at home below
         query.accept('netcdf4')
         query.add_lonlat(True)
         
@@ -11923,14 +11979,14 @@ def fetch_rtma_sfc(extent):
         
         calculated_mslp = p_sfc / 100.0
 
-        return {
+        return _crop_grid_dict({
             'lat': lat, 'lon': lon,
             'temp': (t_k - 273.15) * 9/5 + 32,
             'dewpoint': (dp_k - 273.15) * 9/5 + 32,
             'u': get(u_var) * 1.94384, 'v': get(v_var) * 1.94384,
             'pressure': calculated_mslp,
             '_stride': RTMA_STRIDE,
-        }
+        }, bbox)
     except Exception as e:
         logging.error(f"RTMA Fetch Failed: {e}")
         _drop_last_model()
@@ -13920,6 +13976,163 @@ def _sfc_blend_store(rap_data, hrrr_data, rtma_data, extent, gfs_data, hires,
         pass
 
 
+# --- the world frame's split blend (see blend_surface_models) -------------
+SFC_WORLD_SPLIT = True          # FB_SFC_WORLD_SPLIT=0 forces the whole-cloud path
+SFC_WORLD_SPLIT_MIN_CELLS = 200_000   # a frame smaller than this is triangulated whole
+SFC_WORLD_SPLIT_MAX_SHARE = 0.40      # ...and so is one the CONUS models mostly cover
+SFC_WORLD_SPLIT_MARGIN_DEG = 3.0      # the cloud box past the models: 3 sigma of the
+                                      # 4-cell smoothing at 0.25 deg, so the seam is GFS on both sides
+_SFC_WORLD_FIELDS = (('temp', -100.0, 150.0, 4.0, False),
+                     ('dewpoint', -100.0, 150.0, 4.0, True),
+                     ('pressure', 800.0, 1150.0, 4.0, True),
+                     ('u', -200.0, 200.0, 1.0, True),
+                     ('v', -200.0, 200.0, 1.0, True))
+
+
+def _sfc_in_box(lon, lat, box):
+    lon = np.ma.getdata(lon)
+    lat = np.ma.getdata(lat)
+    return ((lon >= box[0]) & (lon <= box[1]) & (lat >= box[2]) & (lat <= box[3]))
+
+
+def _sfc_cloud_box(pts_lists):
+    """[w, e, s, n] around every point collected so far, or None."""
+    pts = [np.ma.getdata(p) for p in pts_lists if p is not None and len(p)]
+    if not pts:
+        return None
+    allp = np.vstack(pts)
+    return [float(allp[:, 0].min()), float(allp[:, 0].max()),
+            float(allp[:, 1].min()), float(allp[:, 1].max())]
+
+
+def _sfc_regular_axes(data_dict):
+    """(lat1d ascending, lon1d ascending in -180..180, row order, col order)
+    for a dict whose lat/lon are a regular lat/lon mesh, else None."""
+    lat = np.ma.getdata(np.squeeze(np.asarray(data_dict.get('lat'))))
+    lon = np.ma.getdata(np.squeeze(np.asarray(data_dict.get('lon'))))
+    if lat.ndim == 1 and lon.ndim == 1:
+        lon2, lat2 = np.meshgrid(lon, lat)
+    elif lat.ndim == 2 and lon.ndim == 2 and lat.shape == lon.shape:
+        lat2, lon2 = lat, lon
+    else:
+        return None
+    lat1 = lat2[:, 0]
+    lon1 = lon2[0, :]
+    if (not np.allclose(lat2, lat1[:, None], atol=1e-6)
+            or not np.allclose(lon2, lon1[None, :], atol=1e-6)):
+        return None
+    lon1 = np.where(lon1 > 180.0, lon1 - 360.0, lon1)
+    rows = np.argsort(lat1, kind='stable')
+    cols = np.argsort(lon1, kind='stable')
+    lat1, lon1 = lat1[rows], lon1[cols]
+    if lat1.size < 4 or lon1.size < 4:
+        return None
+    if (np.diff(lat1) <= 0).any() or (np.diff(lon1) <= 0).any():
+        return None
+    return lat1, lon1, rows, cols
+
+
+def _sfc_world_split(gfs_data, model_box, grid_lon, grid_lat):
+    """The split-blend plan for a frame worth splitting, or None.
+
+    Worth it when the fringe is a regular mesh, the frame is large, and the
+    CONUS models' box (with its margin) covers under SFC_WORLD_SPLIT_MAX_SHARE
+    of it. The plan carries the sub-grid the cloud path works on and, for
+    every field the fringe posts, the fringe interpolated BILINEARLY onto the
+    whole display grid -- what a Delaunay of a regular grid comes to anyway,
+    at a thousandth of the cost."""
+    if not SFC_WORLD_SPLIT or os.environ.get('FB_SFC_WORLD_SPLIT', '') == '0':
+        return None
+    if not gfs_data:
+        return None
+    ny, nx = grid_lat.size, grid_lon.size
+    if ny * nx < SFC_WORLD_SPLIT_MIN_CELLS:
+        return None
+    axes = _sfc_regular_axes(gfs_data)
+    if axes is None:
+        return None
+    lat1, lon1, rows, cols = axes
+    box = None
+    sub = (slice(0, 0), slice(0, 0))
+    if model_box is not None:
+        m = SFC_WORLD_SPLIT_MARGIN_DEG
+        box = [max(float(grid_lon[0]), model_box[0] - m),
+               min(float(grid_lon[-1]), model_box[1] + m),
+               max(float(grid_lat[0]), model_box[2] - m),
+               min(float(grid_lat[-1]), model_box[3] + m)]
+        i0, i1 = np.searchsorted(grid_lon, box[0]), np.searchsorted(grid_lon, box[1], 'right')
+        j0, j1 = np.searchsorted(grid_lat, box[2]), np.searchsorted(grid_lat, box[3], 'right')
+        if (j1 - j0) * (i1 - i0) > SFC_WORLD_SPLIT_MAX_SHARE * ny * nx:
+            return None
+        sub = (slice(int(j0), int(j1)), slice(int(i0), int(i1)))
+    from scipy.interpolate import RegularGridInterpolator
+    gx, gy = np.meshgrid(grid_lon, grid_lat)
+    qx = ((gx + 180.0) % 360.0) - 180.0
+    # a mesh that goes round the world gets its first column again at +180
+    wrap = (lon1[-1] - lon1[0]) > 350.0
+    lon_ax = np.concatenate([lon1, [lon1[0] + 360.0]]) if wrap else lon1
+    fill = {}
+    for name, lo, hi, _sig, _masked in _SFC_WORLD_FIELDS:
+        arr = gfs_data.get(name)
+        if arr is None:
+            continue
+        arr = np.ma.filled(np.ma.asarray(np.squeeze(np.asarray(arr)), dtype='float64'), np.nan)
+        if arr.shape != (lat1.size, lon1.size):
+            continue
+        arr = arr[rows][:, cols]
+        arr = np.where(np.isfinite(arr) & (arr > lo) & (arr < hi), arr, np.nan)
+        if wrap:
+            arr = np.concatenate([arr, arr[:, :1]], axis=1)
+        f = RegularGridInterpolator((lat1, lon_ax), arr, method='linear',
+                                    bounds_error=False, fill_value=np.nan)
+        fill[name] = f(np.column_stack((gy.ravel(), qx.ravel()))).reshape(gx.shape)
+    if 'temp' not in fill:
+        return None
+    logging.info("  Surface blend: world frame -- the cloud path runs on the "
+                 "CONUS-model box %s (%d of %d cells); the rest is the fringe "
+                 "grid directly.",
+                 ("none" if box is None else
+                  "[%.1f..%.1f, %.1f..%.1f]" % tuple(box)),
+                 (sub[0].stop - sub[0].start) * (sub[1].stop - sub[1].start),
+                 ny * nx)
+    return {'box': box, 'sub': sub, 'gx': gx[sub], 'gy': gy[sub],
+            'fill': fill}
+
+
+def _sfc_world_assemble(split, grid_x, subfields):
+    """The five world grids: the fringe fill everywhere, the cloud's answer
+    pasted over the CONUS-model box where it has one, then each field
+    smoothed ONCE on the whole grid with the cloud path's own sigma, the
+    way interp_group would have, and its NaN mask put back."""
+    from scipy.ndimage import distance_transform_edt
+    out = []
+    for (name, _lo, _hi, sigma, _masked), sub in zip(_SFC_WORLD_FIELDS, subfields):
+        base = split['fill'].get(name)
+        if base is None and sub is None:
+            out.append(None)
+            continue
+        full = (np.array(base, dtype='float64') if base is not None
+                else np.full(grid_x.shape, np.nan))
+        if sub is not None:
+            win = full[split['sub']]
+            sub = np.asarray(sub, dtype='float64')
+            if sub.shape == win.shape:
+                full[split['sub']] = np.where(np.isfinite(sub), sub, win)
+        hole = ~np.isfinite(full)
+        if hole.all():
+            out.append(full)
+            continue
+        if hole.any():
+            _d, (jj, ii) = distance_transform_edt(hole, return_indices=True)
+            work = full[jj, ii]
+        else:
+            work = full
+        sm = gaussian_filter(work, sigma=sigma)
+        sm[hole] = np.nan
+        out.append(sm)
+    return tuple(out)
+
+
 def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
                          hires=True):
     """Unified surface analysis grid from the CONUS models, with GFS filling
@@ -13960,13 +14173,17 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
     
     # Flattened grid coordinates for KDTree spatial querying
     grid_points_flat = np.column_stack((grid_x.ravel(), grid_y.ravel()))
+    # The grid the CLOUD path works on: the whole display grid, or on a
+    # world frame the CONUS-model box alone (see _sfc_world_split below).
+    gx_w, gy_w, gpf_w = grid_x, grid_y, grid_points_flat
+    split = None
     
     pts_t, vals_t = [], []
     pts_dp, vals_dp = [], []
     pts_wind, vals_u, vals_v = [], [], []
     pts_p, vals_p = [], []
     
-    def add_to_blend(data_dict, step, beyond=None):
+    def add_to_blend(data_dict, step, beyond=None, box=None):
         """Fold one source's native points into the shared cloud.
 
         `beyond` = min_deg turns this source into a FRINGE tier: for each
@@ -13987,6 +14204,7 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
         lon = data_dict['lon'][::step, ::step].flatten()
         lat = data_dict['lat'][::step, ::step].flatten()
         lon = np.where(lon > 180, lon - 360, lon)
+        inbox = None if box is None else _sfc_in_box(lon, lat, box)
         here = (np.column_stack((np.ma.getdata(lon), np.ma.getdata(lat)))
                 if beyond is not None else None)
 
@@ -14011,6 +14229,7 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
             arr = np.ma.filled(data_dict[var_name][::step, ::step].flatten(), np.nan)
             valid = (~np.isnan(arr)) & (arr > vmin) & (arr < vmax)
             if keep is not None: valid &= keep
+            if inbox is not None: valid &= inbox
             if not np.any(valid): return None, None
             return np.column_stack((lon[valid], lat[valid])), arr[valid]
 
@@ -14035,6 +14254,7 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
             v_arr = np.ma.filled(data_dict['v'][::step, ::step].flatten(), np.nan)
             valid_w = (~np.isnan(u_arr)) & (np.abs(u_arr) < 200) & (~np.isnan(v_arr)) & (np.abs(v_arr) < 200)
             if keep_w is not None: valid_w &= keep_w
+            if inbox is not None: valid_w &= inbox
             if np.any(valid_w):
                 pts_wind.append(np.column_stack((lon[valid_w], lat[valid_w])))
                 vals_u.append(u_arr[valid_w])
@@ -14074,7 +14294,26 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
         if not pts_t:
             logging.warning("Surface blend: no CONUS model available; the "
                             "chart is GFS 0.25° throughout.")
-        add_to_blend(gfs_data, 1, beyond=GFS_FRINGE_MIN_DEG)
+        # THE WORLD FRAME IS NOT TRIANGULATED WHOLE. On a 360-degree
+        # frame the CONUS models cover a few percent of the cells and the
+        # fringe is the GFS's own REGULAR 0.25 deg grid landing on a 0.25
+        # deg display grid: triangulating a million regular points to
+        # interpolate them onto themselves was ~100 s of a four-minute
+        # globe build (measured 2026-10-01). So the cloud path runs on the
+        # CONUS-model box alone, with only the fringe points inside that
+        # box, and every cell outside takes the fringe grid directly
+        # (_sfc_world_split / _sfc_world_assemble). A CONUS chart, whose
+        # models cover its frame, is untouched.
+        split = _sfc_world_split(gfs_data, _sfc_cloud_box(
+            pts_t + pts_dp + pts_p + pts_wind), grid_lon, grid_lat)
+        if split is not None:
+            gx_w, gy_w = split['gx'], split['gy']
+            gpf_w = np.column_stack((gx_w.ravel(), gy_w.ravel()))
+            if split['box'] is not None:
+                add_to_blend(gfs_data, 1, beyond=GFS_FRINGE_MIN_DEG,
+                             box=split['box'])
+        else:
+            add_to_blend(gfs_data, 1, beyond=GFS_FRINGE_MIN_DEG)
 
     def make_cloud(pts_list, *reuse):
         """Per-point-set geometry, built ONCE and shared by every field on the
@@ -14095,8 +14334,8 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
         tri = Delaunay(pts)
         # distance -> extrapolation mask; index -> nearest-fill becomes a plain
         # array lookup instead of a second full interpolation pass.
-        dists, idx = cKDTree(pts).query(grid_points_flat, workers=-1)
-        return pts, tri, dists.reshape(grid_x.shape), idx.reshape(grid_x.shape)
+        dists, idx = cKDTree(pts).query(gpf_w, workers=-1)
+        return pts, tri, dists.reshape(gx_w.shape), idx.reshape(gx_w.shape)
 
     def interp_group(cloud, fields):
         """fields = [(vals_list, sigma, mask_extrapolated), ...], all on ONE
@@ -14110,7 +14349,13 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
                                 for v, _s, _m in fields])
 
         # 1. Standard linear interpolation (creates the bad convex hull bridge)
-        raw = LinearNDInterpolator(tri, cols)(grid_x, grid_y)   # (ny, nx, nfields)
+        raw = LinearNDInterpolator(tri, cols)(gx_w, gy_w)   # (ny, nx, nfields)
+
+        def _sm(a, s):
+            # On a split frame the smoothing waits for the assembled
+            # world grid (_sfc_world_assemble), so the seam is smoothed
+            # once, with its real neighbours, instead of twice on each side.
+            return a if split is not None else gaussian_filter(a, sigma=s)
 
         out = []
         for k, (_v, sigma, mask_extrapolated) in enumerate(fields):
@@ -14124,10 +14369,10 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
                 if np.any(mask_nan):
                     # Safe blur technique so the edges don't shrink
                     res[mask_nan] = vals[near_idx[mask_nan]]
-                    res = gaussian_filter(res, sigma=sigma)
+                    res = _sm(res, sigma)
                     res[mask_nan] = np.nan   # re-apply the strict distance mask
                 else:
-                    res = gaussian_filter(res, sigma=sigma)
+                    res = _sm(res, sigma)
             else:
                 # Temperature bypasses the 0.3° mask so it seamlessly fills the
                 # map background — but seamlessly is not without limit. Fill
@@ -14138,7 +14383,7 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
                 mask_nan = np.isnan(res)
                 if np.any(mask_nan):
                     res[mask_nan] = vals[near_idx[mask_nan]]
-                res = gaussian_filter(res, sigma=sigma)
+                res = _sm(res, sigma)
                 far = dists > SFC_BACKGROUND_MAX_DEG
                 if np.any(far):
                     logging.warning(
@@ -14186,6 +14431,9 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None,
             g_u, g_v = interp_group(cloud_w, [(vals_u, 1.0, True),
                                               (vals_v, 1.0, True)])
 
+        if split is not None:
+            g_temp, g_dp, g_p, g_u, g_v = _sfc_world_assemble(
+                split, grid_x, (g_temp, g_dp, g_p, g_u, g_v))
         out = (grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p)
         _sfc_blend_store(rap_data, hrrr_data, rtma_data, extent, gfs_data,
                          hires, out, _SFC_BLEND_TAG,

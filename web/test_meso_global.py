@@ -50,6 +50,15 @@ def _no_dem_fetch(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_hourly_gfs_probe(monkeypatch):
+    """The live frame's GFS fringe asks NOMADS which hourly file lands on
+    the hour before it asks UCAR (fb_meso_global._fetch_gfs_sfc_live): a
+    HEAD on the open network inside a unit test. Shut here; the fringe
+    tests below put their own answer in."""
+    monkeypatch.setattr(fb_meso_global, "_resolve_gfs_hourly", lambda t: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_tropopause_fetch(monkeypatch):
     """The jet tiles' classes read the dynamic tropopause (wm.fetch_dynamic_
     tropopause_theta), a UCAR read the moment a test builds a 300 or 200 mb
@@ -1082,12 +1091,20 @@ def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
     gx, gy, *_ = _world()
     KT = 1.943844
     fakes = {}
-    monkeypatch.setattr(wm, "fetch_rap_full", lambda e: fakes.setdefault(
-        "rap", {"called": True}))
-    monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
-    monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
-    monkeypatch.setattr(wm, "fetch_gfs_sfc",
-                        lambda e, buffer=8.0: _fringe())
+    calls = {"rap": 0, "hrrr": 0, "rtma": 0, "gfs": 0}
+
+    def _count(name, value):
+        def f(e, **_k):
+            calls[name] += 1
+            return value
+        return f
+    monkeypatch.setattr(wm, "fetch_rap_full", _count("rap", fakes.setdefault(
+        "rap", {"called": True})))
+    monkeypatch.setattr(wm, "fetch_hrrr_sfc", _count("hrrr", {}))
+    monkeypatch.setattr(wm, "fetch_rtma_sfc", _count("rtma", {}))
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", _count("gfs", _fringe(73, 37)))
+    warmed = []
+    monkeypatch.setattr(fb_meso_global, "_warm_mesonet", lambda: warmed.append(1))
     monkeypatch.setattr(
         wm, "blend_surface_models",
         lambda rap, hrrr, rtma, ext, gfs_data=None, hires=True:
@@ -1124,6 +1141,17 @@ def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
     ums = t["u"]["lo"] + (q[q > 0] - 1) / 254.0 * (t["u"]["hi"]
                                                    - t["u"]["lo"])
     assert abs(float(np.median(ums)) - 10.0) < 0.5
+
+    # 2026-10-01, "this page can take forever to load": the globe kept
+    # pre-fetching the HRRR -- the whole 2.5 km domain at native mesh, ~40 MB
+    # and most of a minute off UCAR -- for a blend whose 3 km rung is the
+    # RRFS and which set the HRRR aside. And the CONUS inset fetched RAP and
+    # RTMA a second time for the identical arrays. One world ask each, and
+    # the blend brings its own rung.
+    assert calls["hrrr"] == 0, "the globe pre-fetched the HRRR the blend ignores"
+    assert warmed == [1], "IEM's table was not started early (or was started twice)"
+    assert calls["rap"] == 1 and calls["rtma"] == 1, calls
+    assert calls["gfs"] == 1, "the inset asked UCAR for the GFS again instead of cutting the world reply"
 
     out = fb_meso_global.emit_for(str(tmp_path), "mslp")
     assert out.endswith("global_mslp.html")
@@ -2744,3 +2772,48 @@ def test_mesonets_ship_after_the_metars_with_their_network():
     hads, syn = obs[2], obs[3]
     assert hads["n"] == "HADS" and hads["id"] == "LPIF1" and hads["d"] == 74
     assert syn["n"] == "SYNOP" and syn["id"] == "Jenbach" and syn["p"] == 1023.0
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-01 — the live frame's GFS fringe rides the NOMADS hourly road
+# (36-40 s off UCAR, a few seconds off the grib filter), UCAR the fallback;
+# the CONUS inset is cut out of the world reply rather than fetched again.
+# ---------------------------------------------------------------------------
+def test_the_live_fringe_reads_the_hourly_file_and_falls_back_to_ucar(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    cycle = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(wm, "ANALYSIS_DT", None)
+    monkeypatch.setattr(fb_meso_global, "_resolve_gfs_hourly", lambda t: (cycle, 6))
+    asked = []
+    monkeypatch.setattr(fb_meso_global, "_fetch_gfs_sfc_hourly",
+                        lambda ext, buffer=0.0, hourly=None: (
+                            asked.append(hourly), dict(_fringe(), valid=cycle + timedelta(hours=6)))[1])
+    ucar = []
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: (ucar.append(e), _fringe())[1])
+    data, name = fb_meso_global._sfc_fringe(wm, [-180, 180, -89.5, 89.5], False)
+    assert asked == [(cycle, 6)] and ucar == []
+    assert name == "GFS 01/18Z", name
+    # the hourly file does not answer: UCAR, as before
+    monkeypatch.setattr(fb_meso_global, "_fetch_gfs_sfc_hourly",
+                        lambda ext, buffer=0.0, hourly=None: None)
+    data, name = fb_meso_global._sfc_fringe(wm, [-180, 180, -89.5, 89.5], False)
+    assert len(ucar) == 1 and data is not None
+    # ...and so does a frame NOMADS has no hourly file for
+    monkeypatch.setattr(fb_meso_global, "_resolve_gfs_hourly", lambda t: None)
+    fb_meso_global._sfc_fringe(wm, [-180, 180, -89.5, 89.5], False)
+    assert len(ucar) == 2
+
+
+def test_the_inset_is_cut_out_of_the_world_fringe():
+    d = _fringe(145, 73)                              # a 2.5-degree world mesh
+    d["lon"] = np.where(d["lon"] < 0, d["lon"] + 360.0, d["lon"])   # 0..360, as UCAR serves it
+    cut = fb_meso_global._crop_sfc_dict(d, [-125.0, -66.5, 20.0, 50.0], pad=8.0)
+    assert cut is not None
+    lonw = np.where(cut["lon"] > 180, cut["lon"] - 360.0, cut["lon"])
+    assert lonw.min() >= -133.0 and lonw.max() <= -58.5
+    assert cut["lat"].min() >= 12.0 and cut["lat"].max() <= 58.0
+    assert cut["temp"].shape == cut["lat"].shape
+    # a mesh that is not regular is left to the fetcher
+    d2 = _fringe(145, 73)
+    d2["lon"] = d2["lon"] + 0.01 * d2["lat"]
+    assert fb_meso_global._crop_sfc_dict(d2, [-125.0, -66.5, 20.0, 50.0]) is None
