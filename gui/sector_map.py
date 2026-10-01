@@ -12502,7 +12502,16 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             name = st.get("name") or st["id"]
             title = (name if not desig or name.upper() == desig.upper()
                      else f"{name} ({desig})") + " floater"
-            item = StormFootprintItem(skey, st, title, panel.rect_for(box),
+            # Drawn only where the map is. A storm near the frame's edge --
+            # Rachel at 19N under the CONUS page -- has a 15-degree box that
+            # hangs well past it, and the fit measures every item on the
+            # scene: the next refit (any resize; the rail re-laying out after
+            # a sector pick is one) shrank the whole map to make room for a
+            # box that is hidden until hovered and off the imagery anyway.
+            # The floater still fetches the whole `box`; only the drawing is
+            # cut, at the frame's own edge.
+            rect = panel.rect_for(box).intersected(panel.scene_rect())
+            item = StormFootprintItem(skey, st, title, rect,
                                       panel.pos_for(lon, lat), self, box=box,
                                       on_top=not self._region)
             self._storm_boxes[item.key] = (box, st, title)
