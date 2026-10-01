@@ -163,19 +163,32 @@ def test_the_moved_rows_are_still_flashable_by_the_map(win):
         assert win._specialty_named_rows.get(key) is not None, key
 
 
+def test_the_mos_row_sits_under_the_forecast_meteogram(win):
+    """MOS joined Station Time Series on 2026-09-30, directly under the
+    forecast meteogram: both answer "what next", one with the model's grid
+    and one with the statistics a forecaster reads the model through."""
+    labels = [lab for _row, lab, _fn, _gate in win._run_rows.get("Aviation", ())]
+    assert "MOS guidance" in labels, labels
+    assert labels.index("MOS guidance") == \
+        labels.index("Forecast meteogram") + 1, labels
+    assert win._specialty_named_rows.get("mos") is not None
+
+
 # --------------------------------------------------------------------------
-# one dot, four rows
+# one dot, five rows
 # --------------------------------------------------------------------------
 def test_a_station_dot_fills_every_row_it_can(win):
-    """KATL is in the METAR catalog, so all four rows are honest."""
+    """KATL is in the METAR catalog, so all five rows are honest."""
     win.meteogram_icao.setText("")
     win.windrose_icao.setText("")
+    win.mos_icao.setText("")
     win._aim_time_series({"icao": "KATL", "code": "KATL",
                           "lat": 33.63, "lon": -84.44})
     assert win.meteogram_icao.text() == "KATL"
     assert win.windrose_icao.text() == "KATL"
     assert win.fcst_meteo_loc.text() == "KATL"
     assert win.gefs_plume_loc.text() == "KATL"
+    assert win.mos_icao.text() == "KATL"
 
 
 def test_a_site_with_no_metar_archive_leaves_those_rows_alone(win):
@@ -186,9 +199,11 @@ def test_a_site_with_no_metar_archive_leaves_those_rows_alone(win):
     rows keep what the reader put in them."""
     win.meteogram_icao.setText("KFFC")
     win.windrose_icao.setText("KFFC")
+    win.mos_icao.setText("KFFC")
     win._aim_time_series({"icao": "ZZZZ", "code": "ZZZZ",
                           "lat": 40.0, "lon": -105.0})
     assert win.meteogram_icao.text() == "KFFC", "overwrote with a dead code"
     assert win.windrose_icao.text() == "KFFC", "overwrote with a dead code"
+    assert win.mos_icao.text() == "KFFC", "overwrote with a dead code"
     assert win.fcst_meteo_loc.text() == "40/-105"
     assert win.gefs_plume_loc.text() == "40/-105"

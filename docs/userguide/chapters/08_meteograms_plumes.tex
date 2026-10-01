@@ -5,8 +5,8 @@ Where maps show one moment over a wide area, these charts show one \emph{place} 
 
 \begin{findbox}
 \textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Aviation}
-sub-tab \; $\rightarrow$ \; the \menu{Station Time Series} section. All four live
-there because all four answer the same question---one station, along the clock---and
+sub-tab \; $\rightarrow$ \; the \menu{Station Time Series} section. All five live
+there because all five answer the same question---one station, along the clock---and
 because the map beside them is the one that knows where the stations are.
 \end{findbox}
 
@@ -83,6 +83,52 @@ happened, taking the worst conditions in each hour.
 the point and asks whether any of it is water. If so the band grows a fifth row, slotted
 between \menu{Aviation} and \menu{Utilities}---you do not select it, and an inland station
 never shows it.
+\end{tipbox}
+
+\section{MOS guidance}
+
+The \menu{MOS Guidance} row draws a station's statistical guidance next to the raw
+model it corrects. MOS learns from years of a model's forecasts at a station and what the
+station then reported, so it takes out the model's habits there: a warm bias, a valley
+that fogs when the grid box does not, a ceiling the model never forecasts. What it cannot
+fix is a forecast that is wrong in the large, such as a low in the wrong place. Reading
+the two side by side is how you tell which kind of error you are looking at.
+
+\begin{optbox}[Guidance]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{GFS MOS (MAV)}       & Every 3 hours to 72 hours, from the 00, 06, 12 and 18Z GFS.\\
+\menu{NAM MOS (MET)}       & The same elements from the NAM, 00 and 12Z.\\
+\menu{GFS extended (MEX)}  & Every 12 hours to 8 days, with the daytime high and overnight low.\\
+\menu{LAMP (hourly)}       & Hourly to about a day, remade every hour from MOS and the latest observations. The best short-range ceiling and visibility guidance there is.\\
+\menu{NBM short (NBS)}     & The National Blend's text guidance to 72 hours, with a standard deviation beside the main elements and IFR ceiling and visibility probabilities.\\
+\menu{NBM extended (NBE)}  & The Blend to 11 days.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The top of the chart is a meteogram. On each panel the guidance is the solid line with a
+marker at each of its columns, the raw model is dashed, and the METARs reported since the
+guidance was issued are dots. The panels are temperature and dewpoint (with the high and
+low where the bulletin puts them, and the Blend's $\pm1\sigma$ band), wind with barbs,
+precipitation and thunder probabilities with QPF on the right axis, sky cover, and, for
+guidance that forecasts ceiling and visibility, a flight-category strip with the
+METARs' own categories under it. MOS QPF comes as categories, so each is drawn as the
+range its class covers, and the raw model's total for the same window is an \texttt{X}.
+The bottom of the chart is the bulletin itself: the rows in bulletin order, each cell
+tinted by what it means, and columns already in the past dimmed. A key under the table
+spells out the categories and units.
+
+\menu{Raw} picks the dashed model. \menu{Parent model} means the GFS for MAV and MEX, the
+NAM for MET, the HRRR for the LAMP and the GFS for the Blend. It comes from the model's
+BUFKIT surface series, taken from the same run as the guidance when that run is in. The
+header says when it is not, and when the station has no BUFKIT site of its own it names
+the nearest one and how far away it is.
+
+\begin{tipbox}
+\textbf{Airports only.} MOS is issued for stations by name, so the row takes an ICAO
+(\texttt{DSM} works for a K station) and not a latitude/longitude. Clicking a station dot
+on the map beside the rail fills it along with the other station rows. MAV, MET and MEX
+cover about 2,000 US sites, the LAMP about 1,500, and the Blend several thousand.
 \end{tipbox}
 
 \section{Wind rose}

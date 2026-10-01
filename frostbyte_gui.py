@@ -2787,6 +2787,8 @@ SCRIPT_FILES = {
     "main_cli": "products/frostbyte.py",
     "fcst_meteogram": "products/forecast_meteogram.py",
     "obs_meteogram": "products/obs_meteogram.py",
+    # station MOS text guidance (MAV/MET/MEX/LAMP/NBM) against its raw model
+    "mos_guidance": "products/mos_guidance.py",
     "gefs_plume": "products/gefs_plume_meteogram.py",
     # ...and ECMWF's two ensembles, member by member (fb_ecmwf_ens)
     "ecmwf_plume": "products/ecmwf_ens_plume.py",
@@ -2904,7 +2906,7 @@ _MINIMAL_LOOK_SCRIPTS = frozenset(
         "tc_diag", "tc_ace", "tc_recon",
         # the rest of the whole-figure specialty plots
         "astro", "windrose", "airsigmet", "bathymetry", "gfswave_maps",
-        "fcst_meteogram", "obs_meteogram", "cfs_plume",
+        "fcst_meteogram", "obs_meteogram", "cfs_plume", "mos_guidance",
     ))
 
 # --- Utilities menus --------------------------------------------------------
@@ -4639,6 +4641,20 @@ def plume_command(loc, hours, model="GEFS"):
                "--model", sysn]
     if hours:
         cmd.extend(["--hours", hours])
+    return cmd
+
+
+def mos_command(icao, guidance="MAV", raw="parent"):
+    """The argv for the MOS Guidance row, or None when the station box does
+    not hold something that could be an airport id. A bare three-letter id
+    is passed through: mos_guidance puts the K on it."""
+    icao = re.sub(r"\s+", "", str(icao or "")).upper()
+    if not re.fullmatch(r"[A-Z0-9]{3,4}", icao):
+        return None
+    cmd = [sys.executable, SCRIPT_FILES["mos_guidance"], icao,
+           "--guidance", (guidance or "MAV").upper()]
+    if raw and raw != "parent":
+        cmd += ["--raw", raw]
     return cmd
 
 
@@ -19684,6 +19700,7 @@ class WeatherLauncherApp(QMainWindow):
             ("Wind Rose", "Specialty Plots", "windrose_icao", "on_run_windrose"),
             ("Meteogram (Observations)", "Specialty Plots", "meteogram_icao", "on_run_meteogram"),
             ("Meteogram (Forecast)", "Specialty Plots", "fcst_meteo_loc", "on_run_fcst_meteogram"),
+            ("MOS Guidance (MAV/MET/MEX/LAMP/NBM)", "Specialty Plots", "mos_icao", "on_run_mos"),
             ("Ensemble Plume (GEFS)", "Specialty Plots", "gefs_plume_loc", "on_run_gefs_plume"),
             ("AIRMET / SIGMET (Aviation)", "Specialty Plots", "airsig_region", "on_run_airsigmet"),
             ("Climate Indices (MJO/ENSO)", "Specialty Plots", "climate_product", "on_run_climate"),
@@ -19769,6 +19786,7 @@ class WeatherLauncherApp(QMainWindow):
         "Wind Rose": "windrose_icao",
         "Meteogram (Observations)": "meteogram_icao",
         "Meteogram (Forecast)": "fcst_meteo_loc",
+        "MOS Guidance (MAV/MET/MEX/LAMP/NBM)": "mos_icao",
         "Ensemble Plume (GEFS)": "gefs_plume_loc",
         "CFS ENSO / Point Outlook": "cfs_meteo_loc",
         "Astronomy (Sun & Moon)": "astro_loc",
@@ -19882,6 +19900,7 @@ class WeatherLauncherApp(QMainWindow):
         "on_run_windrose":      "Wind Rose",
         "on_run_meteogram":     "Meteogram (Observations)",
         "on_run_fcst_meteogram": "Meteogram (Forecast)",
+        "on_run_mos":           "MOS Guidance (MAV/MET/MEX/LAMP/NBM)",
         "on_run_gefs_plume":    "Ensemble Plume (GEFS)",
         "on_run_airsigmet":     "AIRMET / SIGMET (Aviation)",
         "on_run_climate":       "Climate Indices (MJO/ENSO)",
@@ -39437,12 +39456,14 @@ class WeatherLauncherApp(QMainWindow):
                                    it is a station you could have typed, and
                                    the dot's own lat/lon when it is not.
           Meteogram / Windrose     read a station's archive by name. They
-                                   are filled ONLY for a code in the METAR
+          / MOS                    are filled ONLY for a code in the METAR
                                    catalog, and left alone otherwise —
                                    leaving a field as it was is honest;
                                    filling it with a code whose history does
                                    not exist is a run that fails later for a
-                                   reason the map caused.
+                                   reason the map caused. (MOS is issued for
+                                   airports by name, so it is in this group:
+                                   a BUFKIT point has no bulletin.)
 
         Nothing is launched and no row is flashed here: this is the quiet
         half of a click whose loud half is the Skew-T row lighting up. It
@@ -39464,12 +39485,12 @@ class WeatherLauncherApp(QMainWindow):
                 if entry is not None:
                     entry.setText(point)
         if known:
-            for name in ("meteogram_icao", "windrose_icao"):
+            for name in ("meteogram_icao", "windrose_icao", "mos_icao"):
                 entry = getattr(self, name, None)
                 if entry is not None:
                     entry.setText(icao)
         for name in ("meteogram_icao", "windrose_icao", "fcst_meteo_loc",
-                     "gefs_plume_loc"):
+                     "gefs_plume_loc", "mos_icao"):
             entry = getattr(self, name, None)
             if entry is not None:
                 self._unfold_sections(entry)
@@ -42249,8 +42270,8 @@ class WeatherLauncherApp(QMainWindow):
         avn.addWidget(_section_header(
             "Station Time Series",
             "One place, along the clock — what a station has observed, what "
-            "the models say next, how much the ensemble disagrees, and the "
-            "wind climatology behind all of it."))
+            "the models and their MOS say next, how much the ensemble "
+            "disagrees, and the wind climatology behind all of it."))
         met = sub_pages["Aviation"]
         r = _hrow(met, flow=True)
         r.addWidget(_bold("Meteogram"))
@@ -42284,6 +42305,49 @@ class WeatherLauncherApp(QMainWindow):
         self._register_run_row("Aviation", r.parentWidget(), "Forecast meteogram",
                                self.on_run_fcst_meteogram)
         self._specialty_named_rows["fcst_meteo"] = r.parentWidget()
+
+        # MOS guidance — the station's text bulletin (products/mos_guidance.py)
+        # drawn against the raw model it corrects and the METARs since issue.
+        # It sits under the forecast meteogram because it answers the same
+        # question, "what next", with the statistics a forecaster reads the
+        # model through. Airports only: MOS is issued for stations by name.
+        r = _hrow(met, flow=True)
+        r.addWidget(_bold("MOS Guidance"))
+        self.mos_icao = _entry("ICAO", width=70)
+        r.addWidget(_caption("Station", self.mos_icao))
+        r.addWidget(self.mos_icao)
+        _LazyCompleter(self.mos_icao, _airport_items, self)
+        mos_map_b = _btn("🗺", self.on_mos_map, width=32, kind="outline")
+        mos_map_b.setToolTip("Pick the station on a map")
+        r.addWidget(mos_map_b)
+        self.mos_guidance = _code_combo(
+            [("GFS MOS (MAV)", "MAV"), ("NAM MOS (MET)", "MET"),
+             ("GFS extended (MEX)", "MEX"), ("LAMP (hourly)", "LAV"),
+             ("NBM short (NBS)", "NBS"), ("NBM extended (NBE)", "NBE")],
+            "MAV", width=160)
+        self.mos_guidance.setToolTip(
+            "MAV — GFS MOS, 3-hourly to 72 h\n"
+            "MET — NAM MOS, 3-hourly to 72 h\n"
+            "MEX — GFS extended MOS, 12-hourly to 8 days\n"
+            "LAMP — hourly to ~25 h, updated every hour\n"
+            "NBS / NBE — the National Blend's text guidance, "
+            "to 72 h and to 11 days")
+        r.addWidget(_caption("Guidance", self.mos_guidance))
+        r.addWidget(self.mos_guidance)
+        self.mos_raw = _code_combo(
+            [("Parent model", "parent"), ("GFS", "gfs"), ("NAM", "nam"),
+             ("HRRR", "hrrr"), ("RAP", "rap"), ("None", "none")],
+            "parent", width=120)
+        self.mos_raw.setToolTip(
+            "The raw model drawn dashed under the guidance, from its BUFKIT "
+            "surface series.\nParent model: GFS for MAV/MEX, NAM for MET, "
+            "HRRR for the LAMP, GFS for the NBM.")
+        r.addWidget(_caption("Raw", self.mos_raw))
+        r.addWidget(self.mos_raw)
+        r.addStretch(1)
+        self._register_run_row("Aviation", r.parentWidget(), "MOS guidance",
+                               self.on_run_mos)
+        self._specialty_named_rows["mos"] = r.parentWidget()
 
         # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
         # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
@@ -43753,6 +43817,14 @@ class WeatherLauncherApp(QMainWindow):
             self.windrose_icao.setText(dlg.picked_key)
             if dlg.generate_now:
                 self.on_run_windrose()
+
+    def on_mos_map(self):
+        dlg = NearestStationDialog(self, "Select MOS station",
+                                   gen_label="Generate immediately on pick")
+        if dlg.exec() and dlg.picked_key:
+            self.mos_icao.setText(dlg.picked_key)
+            if dlg.generate_now:
+                self.on_run_mos()
 
     def on_state_map_pick(self):
         """State maps card: clickable state polygons."""
@@ -45415,6 +45487,17 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         cmd = [sys.executable, SCRIPT_FILES["fcst_meteogram"], loc]
         if hours.isdigit():
             cmd.extend(["--hoursforward", hours])
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_run_mos(self):
+        cmd = mos_command(self.mos_icao.text(),
+                          _combo_code(self.mos_guidance),
+                          _combo_code(self.mos_raw))
+        if cmd is None:
+            self._error("MOS needs an airport id (e.g., KDSM, or DSM for a "
+                        "K station). It is issued for stations by name, so "
+                        "a lat/lon has no bulletin.")
+            return
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     def on_run_gefs_plume(self):
