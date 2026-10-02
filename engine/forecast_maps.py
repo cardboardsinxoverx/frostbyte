@@ -2610,25 +2610,51 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
         _fc_cache().store(ck, blob, min_bytes=64)
         return blob
     box = box or BOX
-    params = {'file': md['file_tpl'].format(hh=RUN_DT.hour, fhr=int(fhr)),
-              'dir': md['dir_tpl'].format(ymd=RUN_DT.strftime('%Y%m%d')),
-              'subregion': '',
-              'leftlon': box['west'], 'rightlon': box['east'],
-              'toplat': box['north'], 'bottomlat': box['south']}
-    params.update(extra_params)
+    params = _filter_params(extra_params, fhr, box)
 
     # Immutable once the cycle is posted, and this CGI is the per-frame cost of
     # every NOMADS product (one request per hour, no range trick available), so
     # it is the fetch that most repays a disk cache.
-    ck = _fc_cache().key(_model_tag(), RUN_DT, 'grib',
-                         {k: v for k, v in params.items() if k != 'dir'},
-                         ext='grib2')
+    ck = _filter_key(params)
     hit = _fc_cache().lookup(ck, min_bytes=64)
     if hit is not None and hit.startswith(b'GRIB'):
         logging.info(f"    Reusing the cached F{int(fhr):03d} GRIB "
                      f"({len(hit) / 1e6:.1f} MB) instead of downloading it "
                      f"again.")
         return hit
+    _nomads_filter_batch(fhr, box)
+    hit = _fc_cache().lookup(ck, min_bytes=64)
+    if hit is not None and hit.startswith(b'GRIB'):
+        logging.info(f"    F{int(fhr):03d} came down with the frame's other "
+                     f"fields ({len(hit) / 1e6:.1f} MB).")
+        return hit
+    blob = _filter_fetch(params)
+    _fc_cache().store(ck, blob, min_bytes=64)
+    return blob
+
+
+def _filter_params(extra_params, fhr, box):
+    """The grib-filter CGI's query for one request at one hour over `box`."""
+    md = _md()
+    params = {'file': md['file_tpl'].format(hh=RUN_DT.hour, fhr=int(fhr)),
+              'dir': md['dir_tpl'].format(ymd=RUN_DT.strftime('%Y%m%d')),
+              'subregion': '',
+              'leftlon': box['west'], 'rightlon': box['east'],
+              'toplat': box['north'], 'bottomlat': box['south']}
+    params.update(extra_params)
+    return params
+
+
+def _filter_key(params):
+    return _fc_cache().key(_model_tag(), RUN_DT, 'grib',
+                           {k: v for k, v in params.items() if k != 'dir'},
+                           ext='grib2')
+
+
+def _filter_fetch(params):
+    """One grib-filter request -> raw GRIB bytes (retried, metered by the
+    machine-wide NOMADS gate through the requests hook)."""
+    md = _md()
 
     def go():
         r = requests.get(NOMADS_CGI + md['filt'], params=params, timeout=180)
@@ -2637,10 +2663,108 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
             snippet = r.content[:200].decode('utf-8', 'replace')
             raise RuntimeError(f"NOMADS filter returned non-GRIB reply: {snippet}")
         return r.content
+    return _retry(go, 'NOMADS grib filter')
 
-    blob = _retry(go, 'NOMADS grib filter')
-    _fc_cache().store(ck, blob, min_bytes=64)
-    return blob
+
+def _split_grib_messages(blob):
+    """A GRIB2 file's bytes -> [bytes] one message each, by the length in
+    each indicator section; None if the bytes are not a clean run of them."""
+    out, pos, n = [], 0, len(blob)
+    while pos < n:
+        if blob[pos:pos + 4] != b'GRIB' or pos + 16 > n:
+            return None
+        ln = int.from_bytes(blob[pos + 8:pos + 16], 'big')
+        if ln < 16 or pos + ln > n or blob[pos + ln - 4:pos + ln] != b'7777':
+            return None
+        out.append(blob[pos:pos + ln])
+        pos += ln
+    return out
+
+
+def _filter_switches(extra_params):
+    """(vars, levels) a filter request names, in the index's own words."""
+    levels, wanted = set(), set()
+    for k, v in extra_params.items():
+        if v != 'on':
+            continue
+        if k.startswith('lev_'):
+            lev = k[4:].replace('\\', '').replace('_', ' ')
+            levels.update(_IDX_LEVEL_ALIASES.get(lev, (lev,)))
+        elif k.startswith('var_'):
+            wanted.add(k[4:])
+    return wanted, levels
+
+
+def _nomads_filter_batch(fhr, box):
+    """Every request frame 0 recorded for this model at this hour over this
+    box, as ONE grib-filter request, split back into each request's own
+    messages and filed under its own key.
+
+    The CGI answers a request with the matching messages in the file's
+    order and nothing else, so the file's index (the .idx, read once a
+    machine) says which message is which: the rows the union of switches
+    matches, in order, ARE the messages that come back. A reply with any
+    other count is not split -- the fields then come down one request each,
+    as before. Once per (model, cycle, hour, box) in this process."""
+    tag = _model_tag()
+    mark = (tag, str(RUN_DT), int(fhr), 'cgi',
+            tuple(sorted((k, float(v)) for k, v in box.items())))
+    if mark in _IDX_BATCHED or FHR is None:
+        return
+    _IDX_BATCHED.add(mark)
+    want = []
+    for d, params, rbox, rtag in _NOMADS_REQS:
+        if rtag != tag or int(FHR) + int(d) != int(fhr):
+            continue
+        if (rbox or BOX) != box:
+            continue
+        params = _record_params_at(params, fhr)
+        ck = _filter_key(_filter_params(params, fhr, box))
+        if not ck:
+            continue
+        hit = _fc_cache().lookup(ck, min_bytes=64)
+        if hit is not None and hit.startswith(b'GRIB'):
+            continue
+        wanted, levels = _filter_switches(params)
+        if wanted and levels:
+            want.append((ck, wanted, levels))
+    if len(want) < 2:
+        return
+    md = _md()
+    args = _nomads_path_args(RUN_DT, fhr)
+    try:
+        rows = _idx_entries(md['pub'].format(**args)
+                            + md['file_tpl'].format(**args))
+    except Exception as e:                                    # noqa: BLE001
+        logging.info(f"    F{int(fhr):03d}: no index to split one request "
+                     f"by ({e}); the fields come down one at a time.")
+        return
+    all_vars = set().union(*(w for _ck, w, _l in want))
+    all_levs = set().union(*(l for _ck, _w, l in want))
+    matched = [(v, l) for v, l, _o, _n, _t, _x in rows
+               if v in all_vars and l in all_levs]
+    if not matched:
+        return
+    union = {f'var_{v}': 'on' for v in all_vars}
+    union.update({f"lev_{l.replace(' ', '_')}": 'on' for l in all_levs})
+    try:
+        blob = _filter_fetch(_filter_params(union, fhr, box))
+    except Exception as e:                                    # noqa: BLE001
+        logging.info(f"    F{int(fhr):03d}: the frame's fields did not come "
+                     f"down together ({e}); one at a time.")
+        return
+    msgs = _split_grib_messages(blob)
+    if msgs is None or len(msgs) != len(matched):
+        logging.info(f"    F{int(fhr):03d}: the filter answered the frame's "
+                     f"{len(matched)} fields with "
+                     f"{'bytes it could not split' if msgs is None else len(msgs)}"
+                     f"; one at a time.")
+        return
+    for ck, wanted, levels in want:
+        mine = b''.join(m for (v, l), m in zip(matched, msgs)
+                        if v in wanted and l in levels)
+        if mine.startswith(b'GRIB'):
+            _fc_cache().store(ck, mine, min_bytes=64)
 
 
 def _nomads_grib(extra_params, fhr, box=None):
@@ -2668,7 +2792,7 @@ def fetch_nomads_upper(level):
         want_omega = bool(wm.UA_WANT_OMEGA and md.get('omega'))
         if want_omega:
             params['var_VVEL'] = 'on'        # the side channel (wm.UA_WANT_OMEGA)
-        path = _nomads_grib(params, FHR)
+        path = _nomads_grib(params, FHR, box=_fetch_box())
         msgs = _read_grib_messages(path)
         if 'gh' not in msgs:
             logging.error(f"{md['label']} reply missing geopotential height.")
@@ -2758,8 +2882,7 @@ def _bracket_fill(level, extent, stride, want_t, want_rh):
     for p in (up[-1], dn[0]):
         path = None
         try:
-            path = _nomads_grib(dict(params, **{f'lev_{p // 100}_mb': 'on'}),
-                                FHR)
+            path = _nomads_grib(dict(params, **{f'lev_{p // 100}_mb': 'on'}), FHR, box=_fetch_box())
             msgs = _read_grib_messages(path)
             for nm in names:
                 if nm in msgs:
@@ -6441,7 +6564,7 @@ def _hrrr_apcp_nomads(h0, h1):
             return 0.0, None, None
         if fhr in _HRRR_TOT_CACHE:
             return _HRRR_TOT_CACHE[fhr]
-        path = _nomads_grib({'var_APCP': 'on', 'lev_surface': 'on'}, fhr)
+        path = _nomads_grib({'var_APCP': 'on', 'lev_surface': 'on'}, fhr, box=_fetch_box())
         try:
             got = None
             try:
@@ -6774,7 +6897,7 @@ def _fetch_wind10():
         if md['kind'] == 'nomads_filter' and md.get('wind_sd'):
             # the NBM: speed and direction, turned into the u/v the arrows want
             path = _nomads_grib({'lev_10_m_above_ground': 'on',
-                                 'var_WIND': 'on', 'var_WDIR': 'on'}, FHR)
+                                 'var_WIND': 'on', 'var_WDIR': 'on'}, FHR, box=_fetch_box())
             try:
                 msgs = _read_grib_messages(path)
                 ms = next((msgs[n] for n in ('10si', 'ws') if n in msgs), None)
@@ -6794,7 +6917,7 @@ def _fetch_wind10():
                     pass
         if md['kind'] == 'nomads_filter':
             path = _nomads_grib({'lev_10_m_above_ground': 'on',
-                                 'var_UGRD': 'on', 'var_VGRD': 'on'}, FHR)
+                                 'var_UGRD': 'on', 'var_VGRD': 'on'}, FHR, box=_fetch_box())
             try:
                 msgs = _read_grib_messages(path)
                 mu = next((msgs[n] for n in ('10u', 'u10', 'u') if n in msgs), None)
@@ -10167,7 +10290,7 @@ def _dust_fields(want_refc):
             if want_refc:
                 params['lev_entire_atmosphere_(considered_as_a_single_layer)'] = 'on'
                 params['var_REFC'] = 'on'
-            path = _nomads_grib(params, FHR)
+            path = _nomads_grib(params, FHR, box=_fetch_box())
             try:
                 msgs = _read_grib_messages(path)
 
@@ -10367,7 +10490,7 @@ def _fcst_smoke(kind):
                 'var_COLMD': 'on',
                 'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
                 'lev_entire_atmosphere_\\(considered_as_a_single_layer\\)': 'on'})
-        path = _nomads_grib(params, FHR)
+        path = _nomads_grib(params, FHR, box=_fetch_box())
         msgs = _read_grib_messages(path)
         wind_names = {'10u', 'u10', 'u', '10v', 'v10', 'v'}
         mu = next((msgs[n] for n in ('10u', 'u10', 'u') if n in msgs), None)
@@ -11171,7 +11294,7 @@ def run_pwat():
             # whole CGI request rather than being ignored.
             params = {'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
                       'var_PWAT': 'on'}
-            path = _nomads_grib(params, FHR)
+            path = _nomads_grib(params, FHR, box=_fetch_box())
             try:
                 msgs = _read_grib_messages(path)
                 got = next((msgs[nm] for nm in ('pwat', 'tciwv', 'tcwv') if nm in msgs), None)

@@ -437,3 +437,100 @@ def test_the_prefetch_child_is_every_animated_runs_not_only_the_rotas(monkeypatc
     monkeypatch.setenv('FROSTBYTE_APP_PID', str(fm.os.getpid()))
     assert fm._start_next_piece_prefetch('13-24/1', 'mslp', 1) is None
     fm._NOMADS_REQS.clear()
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-02 — "pulling any model is slow": a Southeast NAM-nest fan pulled
+# its two height levels CONUS-wide (14 MB each, 28 of its ~32 MB an hour),
+# and a frame's nine filter requests went down one at a time.
+# ---------------------------------------------------------------------------
+def test_the_upper_air_fetch_asks_the_filter_for_the_sector(monkeypatch):
+    monkeypatch.setattr(fm, 'MODEL', 'nam3k')
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, 'FHR', 3)
+    sector = dict(north=40.0, south=22.75, west=-98.75, east=-75.0)
+    monkeypatch.setattr(fm, '_fetch_box', lambda cushion=1.5: dict(sector))
+    asked = []
+
+    def grib(params, fhr, box=None):
+        asked.append((fhr, box, params))
+        raise _Stop()
+    monkeypatch.setattr(fm, '_nomads_grib', grib)
+    fm.fetch_nomads_upper(50000)          # Pa; the fetcher logs a failure and returns None
+    assert asked and asked[0][1] == sector, "a height level was pulled CONUS-wide"
+    assert asked[0][2]['var_HGT'] == 'on'
+
+
+def _grib_msg(payload):
+    # padded past the cache's junk floor (64 bytes): a real message is kilobytes
+    payload = payload.ljust(80, b'.')
+    body = b'GRIB' + b'\x00\x00\x02\x02' + (16 + len(payload) + 4).to_bytes(8, 'big')
+    return body + payload + b'7777'
+
+
+def test_split_grib_messages_walks_the_indicator_lengths():
+    a, b = _grib_msg(b'A' * 10), _grib_msg(b'B' * 3)
+    assert fm._split_grib_messages(a + b) == [a, b]
+    assert fm._split_grib_messages(a + b'junk') is None
+    assert fm._split_grib_messages(b'') == []
+
+
+def _filter_batch_stage(monkeypatch, sector, tag):
+    monkeypatch.setattr(fm, 'MODEL', 'nam3k')
+    monkeypatch.setattr(fm, 'MODEL_DOMAIN', None)
+    monkeypatch.setattr(fm, 'GFS_HOURLY_ON', False)
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, 'FHR', 6)
+    monkeypatch.setattr(fm, '_IDX_BATCHED', set())
+    fm._NOMADS_REQS.clear()
+    rows = [('HGT', '1000 mb', 0, 100, '6 hour fcst', ''),
+            ('TMP', '1000 mb', 100, 100, '6 hour fcst', ''),
+            ('PRMSL', 'mean sea level', 200, 100, '6 hour fcst', ''),
+            ('HGT', '500 mb', 300, 100, '6 hour fcst', ''),
+            ('TMP', '500 mb', 400, None, '6 hour fcst', '')]
+    monkeypatch.setattr(fm, '_idx_entries', lambda url: rows)
+    # `tag` keeps one test's keys off another's: the suite shares a cache
+    A = {'var_PRMSL': 'on', 'lev_mean_sea_level': 'on', '_t': f'cgi-a-{tag}'}
+    B = {'var_HGT': 'on', 'lev_500_mb': 'on', 'lev_1000_mb': 'on', '_t': f'cgi-b-{tag}'}
+    fm._note_nomads_request(A, 6, sector)
+    fm._note_nomads_request(B, 6, sector)
+    msgs = {'HGT1000': _grib_msg(b'h1000'), 'PRMSL': _grib_msg(b'prmsl'),
+            'HGT500': _grib_msg(b'h500')}
+    return A, B, msgs
+
+
+def test_a_frames_filter_requests_go_down_as_one_and_split_by_the_index(monkeypatch):
+    sector = dict(north=40.0, south=22.75, west=-98.75, east=-75.0)
+    A, B, msgs = _filter_batch_stage(monkeypatch, sector, 'split')
+    fetched = []
+
+    def fetch(params):
+        fetched.append(params)
+        return msgs['HGT1000'] + msgs['PRMSL'] + msgs['HGT500']   # file order
+    monkeypatch.setattr(fm, '_filter_fetch', fetch)
+    assert fm._nomads_grib_blob(A, 6, box=sector) == msgs['PRMSL']
+    assert len(fetched) == 1
+    u = fetched[0]
+    assert {k for k, v in u.items() if k.startswith(('var_', 'lev_')) and v == 'on'} == \
+        {'var_PRMSL', 'var_HGT', 'lev_mean_sea_level', 'lev_500_mb', 'lev_1000_mb'}
+    assert (u['leftlon'], u['rightlon'], u['toplat'], u['bottomlat']) == (-98.75, -75.0, 40.0, 22.75)
+    assert fm._nomads_grib_blob(B, 6, box=sector) == msgs['HGT1000'] + msgs['HGT500']
+    assert len(fetched) == 1, "the heights were on disk, in file order"
+    fm._NOMADS_REQS.clear()
+
+
+def test_a_filter_reply_of_the_wrong_count_is_not_split(monkeypatch):
+    sector = dict(north=40.0, south=22.75, west=-98.75, east=-75.0)
+    A, B, msgs = _filter_batch_stage(monkeypatch, sector, 'short')
+    fetched = []
+
+    def fetch(params):
+        fetched.append(params)
+        if 'var_HGT' in params and 'var_PRMSL' in params:
+            return msgs['HGT1000'] + msgs['PRMSL']        # one short: not ours to split
+        return msgs['PRMSL'] if 'var_PRMSL' in params else msgs['HGT1000'] + msgs['HGT500']
+    monkeypatch.setattr(fm, '_filter_fetch', fetch)
+    assert fm._nomads_grib_blob(A, 6, box=sector) == msgs['PRMSL']
+    assert fm._nomads_grib_blob(B, 6, box=sector) == msgs['HGT1000'] + msgs['HGT500']
+    assert len(fetched) == 3, "the union, then each field on its own"
+    fm._NOMADS_REQS.clear()
