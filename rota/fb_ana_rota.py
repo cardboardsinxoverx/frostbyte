@@ -262,7 +262,10 @@ SCRIPT_EPOCH = {"weather_maps.py": "2026-09-19-rrfs",
 #              analysis and forecast; the hazard charts keep theirs
 #              (weather_maps._draw_us_counties subject=True). Minutes after
 #              the "a" bump, so the frames it retires are few.
-EPOCH_ALL = "2026-10-01b"
+#   2026-10-02   every upper-air chart's key names each layer on it, the
+#                vort-max stamps are half the ink, and Evan asked for every
+#                chart to be done over ("all charts should be done over")
+EPOCH_ALL = "2026-10-02"
 
 
 def refresh_s(region_key):

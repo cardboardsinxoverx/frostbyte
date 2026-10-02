@@ -3662,17 +3662,31 @@ from matplotlib.text import Text as _KeyText
 ISOBAR_KEY_LW, ISOBAR_KEY_CASING = 2.4, 4.5     # the key's isobar swatch
 ISOTHERM_KEY_LW, ISOTHERM_KEY_HALO = 3.2, 5.0   # ...and its isotherm
 KEY_BARB_KT = 25        # the key's sample barb: two feathers and a half
+TIER_KEY_LW, TIER_KEY_CASING = 2.0, 3.6         # ...and a tiered line's swatch
+TIER_KEY_DASH = (0, (1.8, 1.0))                  # in linewidth units
+
+# The vort-max stamp: a yellow X and its value. Was 14 pt in a 2 px rim with
+# a 10 pt number -- a stamp per 15 grid cells at that size wallpapered the
+# OCONUS overview (Evan, 2026-10-02: "they clutter the maps. thinner at
+# least"). Half the ink: a smaller, thinner X and an 8 pt number.
+VORT_MAX_MS, VORT_MAX_MEW, VORT_MAX_FS = 9, 1.0, 8
+VORT_MAX_COLOR = 'yellow'
 
 
 class KeyGlyph(_key_lines.Line2D):
     """A legend handle whose swatch HandlerKeyGlyph draws. `kind` is
     'centers' (a blue H beside a red L), 'isotherm' (a line hued along a
-    fill's own ramp, in the white halo the map's isotherms wear) or 'barb'
-    (a real barb, hemisphere-flipped with `flip`)."""
+    fill's own ramp, in the white halo the map's isotherms wear), 'barb'
+    (a real barb, hemisphere-flipped with `flip`) or 'tiers' (one segment
+    per color in `colors`, dashed when `dashed`, over a `casing` stroke or
+    none: the upper-air isotherms' cold/warm pair, the isohume and LLJ
+    ladders, the jet-streak grays)."""
 
-    def __init__(self, kind, label, cmap=None, norm=None, flip=False):
+    def __init__(self, kind, label, cmap=None, norm=None, flip=False,
+                 colors=None, casing='black', dashed=True):
         super().__init__([], [], label=label)
         self.kind, self.cmap, self.norm, self.flip = kind, cmap, norm, flip
+        self.colors, self.casing, self.dashed = colors, casing, dashed
 
 
 class HandlerKeyGlyph(HandlerBase):
@@ -3709,6 +3723,24 @@ class HandlerKeyGlyph(HandlerBase):
                 colors=cmap(norm(vals)), linewidths=ISOTHERM_KEY_LW,
                 capstyle='butt', transform=trans)
             return [halo, ramp]
+        if kind == 'tiers':
+            # The swatch split into one segment per tier, each in its tier's
+            # own color, dashed when the map's lines are, inside the casing
+            # the map's lines wear (none when they wear none). The dash is
+            # shorter than matplotlib's so a 10 pt segment still shows two.
+            cols = list(orig_handle.colors or ['white'])
+            n = len(cols)
+            xs = np.linspace(x0, x0 + width, n + 1)
+            lc = _KeyLineCollection(
+                [[(xs[i], ym), (xs[i + 1], ym)] for i in range(n)],
+                colors=cols, linewidths=TIER_KEY_LW,
+                linestyles=[TIER_KEY_DASH] if orig_handle.dashed else ['solid'],
+                capstyle='butt', transform=trans)
+            if orig_handle.casing:
+                lc.set_path_effects([pe.Stroke(linewidth=TIER_KEY_CASING,
+                                               foreground=orig_handle.casing),
+                                     pe.Normal()])
+            return [lc]
         if kind == 'barb':
             # A matplotlib barb in the box, staff running upwind from its
             # station at the right: the map's length, weight and rim. Barbs
@@ -3757,6 +3789,35 @@ def surface_layer_keys(fill=None, *, centers=True, isotherms=True, barbs=True,
     if barbs:
         keys.append(KeyGlyph('barb', '10 m Wind (kt)', flip=flip_barb))
     return keys
+
+
+def height_key(level):
+    """The upper-air height swatch (black on white, as draw_isobars draws
+    them), labelled with the level and its ladder's interval -- '500 mb
+    Heights (6 dam)'. None for a level without a ladder."""
+    lv = upper_air_height_levels(level)
+    if lv is None or len(lv) < 2:
+        return None
+    return _key_lines.Line2D(
+        [], [], color='black', linewidth=ISOBAR_KEY_LW,
+        label=f'{int(level) // 100} mb Heights ({float(lv[1] - lv[0]):g} dam)',
+        path_effects=[pe.Stroke(linewidth=ISOBAR_KEY_CASING, foreground='white'),
+                      pe.Normal()])
+
+
+def tier_key(label, colors, *, casing='black', dashed=True):
+    """A key entry for a contour family drawn in tiers of color: the swatch
+    shows every tier, in order, in the family's own dash and casing."""
+    return KeyGlyph('tiers', label, colors=list(colors), casing=casing,
+                    dashed=dashed)
+
+
+def vort_max_key():
+    """The vort-max stamp as the map draws it: the X at its size and rim."""
+    return _key_lines.Line2D(
+        [], [], color=VORT_MAX_COLOR, marker='X', markersize=VORT_MAX_MS,
+        markeredgecolor='black', markeredgewidth=VORT_MAX_MEW, linewidth=0,
+        label='Vort Max (10⁻⁵ s⁻¹)')
 # ====================================================================
 
 # Physics Constants
@@ -23850,19 +23911,26 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             data = omega_display(_UA_OMEGA)
         else: data = np.zeros_like(grid_x)
 
-        # Which key this chart carries decides whether it reserves a band for
-        # one: the jet-core key on the 200/300 wind charts, the trough/ridge key
-        # on 500/700. Every other upper-air chart (RH, temp, advection) has no
-        # key and lays out exactly as it always did.
+        # Every upper-air chart reserves a band under the map for its key,
+        # which names each layer drawn on it -- the heights, the fill's own
+        # contours, the isotherms, the barbs, the vort maxima -- ahead of
+        # whatever the level adds: the jet cores on the 200/300 wind charts,
+        # the trough/ridge axes on 500/700 (Evan, 2026-10-02, at the 500 mb
+        # WV/vort chart whose key said "Trough Axis / Ridge" and nothing
+        # else: "remember how you put more stuff in the legend on the sfc
+        # chart? do the same with these"; see surface_layer_keys). The jet
+        # chart's class labels are long, so it takes two rows.
         _key_jets = level in (30000, 20000) and variable == 'wind_speed'
         _key_axes = level in [50000, 70000] and _axes_engine_takes_key()
-        _fig_size, _map_rect = (
-            key_plate(EXTENT, rect=UA_MAP_RECT, floor_frac=UA_CB_TOP_FRAC)
-            if (_key_jets or _key_axes) else (SFC_FIG_IN, list(UA_MAP_RECT)))
+        _key_rows = 2 if _key_jets else 1
+        _fig_size, _map_rect = key_plate(EXTENT, rect=UA_MAP_RECT,
+                                         rows=_key_rows,
+                                         floor_frac=UA_CB_TOP_FRAC)
         fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
         ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
         ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
         key_handles, key_title = [], None
+        layer_keys = []     # one entry per drawn layer, in drawing order
 
         # Shared accent geography, except on the 200/300-hPa jet charts and any
         # WV-satellite background, which go RED over the black halo — the same
@@ -24045,6 +24113,15 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             # one clean ridge/trough shape, not a texture, and a sigma sized
             # for the noisier surface pressure field over-rounded it.
             draw_isobars(ax, grid_x, grid_y, heights_dam, h_levels, fmt='%i dam', sigma=1.5)
+            layer_keys.append(height_key(level))
+        if _key_jets:
+            # The streak rings drawn in the jet block below: dashed grays,
+            # darker the faster. They wear no halo on the bright fill; the
+            # key's sample gets a thin white one, or it is gray on the
+            # band's near-black and not there at all.
+            layer_keys.append(tier_key('Isotachs (kt)',
+                                       streak_line_grays([1, 2, 3]),
+                                       casing='white'))
 
         # The fill's OWN contour family on the charts that read by rung —
         # mirroring the globe (fb_meso_global._field_isolines): isotachs
@@ -24064,22 +24141,29 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     np.arange(float(np.min(levels)),
                               float(np.max(levels)) + 1.0, 5.0),
                     _fcm, _fnorm, fmt='%dK')
+                layer_keys.append(KeyGlyph('isotherm', 'Theta-e (5 K)',
+                                           cmap=_fcm, norm=_fnorm))
             elif level != 85000:
                 draw_field_contours(
                     ax, grid_x, grid_y, data,
                     np.arange(40.0, float(np.max(levels)) + 1.0, 20.0),
                     _fcm, _fnorm, fmt='%d kt')
+                layer_keys.append(KeyGlyph('isotherm', 'Isotachs (20 kt)',
+                                           cmap=_fcm, norm=_fnorm))
 
         # ... except on theta-e, whose 5 K family IS the thermal read —
         # air-temperature isotherms over it would ink the same chart twice.
         if level in [92500, 85000, 70000, 50000] and variable != 'theta_e':
             temp_c = temp - 273.15
+            # The knobs each chart hands draw_isotherms; the key reads the
+            # same dict, so its swatch wears the chart's interval, tier
+            # colors and casing.
+            _iso = {}
             if variable == 'relative_humidity':
                 # RH charts: the isotherms are the secondary field here, and at
                 # 2 °C they buried the isohumes over Western terrain. 4 °C +
                 # faded lines (labels stay bold) demote them to background.
-                draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=4,
-                               alpha=0.6)
+                _iso = dict(levels_interval=4, alpha=0.6)
             elif variable == 'temperature':
                 # Same-hue trap: cyan/red lines + labels vanish into the
                 # RdYlBu_r fill's own blue/red ends, so the CASING carries the
@@ -24092,16 +24176,18 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 # those same line colours and swallows them. Kept off pure black
                 # (dL* 24) so the isotherm family still reads apart from the
                 # white-SOLID-black-cased heights.
-                draw_isotherms(ax, grid_x, grid_y, temp_c,
-                               casing_color='#383838')
+                _iso = dict(casing_color='#383838')
             elif variable == 'vorticity':
                 # Seismic fill is saturated blue/red everywhere the chart
                 # matters; the (all-cold at 500 hPa) cyan tier sank into the
                 # blue. Gold contrasts against BOTH lobes; black casing.
-                draw_isotherms(ax, grid_x, grid_y, temp_c,
-                               cold_color='#FFD700', warm_color='#FFD700')
-            else:
-                draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2)
+                _iso = dict(cold_color='#FFD700', warm_color='#FFD700')
+            draw_isotherms(ax, grid_x, grid_y, temp_c, **_iso)
+            layer_keys.append(tier_key(
+                f"Isotherms ({_iso.get('levels_interval', 2)} \u00b0C)",
+                [_iso.get('cold_color', '#00BFFF'),
+                 _iso.get('warm_color', '#FF4500')],
+                casing=_iso.get('casing_color', 'black')))
 
         # RH charts (any level, analysis + forecast + adapters): tiered dashed
         # isohumes tracing the BuGn fill with inline '%' labels, mirroring the
@@ -24111,6 +24197,8 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             draw_isohumes(ax, grid_x, grid_y, data, interval=10,
                           sigma=1.0, label_interval=20, label_zorder=11.7,
                           alpha=0.55)
+            layer_keys.append(tier_key('Isohumes (10 %)',
+                                       ['#FFA500', '#FFD700', '#32CD32']))
 
         # =========================================================
         # --- DERIVED JET DYNAMICS & SHORTWAVES ---
@@ -24127,6 +24215,9 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             cs_llj = ax.contour(grid_x, grid_y, wind_kts, levels=[45, 55, 65],
                                 colors=['#FFD700', '#FF8C00', '#FF0000'],
                                 linewidths=[1.4, 1.7, 2.0], zorder=4.2)
+            layer_keys.append(tier_key('LLJ 45 / 55 / 65 kt',
+                                       ['#FFD700', '#FF8C00', '#FF0000'],
+                                       dashed=False))
             cs_llj.set_path_effects([pe.Stroke(linewidth=2.8, foreground='black'), pe.Normal()])
 
             clabels_llj = ax.clabel(cs_llj, fmt='LLJ %d kt', inline=True,
@@ -24473,18 +24564,27 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 
                 if (EXTENT[0] <= lon_val <= EXTENT[1]) and (EXTENT[2] <= lat_val <= EXTENT[3]):
                     ax.plot(lon_val, lat_val, 'X',
-                            color='yellow', markersize=14, markeredgecolor='black', 
-                            markeredgewidth=2, zorder=6, transform=ccrs.PlateCarree(), clip_on=True)
-                    ax.text(lon_val + 0.4, lat_val + 0.4,
-                            f"{data[y_idx[i], x_idx[i]]:.0f}", color='yellow', fontsize=10,
-                            fontweight='bold', path_effects=TEXT_OUTLINE, zorder=7, 
+                            color=VORT_MAX_COLOR, markersize=VORT_MAX_MS,
+                            markeredgecolor='black',
+                            markeredgewidth=VORT_MAX_MEW, zorder=6,
                             transform=ccrs.PlateCarree(), clip_on=True)
+                    ax.text(lon_val + 0.3, lat_val + 0.3,
+                            f"{data[y_idx[i], x_idx[i]]:.0f}",
+                            color=VORT_MAX_COLOR, fontsize=VORT_MAX_FS,
+                            fontweight='bold', path_effects=TEXT_OUTLINE, zorder=7,
+                            transform=ccrs.PlateCarree(), clip_on=True)
+            layer_keys.append(vort_max_key())
 
         skip = sector_barb_skip(24 if not plot_vort_max else 16)
         barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
                             u_wind_knots[::skip, ::skip], v_wind_knots[::skip, ::skip],
                             transform=ccrs.PlateCarree(), length=BARB_LEN,
                             color='black', linewidth=BARB_LW, zorder=4), 'black')
+        # u/v are the 850-200 mb shear vector on the shear chart (see the
+        # dispatch at the top), so its barbs are named as such.
+        layer_keys.append(KeyGlyph(
+            'barb', '850\u2013200 mb Shear (kt)' if variable == 'dl_shear'
+            else f'{int(level) // 100} mb Wind (kt)'))
 
         # Gridded values over the fill, opt-in (--temp-stamps / the GUI's
         # Temps switch). Last of the in-map furniture, after the isotherm
@@ -24500,11 +24600,16 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
                               x0=_map_rect[0], width=_map_rect[2], tray=_tray,
                               badge_text="FROSTBYTE", ax=ax)
-        # Jet cores or kinematic axes — whichever this level carries — in the
-        # band under the map. The colorbar here sits a notch lower than the
-        # house one (_cbar_rect_under_map's y=0.08), hence UA_CB_TOP_FRAC.
+        # The key, in the band under the map: every drawn layer in drawing
+        # order, then the jet cores or kinematic axes this level carries.
+        # Titled for the level and the chart's kind, the way the surface
+        # plate's is. The colorbar here sits a notch lower than the house one
+        # (_cbar_rect_under_map's y=0.08), hence UA_CB_TOP_FRAC.
+        key_handles = [k for k in layer_keys if k is not None] + key_handles
+        key_title = (f"{int(level) // 100} mb "
+                     + ('Forecast' if 'Forecast' in title else 'Analysis'))
         draw_key_band(fig, ax, key_handles, key_title, fontsize=10,
-                      floor_frac=UA_CB_TOP_FRAC)
+                      rows=_key_rows, floor_frac=UA_CB_TOP_FRAC)
 
         buf = io.BytesIO()
         plt.savefig(buf, format='png', dpi=FIG_DPI, facecolor=fig.get_facecolor())
