@@ -6,6 +6,7 @@ all afternoon). Now a chart draws with the table on disk, a pull a network
 at a time runs in a process of its own, and only a chart that finds nothing
 usable waits -- briefly -- for that pull to publish something.
 """
+# --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
 _fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
 while not _os.path.isfile(_os.path.join(_fb_root, 'fb_sources.py')) and _fb_root != _os.path.dirname(_fb_root):
@@ -14,6 +15,7 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_sources as _fb_sources
 _fb_sources.install()
+# --- end FrostByte paths ---
 import json
 import time
 

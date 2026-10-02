@@ -75,6 +75,7 @@ FRAMES = 10            # innermost frames kept per thread
 
 _thread = None
 _armed = threading.Event()
+_stop = threading.Event()
 
 
 def arm():
@@ -302,8 +303,10 @@ def _loop(sample_s, window_s, grace_s=GRACE_S, clock=None, sleep=None,
     booting = True
     samples = []
     gate = _DumpGate()
-    while True:
+    while not _stop.is_set():
         sleep(sample_s)
+        if _stop.is_set():
+            break
         now = clock()
         rss = (sample or rss_mb)()
         if booting and (_armed.is_set() or now - started >= grace_s):
@@ -343,6 +346,7 @@ def start(sample_s=SAMPLE_S, window_s=WINDOW_S, grace_s=GRACE_S):
     global _thread
     if _thread is not None and _thread.is_alive():
         return _thread
+    _stop.clear()
     if not rss_mb():
         log.warning("memory watch: this process's memory cannot be read here "
                     "(no /proc, no psutil) -- the watch is off")
@@ -353,3 +357,20 @@ def start(sample_s=SAMPLE_S, window_s=WINDOW_S, grace_s=GRACE_S):
                                name="fb-memwatch", daemon=True)
     _thread.start()
     return _thread
+
+
+def stop(timeout=2.0):
+    """End the watch and wait for its thread. The app never calls this (the
+    thread is a daemon and dies with the process); a test that started the
+    watch at 100 Hz does, so the loop does not run on under every test after
+    it, reading /proc and judging samples beside whatever they open."""
+    global _thread
+    _stop.set()
+    t = _thread
+    if t is not None and t.is_alive() and t is not threading.current_thread():
+        t.join(timeout)
+    _thread = None
+    ended = t is None or not t.is_alive()
+    if ended:
+        _stop.clear()          # the next start() or a direct _loop() runs
+    return ended

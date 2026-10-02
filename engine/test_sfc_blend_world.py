@@ -9,6 +9,7 @@ alone and every cell outside takes the fringe grid bilinearly; the answer
 has to be the same field, a hundred times cheaper.
 No network: synthetic clouds, the 3 km rung off, the blend cache off.
 """
+# --- FrostByte portable paths (auto-added) ---
 import os as _os, sys as _sys
 _fb_root = _os.environ.get('FROSTBYTE_HOME') or _os.path.dirname(_os.path.abspath(__file__))
 while not _os.path.isfile(_os.path.join(_fb_root, 'fb_sources.py')) and _fb_root != _os.path.dirname(_fb_root):
@@ -17,6 +18,7 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_sources as _fb_sources
 _fb_sources.install()
+# --- end FrostByte paths ---
 from datetime import datetime, timezone
 
 import numpy as np

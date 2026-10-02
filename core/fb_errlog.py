@@ -287,6 +287,12 @@ def install_logging(level=None):
         return
     level = logging.WARNING if level is None else level
     root = logging.getLogger()
+    # A module-scope logging.disable(CRITICAL) (a test module, a quiet child
+    # that imported one) is process-wide and sits above every handler: with
+    # it left standing the journal would ship empty. The journal is the
+    # reason to lift it.
+    if logging.root.manager.disable > level:
+        logging.disable(logging.NOTSET)
 
     class _Journal(logging.Handler):
         def emit(self, rec):

@@ -1708,6 +1708,18 @@ def _ncss_open(raw):
     return data
 
 
+def _ncss_coords(data, ref_shape):
+    """One NCSS reply's grid as (lon2d, lat2d) on ``ref_shape``, or
+    (None, None) when the reply carries no coordinate variables."""
+    for cand in ('lat', 'latitude'):
+        if cand in data.variables:
+            lat = _unmask(data.variables[cand][:])
+            lon = _unmask(data.variables['lon' if cand == 'lat'
+                                         else 'longitude'][:])
+            return _meshgrid_coords(lon, lat, ref_shape)
+    return None, None
+
+
 def _ncss_covers(data, time_sel):
     """Does this isobaric reply hold what was asked of it? A window has to
     reach its far end, an hour has to BE that hour (NCSS hands back the
@@ -1784,34 +1796,37 @@ def _thredds_load(level):
             elif v.shape[0] != nt:
                 v = np.repeat(v[:1], nt, axis=0)
             fields[name] = v
-        if lat2d is None:
-            for cand in ('lat', 'latitude'):
-                if cand in data.variables:
-                    lat = _unmask(data.variables[cand][:])
-                    lon = _unmask(data.variables['lon' if cand == 'lat'
-                                                 else 'longitude'][:])
-                    ref = next(iter(fields.values()))
-                    lon2d, lat2d = _meshgrid_coords(lon, lat, ref.shape[-2:])
-                    break
+        if lat2d is None and fields:
+            lon2d, lat2d = _ncss_coords(
+                data, next(iter(fields.values())).shape[-2:])
 
-    if fields and not hgt_here:
+    if not hgt_here and (fields or only_hgt):
         # Height for a level HGT's own set doesn't carry (HRRR 925): log-p
         # interpolate between the bracketing levels it DOES carry. Geopotential
         # is near-linear in ln(p) over one mandatory-level gap, so the error is
         # a few metres — versus plotting 850 heights under a 925 title.
+        # Heights alone (the thickness lines) asked for nothing else at this
+        # level, so the bracket replies are the whole answer: the time axis
+        # and the grid come off them too.
         lo_p = min((p for p in hgt_lv if p > level), default=None)   # below
         hi_p = max((p for p in hgt_lv if p < level), default=None)   # above
-        nt = max(len(times or [0]), 1)
 
         def _z_at(pb):
+            nonlocal times, lat2d, lon2d
             try:
                 dat, _ = _ncss_fetch([_Z], pb, time_sel)
                 if dat is None or _Z not in dat.variables:
                     return None
                 v = _unmask(dat.variables[_Z][:]).astype('float32')
                 v = v.reshape((-1,) + v.shape[-2:])
+                if times is None:
+                    times = _ncss_times(dat) or None
+                nt = max(len(times or [0]), 1)
                 idx = np.clip(np.arange(nt), 0, v.shape[0] - 1)
-                return v[idx]
+                v = v[idx]
+                if lat2d is None:
+                    lon2d, lat2d = _ncss_coords(dat, v.shape[-2:])
+                return v
             except Exception as e:
                 logging.warning(f"    Bracket height fetch at "
                                 f"{int(pb / 100)} hPa failed: {e}")

@@ -644,3 +644,44 @@ def test_the_thredds_upper_fetch_stands_in_zeros_for_heights_alone(monkeypatch):
     assert out['hgt'].shape == (3, 4) and float(out['hgt'][0, 0]) == 5500.0
     for k in ('temp', 'u', 'v', 'rh'):
         assert out[k] is not None and not np.any(out[k]), k
+
+
+def test_heights_alone_on_a_level_the_feed_does_not_post_still_bracket(monkeypatch):
+    """HRRR posts no 925 hPa HGT; a full ask log-p interpolates it from the
+    1000/850 bracket. A heights-only ask (wm.UA_WANT_FIELDS) requests
+    nothing else at 925, so the reply had NO fields and the bracket branch
+    (gated on fields) was skipped: _thredds_load returned None, silently.
+    The bracket replies are the whole answer there: heights, time axis and
+    grid all come off them."""
+    import numpy as np
+    from datetime import timedelta
+    monkeypatch.setattr(fm, 'MODEL', 'hrrr')
+    monkeypatch.setattr(fm, 'MODEL_DOMAIN', None)
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, 'VALID_DT', None)
+    monkeypatch.setattr(fm, 'HOURS_SPAN', (RUN, RUN + timedelta(hours=6)))
+    monkeypatch.setattr(fm, '_TR_CACHE', {})
+    monkeypatch.setattr(fm, '_TR_CACHE_HGT', {})
+    monkeypatch.setattr(fm, '_ncss_prefetch', lambda *a, **k: None)
+    monkeypatch.setattr(fm, '_levels_ahead', lambda level: [])
+    monkeypatch.setattr(fm, '_levels_learn', lambda level: None)
+    monkeypatch.setattr(fm, '_ncss_times', lambda data: [RUN, RUN + timedelta(hours=3)])
+    asked = []
+
+    def ncss(group, level, time_sel):
+        asked.append((list(group), level))
+        nc = _NC(group)
+        nc.variables[_Z][:] = {100000: 100.0, 85000: 1500.0}[level]
+        return nc, list(group)
+    monkeypatch.setattr(fm, '_ncss_fetch', ncss)
+    monkeypatch.setattr(fm.wm, 'UA_WANT_FIELDS', ('hgt',))
+    entry = fm._thredds_load(92500)
+    assert entry is not None, "heights alone at 925 came back as nothing"
+    assert sorted(lv for _g, lv in asked) == [85000, 100000], asked
+    assert all(g == [_Z] for g, _lv in asked), "a heights-only ask pulled more"
+    z = entry['fields'][_Z]
+    assert z.shape == (2, 3, 4) and entry['times'] == [RUN, RUN + timedelta(hours=3)]
+    w = np.log(100000 / 92500.0) / np.log(100000 / 85000.0)
+    assert abs(float(z[0, 0, 0]) - ((1 - w) * 100.0 + w * 1500.0)) < 0.01
+    assert entry['lat2d'].shape == (3, 4) and float(entry['lon2d'][0, 0]) == -100.0
+    assert ('hrrr', 92500) in fm._TR_CACHE_HGT

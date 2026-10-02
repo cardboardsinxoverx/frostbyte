@@ -31616,7 +31616,7 @@ class WeatherLauncherApp(QMainWindow):
                                         body.get("threats") or [],
                                         notify=True)
         except Exception as e:                           # noqa: BLE001
-            log.warning("storm alerts: %s", e)
+            logging.warning("storm alerts: %s", e)
 
     def _pick_nexrad_tilt(self, tilt, save=True):
         """The tilt picker: every Level II pane steps to `tilt` together,
