@@ -62,6 +62,14 @@ def _get(url, params=None, timeout=15):
     return text or None
 
 
+# How far back a station's column is asked for, and the most lines kept of
+# the answer. The AWC's metar endpoint stops at 400 reports whatever the
+# hours (so a month is "everything it has"); the cap is a backstop, not a
+# budget — see metar_history.
+HISTORY_HOURS = 720
+HISTORY_CAP = 400
+
+
 def metar_report(station_id, hours=0):
     """The raw METAR/SPECI text for an ICAO id, newest first, or None.
 
@@ -224,8 +232,8 @@ def taf_window(raw, now=None):
     return " · ".join(bits)
 
 
-def metar_history(station_id, hours=6, cap=8):
-    """The last few hours of reports from one station, newest first, as a
+def metar_history(station_id, hours=HISTORY_HOURS, cap=HISTORY_CAP):
+    """The reports behind one station's current one, newest first, as a
     list of raw lines — [] when only the current one came back.
 
     WHY. The current report says what it is doing; it cannot say that the
@@ -233,8 +241,14 @@ def metar_history(station_id, hours=6, cap=8):
     forty degrees. That is read down a column of reports, which is one more
     request to the endpoint already being asked.
 
-    `cap` bounds a field having a bad afternoon: a station issuing SPECIs
-    every ten minutes would otherwise bury the rest of the window.
+    AS DEEP AS THE AWC GOES. Six hours and eight lines was the budget while
+    the column shared one text box with the report, the remarks and the
+    TAF, and a SPECI storm could bury the rest of the window. The column
+    has its own scrolling box now (PointWindow), so the ask is the feed's
+    own ceiling instead: `hours` back to a month, which the AWC answers with
+    its last 400 reports (measured 2026-10-02 — 720 h on an hourly field
+    came back as 400 lines reaching 14 days). `cap` keeps a field that
+    somehow exceeds that from growing the window without bound.
     """
     text = metar_report(station_id, hours=hours)
     if not text:
@@ -244,7 +258,7 @@ def metar_history(station_id, hours=6, cap=8):
                                          # shown above it and not a trend
 
 
-def station_dossier(station_id, kind, hours=6):
+def station_dossier(station_id, kind, hours=HISTORY_HOURS):
     """Everything the network will say about one plotted station, in ONE
     worker-thread call:
 

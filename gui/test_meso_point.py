@@ -283,19 +283,23 @@ def test_a_station_shows_the_column_behind_it_and_the_forecast_ahead():
                  history=["METAR KATL 021452Z 17006KT A2998",
                           "METAR KATL 021352Z 16005KT A3000"],
                  taf=_TAF)
-    body = w.body.toPlainText()
+    body, col, tail = (w.body.toPlainText(), w.history.toPlainText(),
+                       w.tail.toPlainText())
     # Now, then how it got here, then where it is going -- the order a
-    # forecaster reads a station in.
-    order = [body.index(x) for x in ("THE STATION'S OWN REPORT",
-                                     "THE HOURS BEFORE IT",
-                                     "THE TERMINAL FORECAST")]
-    assert order == sorted(order)
-    assert "METAR KATL 021452Z 17006KT A2998" in body, "not verbatim"
-    assert "FM021600 10010KT P6SM SCT050" in body, "the TAF is not verbatim"
+    # forecaster reads a station in -- and since 2026-10-02 the three are
+    # three boxes down the window, in that order.
+    assert "THE STATION'S OWN REPORT" in body
+    assert w._hist_head.text().startswith("THE HOURS BEFORE IT")
+    assert tail.startswith("THE TERMINAL FORECAST")
+    lay = w.layout()
+    at = [lay.indexOf(x) for x in (w.body, w._hist_head, w.history, w.tail)]
+    assert at == sorted(at) and -1 not in at
+    assert "METAR KATL 021452Z 17006KT A2998" in col, "not verbatim"
+    assert "FM021600 10010KT P6SM SCT050" in tail, "the TAF is not verbatim"
     # The reading of the header is FrostByte's, and says so by sitting
     # outside the product it describes.
-    assert "FrostByte reads the header as" in body
-    assert body.index("FrostByte reads") < body.index("TAF KATL 021120Z")
+    assert "FrostByte reads the header as" in tail
+    assert tail.index("FrostByte reads") < tail.index("TAF KATL 021120Z")
 
 
 def test_the_remarks_are_read_under_the_report_they_came_out_of():
@@ -416,8 +420,8 @@ def test_a_station_click_goes_and_gets_the_report(monkeypatch):
     assert host.asked == [("KATL", "metar")]
     body = win.body.toPlainText()
     assert "KATL 021552Z 18008KT" in body
-    assert "KATL 021452Z 17006KT" in body
-    assert "TAF KATL 021120Z" in body
+    assert "KATL 021452Z 17006KT" in win.history.toPlainText()
+    assert "TAF KATL 021120Z" in win.tail.toPlainText()
     assert "1016.2 mb" in body
 
 
@@ -566,3 +570,85 @@ def test_the_meso_right_click_does_not_disturb_the_storm_one():
         "the point branch is no longer gated to non-storm mode"
     assert body.index("_pendingDetail") < body.index("stormAt"), \
         "the point branch must return before the storm hit-test"
+
+
+# ---------------------------------------------------------------------------
+# the column of reports scrolls in its own box
+# ---------------------------------------------------------------------------
+_HIST = ["METAR KATL 021452Z 18008KT 30/21 A2997",
+         "METAR KATL 021352Z 18007KT 29/21 A2998",
+         "METAR KATL 021252Z 17006KT 27/21 A2999"]
+_TAF1 = ("TAF KATL 021120Z 0212/0318 18008KT P6SM FEW250",
+         "NWS AWC (ADDS)", None)
+
+
+def test_the_column_scrolls_in_its_own_box_between_report_and_forecast():
+    """Evan, 2026-10-02: "a scrollable box with as many obs as possible
+    where this pink box is". Four hundred reports in the one text box
+    pushed the TAF a fortnight down the page; in a box of their own the
+    report above and the forecast below stay where they are."""
+    w = _win()
+    w.show_point(dict(_DET, obs=_OBS),
+                 report=("KATL 021552Z 18008KT 31/21 A2996", "NWS AWC"),
+                 history=_HIST, taf=_TAF1)
+    body, col, tail = (w.body.toPlainText(), w.history.toPlainText(),
+                       w.tail.toPlainText())
+    assert "KATL 021552Z 18008KT" in body and "THE STATION'S OWN REPORT" in body
+    assert col.splitlines() == _HIST, "the column is the raw lines, verbatim"
+    assert "021452Z" not in body and "THE HOURS BEFORE IT" not in body
+    assert w._hist_head.text().startswith("THE HOURS BEFORE IT — 3 reports")
+    assert "newest first" in w._hist_head.text()
+    assert tail.startswith("THE TERMINAL FORECAST")
+    assert "TAF KATL 021120Z" in tail and "TAF KATL" not in body
+    assert not w.history.isHidden() and not w.tail.isHidden()
+
+
+def test_without_a_column_the_window_is_the_one_box_it_always_was():
+    """A station with only its current report has no column; an empty
+    frame under the report would say "broken" rather than "none"."""
+    w = _win()
+    w.show_point(dict(_DET, obs=_OBS),
+                 report=("KATL 021552Z 18008KT 31/21 A2996", "NWS AWC"),
+                 history=[], taf=_TAF1)
+    body = w.body.toPlainText()
+    assert "TAF KATL 021120Z" in body and "THE TERMINAL FORECAST" in body
+    assert w.history.isHidden() and w.tail.isHidden() \
+        and w._hist_head.isHidden()
+    # And it goes back to one box after a station that had a column.
+    w.show_point(dict(_DET, obs=_OBS), report=("KATL 021552Z", "NWS AWC"),
+                 history=_HIST, taf=_TAF1)
+    assert not w.history.isHidden()
+    w.show_point(_DET)
+    assert w.history.isHidden() and w.tail.isHidden()
+    assert "96.4 kt" in w.body.toPlainText()
+
+
+def test_sections_route_the_column_the_same_way():
+    """The sectioned filler (the Aviation map's site window) and show_point
+    share one router, so the column lands in the same box from either."""
+    w = _win()
+    w.show_sections("KRMG — Rome, GA", "Current surface observation", [
+        ("REPORTING", ["METAR KRMG 021153Z 00000KT"]),
+        ("THE REMARKS, DECODED", [("sea level pressure", "1018.7 mb")]),
+        w.history_section(_HIST),
+        w.taf_section(None, "no current TAF under KRMG")])
+    body = w.body.toPlainText()
+    assert "REPORTING" in body and "1018.7 mb" in body
+    assert w.history.toPlainText().splitlines() == _HIST
+    assert "no current TAF under KRMG" in w.tail.toPlainText()
+    assert w.HISTORY_HEAD == w.history_section(_HIST)[0], \
+        "the router and the section builder disagree on the heading"
+
+
+def test_the_column_is_asked_for_everything_the_awc_has(monkeypatch):
+    """Six hours and eight lines was the budget while the column shared a
+    box with the TAF. The AWC stops at 400 reports whatever the hours, so
+    a month is "all of it"; the cap is a backstop."""
+    asked = []
+    monkeypatch.setattr(SR, "metar_report",
+                        lambda sid, hours=0: asked.append(hours) or
+                        "\n".join("METAR KATL %04dZ" % i for i in range(500)))
+    got = SR.metar_history("KATL")
+    assert asked == [SR.HISTORY_HOURS] and SR.HISTORY_HOURS >= 720
+    assert len(got) == SR.HISTORY_CAP == 400
+    assert got[0] == "METAR KATL 0001Z", "the current report is not a trend"

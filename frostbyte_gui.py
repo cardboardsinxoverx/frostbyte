@@ -200,7 +200,7 @@ os.environ.setdefault("QT_API", "pyqt6")
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF,
                           QEvent, QThread, QProcess, pyqtSignal, pyqtSlot,
                           QUrl, QDate, QByteArray, QEventLoop)
-from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
+from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont, QFontMetricsF,
                          QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QLineEdit,
@@ -4917,6 +4917,45 @@ METAR_FRESH_S = 5 * 60
 # spin brings into frame — so the request covers the whole frame and then
 # some, and moving around inside it costs nothing.
 METAR_MAX_IDS = 400
+# The METAR fields on the Aviation map: thousands of plain airports with
+# nothing to launch and no profile written for them, so they come in last
+# and dimmest, past the BUFKIT sites' gate (WeatherLauncherApp._BUFKIT_ZOOM)
+# -- over one state, not over a quarter of the country.
+METAR_SITE_ZOOM = 6.0
+METAR_SITE_RGB = (105, 122, 142)
+
+
+def _metar_site_dots(have):
+    """The METAR fields as Aviation-map dots, minus the ICAOs in `have` (a
+    sounding site keeps its own dot). [] when the catalog cannot be read:
+    the map then shows what it always showed, not nothing.
+
+    A module function rather than a method because the dot builder is
+    borrowed by stand-in hosts in the tests, and a helper reached through
+    `self` is one they do not have."""
+    if fb_pickmap is None:
+        return []
+    try:
+        import sector_map as SM
+        codes, names, lats, lons = SM._airport_catalog("world")
+    except Exception as e:                                    # noqa: BLE001
+        print(f"[WARN] aviation map: airport catalog unread ({e}).")
+        return []
+    out = []
+    for code, name, lat, lon in zip(codes, names, lats, lons):
+        icao = str(code or "").strip().upper()
+        if not icao or icao in have:
+            continue
+        have.add(icao)
+        lat, lon = float(lat), float(lon)
+        out.append(fb_pickmap.Dot(
+            "ap:" + icao, icao, lon, lat, color=METAR_SITE_RGB,
+            min_zoom=METAR_SITE_ZOOM,
+            tip="%s · METAR site — click for the station time series "
+                "· right-click for the current obs" % name,
+            payload={"kind": "metar", "code": icao, "icao": icao,
+                     "lat": lat, "lon": lon, "place": name}))
+    return out
 # How much of the frame may be airports the last fetch did not name before
 # the next settle re-asks. A drag pauses often and slides the frame by a few
 # fields each time; a real move changes a real fraction of them.
@@ -7605,7 +7644,93 @@ class PointWindow(QDialog):
         f.setStyleHint(QFont.StyleHint.Monospace)
         f.setPointSize(10)
         self.body.setFont(f)
-        lay.addWidget(self.body, 1)
+        lay.addWidget(self.body, 3)
+        # THE COLUMN OF REPORTS HAS A BOX OF ITS OWN. Evan, 2026-10-02: "a
+        # scrollable box with as many obs as possible where this pink box
+        # is". The AWC hands back a station's last 400 reports; printed in
+        # the one text box they pushed the TAF a fortnight down the page
+        # and the whole window scrolled past the report to reach it. So
+        # the column scrolls inside its own frame, in the place the
+        # section always had -- after the remarks, before the forecast --
+        # and the report above it and the TAF below it stay where they
+        # are. The two boxes under it stay hidden until a station fills
+        # them; a point on a field with no station has nothing to put
+        # there, and an empty frame says "broken" rather than "none".
+        self._hist_head = QLabel("")
+        self._hist_head.setFont(f)
+        self._hist_head.setWordWrap(True)
+        self.history = QPlainTextEdit()
+        self.history.setReadOnly(True)
+        self.history.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.history.setFont(f)
+        self.tail = QPlainTextEdit()
+        self.tail.setReadOnly(True)
+        self.tail.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.tail.setFont(f)
+        for w in (self._hist_head, self.history, self.tail):
+            w.hide()
+        lay.addWidget(self._hist_head)
+        # Three parts to the report and its remarks, two to the column: the
+        # report is read first and whole, the column is read by scrolling.
+        lay.addWidget(self.history, 2)
+        lay.addWidget(self.tail)
+        self._line_px = QFontMetricsF(f).lineSpacing()
+
+    # The section that goes into its own scrolling box. One name, so the
+    # two fillers and the section builder cannot drift apart.
+    HISTORY_HEAD = "THE HOURS BEFORE IT"
+
+    def _render(self, sections):
+        """Lay [(HEADING, lines), ...] out across the three boxes: what
+        comes before the column in `body`, the column in `history`, what
+        follows it in `tail`. A heading of "" is a block already formatted
+        by its caller. Without a column everything lands in `body` as it
+        always did and the two lower boxes stay hidden."""
+        before, after, hist = [], [], None
+        for title, lines in sections:
+            lines = [str(ln) for ln in (lines or [])]
+            if title == self.HISTORY_HEAD:
+                if lines:
+                    hist = lines
+                continue
+            if not lines:
+                continue          # a heading with nothing under it teaches
+            dest = after if hist is not None else before   # people the
+            if dest:                                       # section is broken
+                dest.append("")
+            if title:
+                dest.append(title)
+                dest += [("  " + ln).rstrip() for ln in lines]
+            else:
+                dest += lines
+        if hist is None:
+            self.body.setPlainText("\n".join(
+                before + ([""] if before and after else []) + after))
+            for w in (self._hist_head, self.history, self.tail):
+                w.hide()
+            return
+        self.body.setPlainText("\n".join(before))
+        # history_section's shape: a parenthesised note, a blank, the lines.
+        note = hist[0] if hist[0].startswith("(") else ""
+        raw = list(hist[1:] if note else hist)
+        while raw and not raw[0].strip():
+            raw.pop(0)
+        self._hist_head.setText("%s — %d report%s %s" % (
+            self.HISTORY_HEAD, len(raw), "" if len(raw) == 1 else "s",
+            note))
+        self.history.setPlainText("\n".join(raw))
+        self.history.verticalScrollBar().setValue(0)
+        self._hist_head.show()
+        self.history.show()
+        if after:
+            self.tail.setPlainText("\n".join(after))
+            # Sized to what it holds, up to a dozen lines: the forecast is
+            # short and must not take the column's room from it.
+            rows = min(12, len(after)) + 1
+            self.tail.setFixedHeight(int(rows * self._line_px + 14))
+            self.tail.show()
+        else:
+            self.tail.hide()
 
     # -- wording -----------------------------------------------------------
     @staticmethod
@@ -7663,19 +7788,13 @@ class PointWindow(QDialog):
         self._head.setText(head)
         self.setWindowTitle("FrostByte — " + head)
         self._sub.setText(sub)
-        out = []
+        blocks = []
         for title, body in sections:
-            if not body:
-                continue          # a heading with nothing under it teaches
-            if out:               # people the section is broken
-                out.append("")
-            out.append(title)
             rows = list(body or [])
             if rows and isinstance(rows[0], (tuple, list)):
-                out += self._table([(str(a), str(b)) for a, b in rows])
-            else:
-                out += [("  " + str(ln)).rstrip() for ln in rows]
-        self.body.setPlainText("\n".join(out))
+                rows = self._rows([(str(a), str(b)) for a, b in rows])
+            blocks.append((title, rows))
+        self._render(blocks)
 
     def show_point(self, d, report=None, why=None, history=None,
                    taf=None, taf_why=None, remarks=None):
@@ -7751,13 +7870,11 @@ class PointWindow(QDialog):
                 out += ["  " + why]
             else:
                 out += ["  asking…"]
-            for title, lines in (self.remarks_section(remarks),
-                                 self.history_section(history),
-                                 self.taf_section(taf, taf_why)):
-                if lines:
-                    out += ["", title] + [("  " + ln).rstrip()
-                                          for ln in lines]
-        self.body.setPlainText("\n".join(out))
+            self._render([("", out), self.remarks_section(remarks),
+                          self.history_section(history),
+                          self.taf_section(taf, taf_why)])
+            return
+        self._render([("", out)])
 
     @staticmethod
     def remarks_section(remarks):
@@ -39436,8 +39553,19 @@ class WeatherLauncherApp(QMainWindow):
         Asking either for the other's product comes back empty, so the dot
         carries which it is and the click sets the type to match.
 
-        Built once and kept: these are two static tables, and rebuilding
-        1,485 features on every hazard refresh would be a stutter for
+        THE AIRPORTS RIDE AS A THIRD TIER. Evan, 2026-10-02: "i'd also
+        like to show more ICAO stations." Two sounding networks are 1,485
+        places, and over one state the map showed a dozen of the fields
+        reporting there. The world airport catalog (sector_map's -- the
+        one the cross-section route map snaps to) comes in behind them,
+        dimmer and deeper (METAR_SITE_ZOOM), skipping any field a sounding
+        site already answers for. A plain field has no profile to ask
+        for, so its click is the quiet half only -- the Station Time
+        Series rows -- and its right-click is the same current obs every
+        site on this map answers with.
+
+        Built once and kept: these are static tables, and rebuilding nine
+        thousand features on every hazard refresh would be a stutter for
         nothing.
         """
         if mode_name != "Aviation" or fb_pickmap is None:
@@ -39476,6 +39604,8 @@ class WeatherLauncherApp(QMainWindow):
                     payload={"kind": "skewt", "code": code, "type": kind,
                              "icao": (row[3] if len(row) > 3 else "") or code,
                              "lat": lat, "lon": lon, "place": place}))
+        dots += _metar_site_dots(
+            {str(d.payload.get("icao") or "").upper() for d in dots})
         self._skewt_dots = dots
         return dots
 
@@ -39817,7 +39947,7 @@ class WeatherLauncherApp(QMainWindow):
         payload = feature.payload if isinstance(feature.payload, dict) else {}
         detail = payload.get("detail")
         kind = payload.get("kind")
-        if kind == "skewt":
+        if kind in ("skewt", "metar"):
             # A site is a PLACE, not a record: everything needed to ask
             # about it is in the payload itself, so there is no carried
             # document to check for.
@@ -39847,7 +39977,8 @@ class WeatherLauncherApp(QMainWindow):
         lat, lon = d.get("lat"), d.get("lon")
         win = self._map_point_window()
         head = "%s — %s" % (d.get("code", code), place)
-        sub = "Current surface observation at the sounding site"
+        sub = "Current surface observation at the " + (
+            "field" if d.get("kind") == "metar" else "sounding site")
         win.show_sections(head, sub, [("ASKING…", ["the AWC"])])
         win.show()
         win.raise_()
@@ -40603,6 +40734,14 @@ class WeatherLauncherApp(QMainWindow):
                 combo.setCurrentText(want)
             self._aim_time_series(d)
             row = getattr(self, "_specialty_named_rows", {}).get("skewt")
+            if row is not None:
+                self._flash_row(row)
+        elif kind == "metar":
+            # A plain field has no profile to ask for, so the Skew-T row is
+            # left alone: the click is the quiet half only, and the row
+            # that lights is one it filled.
+            self._aim_time_series(d)
+            row = getattr(self, "_specialty_named_rows", {}).get("fcst_meteo")
             if row is not None:
                 self._flash_row(row)
         elif kind == "storm":

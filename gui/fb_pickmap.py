@@ -406,6 +406,9 @@ class PickMap(QWidget):
         self._zoomable = zoomable
         self._idle = idle_text
         self._features = []
+        self._dot_idx = None              # the dots as arrays (see _dot_index)
+        self._dot_frame_key = None        # ... and projected, per frame
+        self._dot_frame_val = ([], {})
         self._legend = []
         self._context = ()
         self._obs = {}                    # feature key -> plotted observation
@@ -448,10 +451,80 @@ class PickMap(QWidget):
         put the quiet things first (dim states before bright ones); hovered,
         flashed and armed are always drawn last regardless."""
         self._features = list(features)
+        self._dot_idx = None
+        self._dot_frame_key = None
         for i, f in enumerate(b for b in self._features if b.kind == "badge"):
             f.index = i
         self._hover = self._flash = None
         self.update()
+
+    # --- the dots, as arrays ----------------------------------------------
+    def _dot_index(self):
+        """(dots, lons, lats, lo, hi): every dot feature in draw order with
+        its coordinates and zoom gates as arrays, built once per
+        set_features.
+
+        The Aviation map carries nine thousand dots once the METAR fields
+        ride on it, and three loops used to walk every one of them per
+        repaint -- the pack, the paint and the hover pick -- each paying a
+        Python projection call a dot. Measured: 57 ms a repaint and 20 ms a
+        pick at state zoom, which is a globe that drags. As arrays the
+        whole set is gated, boxed and projected in one numpy pass."""
+        idx = self._dot_idx
+        if idx is None:
+            dots = [f for f in self._features if f.kind == "dot"]
+            idx = self._dot_idx = (
+                dots,
+                np.array([f.lon for f in dots], np.float64),
+                np.array([f.lat for f in dots], np.float64),
+                np.array([f.min_zoom for f in dots], np.float64),
+                np.array([float(f.max_zoom or 0.0) for f in dots],
+                         np.float64))
+        return idx
+
+    def _dot_frame(self, r):
+        """([(f, x, y), ...], {key: (x, y)}) -- the dots this frame can
+        show, in draw order: past their zoom gate, on the visible face and
+        inside the frame with a quarter of a station model to spare (the
+        reserve _pack_dots keeps, so a model half off the frame is still
+        noise it can refuse). Projected in one numpy pass and kept until
+        the view or the frame moves; the pack, the paint and the pick all
+        read this rather than projecting dots of their own."""
+        dots, lons, lats, lo, hi = self._dot_index()
+        if not dots:
+            return [], {}
+        key = (self._proj, self._glat, self._glon, self._gzoom,
+               tuple(self._view), r.x(), r.y(), r.width(), r.height(),
+               id(dots))
+        if key == self._dot_frame_key:
+            return self._dot_frame_val
+        zoom = self._gzoom if self._proj == "globe" else self._zoom()
+        ok = (lo <= zoom) & ((hi == 0.0) | (zoom <= hi))
+        mx, my = 0.25 * STATION_FOOT[0], 0.25 * STATION_FOOT[1]
+        if self._proj == "globe":
+            # The view box first, so a tight view over one state projects
+            # a few dozen points and not the world's.
+            inbox = np.zeros(len(dots), bool)
+            for w, e, so, n in self._seam_boxes(self._globe_view_box(r)):
+                inbox |= ((lons >= w) & (lons <= e)
+                          & (lats >= so) & (lats <= n))
+            ok &= inbox
+            at = np.nonzero(ok)[0]
+            xs, ys, vis = self._project_arr(lons[at], lats[at], r)
+        else:
+            at = np.nonzero(ok)[0]
+            w, e, so, n = (float(v) for v in self._view[:4])
+            xs = r.x() + (lons[at] - w) / (e - w) * r.width()
+            ys = r.y() + (n - lats[at]) / (n - so) * r.height()
+            vis = np.ones(len(at), bool)
+        keep = (vis & (xs >= r.left() - mx) & (xs <= r.right() + mx)
+                & (ys >= r.top() - my) & (ys <= r.bottom() + my))
+        out = [(dots[i], float(x), float(y))
+               for i, x, y, k in zip(at.tolist(), xs.tolist(), ys.tolist(),
+                                     keep.tolist()) if k]
+        self._dot_frame_key = key
+        self._dot_frame_val = (out, {f.key: (x, y) for f, x, y in out})
+        return self._dot_frame_val
 
     def set_extent(self, extent, grat=None):
         """Point the map somewhere else (the specialty hub does this per
@@ -579,20 +652,11 @@ class PickMap(QWidget):
         which is what a caller wants when it is choosing what to FETCH
         rather than what to draw.
         """
-        zoom = self._gzoom if self._proj == "globe" else self._zoom()
         fw, fh = foot
-        mx, my = 0.25 * fw, 0.25 * fh      # a model half off the frame is noise
         cand = []
-        for f in self._features:
-            if f.kind != "dot" or not f.visible_at(zoom):
-                continue
+        # Zoom gate, visible face and the frame margin are _dot_frame's.
+        for f, x, y in self._dot_frame(r)[0]:
             if keep is not None and not keep(f):
-                continue
-            x, y, vis = self._feature_xy(f.lon, f.lat, r)
-            if not vis:                    # behind the globe
-                continue
-            if not (r.left() - mx <= x <= r.right() + mx
-                    and r.top() - my <= y <= r.bottom() + my):
                 continue
             cand.append((order(f, x, y), f, x, y))
         cand.sort(key=lambda t: t[0])
@@ -934,16 +998,10 @@ class PickMap(QWidget):
                     if d.x() * d.x() + d.y() * d.y() <= (DISC_R + 4) ** 2:
                         return f
         zoom = self._gzoom if self._proj == "globe" else self._zoom()
-        for f in self._features:
-            if f.kind == "dot":
-                if not f.visible_at(zoom):
-                    continue          # not drawn, so not pickable either
-                x, y, vis = self._feature_xy(f.lon, f.lat, r)
-                if not vis:
-                    continue
-                d = QPointF(x, y) - pos
-                if d.x() * d.x() + d.y() * d.y() <= (DOT_R + 4) ** 2:
-                    return f
+        for f, x, y in self._dot_frame(r)[0]:   # not drawn = not pickable
+            d = QPointF(x, y) - pos
+            if d.x() * d.x() + d.y() * d.y() <= (DOT_R + 4) ** 2:
+                return f
         ll = self._cursor_lonlat(pos, r)
         if ll is None:                       # off the globe's disc
             return None
@@ -1238,9 +1296,20 @@ class PickMap(QWidget):
         # is drawn: a dot that is about to become a sky-cover disc must not
         # also paint its plain pin underneath it.
         self._station_at = self._plan_station_models(r)
+        # The plain dots go down in one fill per tint, where the first of
+        # them sits in the draw order: fifteen hundred fields in frame at
+        # state zoom were fifteen hundred fillPath calls, 22 ms of the
+        # repaint, and nothing about a plain pin needs its own call.
+        drawn_dots = False
         for f in self._features:
-            if f.key not in hot_keys:
-                self._paint_feature(p, r, f, False, 0.0)
+            if f.key in hot_keys:
+                continue
+            if f.kind == "dot":
+                if not drawn_dots:
+                    self._paint_plain_dots(p, r, hot_keys)
+                    drawn_dots = True
+                continue
+            self._paint_feature(p, r, f, False, 0.0)
         if self._station_at:
             self._paint_station_models(p, r)
         for f in self._features:
@@ -1713,14 +1782,49 @@ class PickMap(QWidget):
                           1.2 if hot else 0.7))
         p.drawPath(path)
 
-    def _paint_dot(self, p, r, f, hot, glow):
-        zoom = self._gzoom if self._proj == "globe" else self._zoom()
-        if not f.visible_at(zoom):
-            return
-        x, y, vis = self._feature_xy(f.lon, f.lat, r)
-        if not vis:                          # behind the globe
-            return
-        c = QPointF(x, y)
+    def _paint_plain_dots(self, p, r, hot_keys):
+        """Every dot in frame that is neither hot nor wearing a station
+        model, batched by tint: one drawPoints call per colour, under one
+        casing pass for the coloured ones (a dot carrying a reading gets a
+        dark rim so a black Cat 5 fill stays legible on the night plate).
+        The hovered and flashed dots are painted after everything, as
+        before, through _paint_feature."""
+        by_tint = {}
+        for f, x, y in self._dot_frame(r)[0]:
+            if f.key in hot_keys or f.key in self._station_at:
+                continue
+            by_tint.setdefault(getattr(f, "color", None), []).append(
+                QPointF(x, y))
+        # Round-capped points, not ellipse paths: a path of fifteen hundred
+        # tiny ellipses rasterizes in 40 ms, the same circles as one
+        # drawPoints call in under 2. The casing is the same points under
+        # a wider dark pen.
+        rad = DOT_R - 1
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for tint, pts in by_tint.items():
+            if tint:
+                pen = QPen(_c((10, 14, 20), 0.9), 2.0 * rad + 2.2)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(pen)
+                p.drawPoints(QPolygonF(pts))
+            pen = QPen(_c(tint or AMBER, 0.75), 2.0 * rad)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.drawPoints(QPolygonF(pts))
+
+    def _paint_dot(self, p, r, f, hot, glow, xy=None):
+        """`xy` is the dot's place this frame when the caller already has
+        it (the paint loop reads _dot_frame); the hovered and flashed dots
+        come through _paint_feature and work it out here."""
+        if xy is None:
+            zoom = self._gzoom if self._proj == "globe" else self._zoom()
+            if not f.visible_at(zoom):
+                return
+            x, y, vis = self._feature_xy(f.lon, f.lat, r)
+            if not vis:                      # behind the globe
+                return
+            xy = (x, y)
+        c = QPointF(*xy)
         rad = DOT_R + 1 if hot else DOT_R - 1
         tint = getattr(f, "color", None) or AMBER
         # A station wearing its model IS its sky-cover disc; painting the pin

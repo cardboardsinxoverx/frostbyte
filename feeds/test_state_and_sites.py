@@ -241,10 +241,31 @@ def test_both_networks_land_on_the_aviation_globe():
     dots, _h = _dots()
     kinds = {}
     for d in dots:
-        kinds[d.payload["type"]] = kinds.get(d.payload["type"], 0) + 1
+        kinds[d.payload.get("type")] = kinds.get(d.payload.get("type"), 0) + 1
     assert kinds.get("Observed", 0) > 100, kinds
     assert kinds.get("Forecast", 0) > 1000, kinds
-    assert all(d.key.startswith("sk:") for d in dots)
+    assert all(d.key.startswith("sk:") for d in dots
+               if d.payload.get("kind") == "skewt")
+
+
+def test_the_metar_fields_ride_as_a_third_tier():
+    """Evan, 2026-10-02: "i'd also like to show more ICAO stations." The
+    world airport catalog comes in behind the two sounding networks:
+    thousands of plain fields, each once, dimmer and gated deeper than a
+    BUFKIT site, with nothing to launch and a kind of its own."""
+    dots, host = _dots()
+    fields = [d for d in dots if d.payload.get("kind") == "metar"]
+    assert len(fields) > 5000, len(fields)
+    assert all(d.key.startswith("ap:") for d in fields)
+    assert all(d.payload["icao"] == d.payload["code"] for d in fields)
+    assert all(d.min_zoom > host._BUFKIT_ZOOM for d in fields), \
+        "the airports came in with the sounding sites"
+    bufkit = [d for d in dots if d.payload.get("type") == "Forecast"][0]
+    assert sum(fields[0].color) < sum(bufkit.color), "not dimmer"
+    icaos = [str(d.payload["icao"]).upper() for d in dots]
+    assert len(set(icaos)) == len(icaos), "a field has two dots"
+    # Rome, GA: the station in the screenshot that asked for this.
+    assert any(d.payload["icao"] == "KRMG" for d in dots)
 
 
 def test_they_ride_only_the_aviation_mode():
@@ -278,8 +299,8 @@ def test_the_networks_are_revealed_by_zooming():
     """1,485 dots on a whole globe is soup; over a state they are the
     instrument. And the world view belongs to the hazards."""
     dots, _h = _dots()
-    raob = [d for d in dots if d.payload["type"] == "Observed"][0]
-    bufkit = [d for d in dots if d.payload["type"] == "Forecast"][0]
+    raob = [d for d in dots if d.payload.get("type") == "Observed"][0]
+    bufkit = [d for d in dots if d.payload.get("type") == "Forecast"][0]
     assert not raob.visible_at(1.0) and not bufkit.visible_at(1.0)
     assert raob.visible_at(2.5) and not bufkit.visible_at(2.5)
     assert bufkit.visible_at(5.0)
@@ -328,6 +349,20 @@ def test_picking_a_site_aims_the_row_and_the_type():
         "a picked site should aim the Time Series rows too"
 
 
+def test_picking_a_field_aims_the_series_and_leaves_the_skewt_row_alone():
+    """A plain field has no profile to ask for: the click is the quiet
+    half only. Writing it into the Skew-T row would set up a run that
+    fails later for a reason the map caused."""
+    G = _gui()
+    host = _SiteHost()
+    host.skewt_icao = QLineEdit("ABQ")
+    G.WeatherLauncherApp._on_specialty_action(
+        host, {"kind": "metar", "code": "KRMG", "icao": "KRMG",
+               "lat": 34.35, "lon": -85.16})
+    assert host.skewt_icao.text() == "ABQ"
+    assert host.aimed_series == ["KRMG"]
+
+
 def test_the_row_is_named_so_a_pick_can_flash_it():
     src = open(os.path.join(_fb_sources.ROOT, "frostbyte_gui.py"),
                encoding="utf-8").read()
@@ -354,11 +389,40 @@ def test_a_right_click_on_a_site_asks_by_its_own_id_first(monkeypatch):
         payload={"kind": "skewt", "code": "ABQ", "icao": "KABQ",
                  "lat": 35.05, "lon": -106.62, "place": "Albuquerque, NM"}))
     assert asked == ["KABQ"], "it did not ask by the site's own id"
-    body = host._mappointwin.body.toPlainText()
+    win = host._mappointwin
+    body = win.body.toPlainText()
     assert "METAR KABQ" in body and "REPORTING" in body
     # A sounding site that IS a terminal answers the aviation question too.
-    assert "METAR KABQ 021052Z" in body and "THE HOURS BEFORE IT" in body
-    assert "TAF KABQ 021120Z 0212/0318" in body
+    # The column scrolls in its own box and the forecast sits under it.
+    assert "METAR KABQ 021052Z" in win.history.toPlainText()
+    assert win._hist_head.text().startswith("THE HOURS BEFORE IT")
+    assert "TAF KABQ 021120Z 0212/0318" in win.tail.toPlainText()
+
+
+def test_a_field_right_clicked_answers_with_its_own_obs(monkeypatch):
+    """The same window the sounding sites get, headed as a field rather
+    than a sounding site: a plain airport is not a profile location."""
+    import fb_station_report as sr
+    G = _gui()
+    host = _StateHost()
+    asked = []
+    monkeypatch.setattr(sr, "station_report",
+                        lambda code, kind: asked.append(code) or
+                        ("METAR KRMG 021153Z 00000KT", "NWS AWC"))
+    monkeypatch.setattr(sr, "metar_history", lambda *a, **k: [])
+    monkeypatch.setattr(sr, "taf_report", lambda sid: None)
+    monkeypatch.setattr(sr, "nearest_metar",
+                        lambda la, lo: pytest.fail("searched anyway"))
+    G.WeatherLauncherApp._on_specialty_detail(host, pm.Dot(
+        "ap:KRMG", "KRMG", -85.16, 34.35,
+        payload={"kind": "metar", "code": "KRMG", "icao": "KRMG",
+                 "lat": 34.35, "lon": -85.16,
+                 "place": "Richard B Russell Airport, Rome GA (US)"}))
+    assert asked == ["KRMG"]
+    win = host._mappointwin
+    assert "KRMG — Richard B Russell" in win._head.text()
+    assert "at the field" in win._sub.text()
+    assert "METAR KRMG 021153Z" in win.body.toPlainText()
 
 
 def test_a_site_that_does_not_report_falls_back_to_what_does(monkeypatch):

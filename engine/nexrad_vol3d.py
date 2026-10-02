@@ -509,8 +509,9 @@ def _feature_lines(feat, lat0, lon0, radius_km):
 
 
 def _state_lines(lat0, lon0, radius_km):
-    """State outlines: cartopy's 10m STATES, which the pane draws (the baked
-    ne_10m_admin_1_lines leaves out the river borders -- MN/WI is one)."""
+    """State outlines: cartopy's 10m STATES, which the pane draws; the baked
+    ne_10m_admin_1_lines (shared polygon edges since 2026-10-02, river
+    borders included) is the fallback without cartopy."""
     try:
         import cartopy.feature as cfeature
         return _feature_lines(cfeature.STATES.with_scale("10m"),
