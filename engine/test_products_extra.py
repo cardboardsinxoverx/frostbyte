@@ -305,14 +305,30 @@ def test_the_idx_road_turns_filter_switches_into_byte_ranges(monkeypatch):
         def raise_for_status(self):
             pass
 
-    def get(url, timeout=0, headers=None):
+    def get(url, timeout=0, headers=None, stream=False):
         if url.endswith(".idx"):
             return R(text=prs if "prslev" in url else sfc)
         asked.append(("prs" if "prslev" in url else "sfc", headers["Range"]))
-        return R(content=b"GRIB" + headers["Range"].encode())
+        spans = [s.strip() for s in headers["Range"][len("bytes="):].split(",")]
+        if len(spans) == 1:
+            return R(content=b"GRIB" + headers["Range"].encode())
+        # several ranges in one ask: NOMADS answers multipart/byteranges
+        body = b""
+        for s in spans:
+            a, b = s.split("-")
+            a = int(a)
+            b = int(b) if b else a + 99          # open-ended: to the file's end
+            body += (b"\r\n--XY\r\nContent-Range: bytes %d-%d/%d\r\n\r\n"
+                     % (a, b, 9000100)) + (b"GRIB" + s.encode()).ljust(b - a + 1, b".")
+        r = R(content=body + b"\r\n--XY--\r\n")
+        r.status_code = 206
+        r.headers = {"Content-Type": "multipart/byteranges; boundary=XY"}
+        r.close = lambda: None
+        return r
 
     monkeypatch.setattr(fm.requests, "get", get)
     monkeypatch.setattr(fm, "_IDX_TEXT", {})
+    monkeypatch.setattr(fm, "_IDX_MULTI_OK", True)
     model, run = fm.MODEL, fm.RUN_DT
     try:
         fm.MODEL = "rrfs"
@@ -322,8 +338,9 @@ def test_the_idx_road_turns_filter_switches_into_byte_ranges(monkeypatch):
                              "var_VGRD": "on"}, 6)
         # HGT+TMP ride one range (700 mb HGT is not asked for and not
         # bridged: the next wanted message is 9 MB away); U+V ride another,
-        # open-ended because V is the file's last message
-        assert asked == [("prs", "bytes=0-1999"), ("prs", "bytes=9000000-")]
+        # open-ended because V is the file's last message -- and the two
+        # ranges go down in ONE request (the gate meters requests)
+        assert asked == [("prs", "bytes=0-1999, 9000000-")]
         del asked[:]
         fm._nomads_idx_blob({"lev_mean_sea_level": "on", "var_PRMSL": "on"}, 6)
         assert asked == [("sfc", "bytes=0-499")]            # MSLET answers PRMSL

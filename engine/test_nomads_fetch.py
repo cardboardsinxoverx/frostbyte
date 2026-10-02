@@ -49,24 +49,198 @@ def test_the_surface_fetch_asks_the_filter_for_the_sector(monkeypatch):
     assert asked[0][2]['var_PRMSL'] == 'on'
 
 
-def test_idx_ranges_come_down_side_by_side_in_offset_order(monkeypatch):
-    seen = []
-
+def _multirange_server(seen, total=1200):
+    """A fake requests.get that answers a multi-range ask the way NOMADS does
+    (206 multipart/byteranges, probed 2026-10-02): each part is 'GRIB' then
+    filler, the open-ended range runs to `total`."""
     class R:
         def __init__(self, hdr):
+            seen.append(hdr)
+            spans = []
+            for s in hdr[len('bytes='):].split(','):
+                a, b = s.strip().split('-')
+                spans.append((int(a), int(b) if b else total - 1))
+            if len(spans) == 1:
+                a, b = spans[0]
+                self.status_code, self.headers = 206, {'Content-Type': 'application/octet-stream'}
+                self.content = b'GRIB' + b'x' * (b - a + 1 - 4)
+                return
+            self.status_code = 206
+            self.headers = {'Content-Type': 'multipart/byteranges; boundary=B0UND'}
+            body = b''
+            for a, b in spans:
+                body += (b'\r\n--B0UND\r\nContent-Range: bytes %d-%d/%d\r\n\r\n'
+                         % (a, b, total)) + b'GRIB' + b'x' * (b - a + 1 - 4)
+            self.content = body + b'\r\n--B0UND--\r\n'
+
+        def raise_for_status(self):
+            pass
+
+        def close(self):
+            pass
+
+    def get(url, timeout=None, headers=None, stream=False):
+        return R(headers['Range'])
+    return get
+
+
+def test_one_files_ranges_come_down_as_one_request(monkeypatch):
+    """The NOMADS gate meters requests: a file's spans ride ONE multi-range
+    GET and come back in job order, the open-ended last one included."""
+    seen = []
+    monkeypatch.setattr(fm.requests, 'get', _multirange_server(seen))
+    monkeypatch.setattr(fm, '_IDX_MULTI_OK', True)
+    jobs = [('u', 100, 200), ('u', 500, 900), ('u', 1000, None)]
+    out = fm._idx_pull_spans(jobs)
+    assert seen == ['bytes=100-199, 500-899, 1000-']
+    assert [len(o) for o in out] == [100, 400, 200]
+    assert all(o.startswith(b'GRIB') for o in out)
+    assert fm._IDX_MULTI_OK
+
+
+def test_two_files_spans_are_one_request_each(monkeypatch):
+    seen = []
+    monkeypatch.setattr(fm.requests, 'get', _multirange_server(seen))
+    monkeypatch.setattr(fm, '_IDX_MULTI_OK', True)
+    out = fm._idx_pull_spans([('u', 100, 200), ('v', 0, 50), ('u', 500, 900)])
+    assert sorted(seen) == ['bytes=0-49', 'bytes=100-199, 500-899']
+    assert [len(o) for o in out] == [100, 50, 400]
+
+
+def test_a_server_that_will_not_do_multirange_gets_one_range_a_request(monkeypatch):
+    seen = []
+
+    class R:                       # a whole-file 200: must not be read
+        status_code = 200
+        headers = {'Content-Type': 'application/octet-stream'}
+
+        def __init__(self, hdr):
+            self.hdr = hdr
             self.content = b'GRIB' + hdr.encode()
 
         def raise_for_status(self):
             pass
 
-    def get(url, timeout=None, headers=None):
+        def close(self):
+            pass
+
+    def get(url, timeout=None, headers=None, stream=False):
         seen.append(headers['Range'])
-        return R(headers['Range'])
+        r = R(headers['Range'])
+        if ',' not in headers['Range']:
+            r.status_code = 206
+        return r
     monkeypatch.setattr(fm.requests, 'get', get)
+    monkeypatch.setattr(fm, '_IDX_MULTI_OK', True)
     jobs = [('u', 100, 200), ('u', 500, 900), ('u', 1000, None)]
     out = fm._idx_pull_spans(jobs)
     assert [o[4:].decode() for o in out] == ['bytes=100-199', 'bytes=500-899', 'bytes=1000-']
-    assert sorted(seen) == sorted(['bytes=100-199', 'bytes=500-899', 'bytes=1000-'])
+    assert seen == ['bytes=100-199, 500-899, 1000-',
+                    'bytes=100-199', 'bytes=500-899', 'bytes=1000-']
+    assert not fm._IDX_MULTI_OK, "the refusal is remembered"
+    seen.clear()
+    fm._idx_pull_spans(jobs)
+    assert seen == ['bytes=100-199', 'bytes=500-899', 'bytes=1000-'], \
+        "a second file asks one range at a time from the start"
+
+
+def test_split_byteranges_reads_each_parts_content_range():
+    body = (b'\r\n--AB\r\nContent-Range: bytes 10-13/100\r\n\r\nGRIB'
+            b'\r\n--AB\r\nContent-Range: bytes 90-99/100\r\n\r\n0123456789'
+            b'\r\n--AB--\r\n')
+    assert fm._split_byteranges(body, 'AB') == [
+        (10, 13, 100, b'GRIB'), (90, 99, 100, b'0123456789')]
+
+
+def test_a_frames_recorded_fields_come_down_together(monkeypatch):
+    """After frame 0, a worker's first .idx-road request at an hour pulls
+    EVERY field frame 0 recorded for that model at that hour, one request a
+    file, and files each under its own key: the other fetchers hit disk."""
+    monkeypatch.setattr(fm, 'MODEL', 'rrfs')
+    monkeypatch.setattr(fm, 'MODEL_DOMAIN', None)
+    monkeypatch.setattr(fm, 'GFS_HOURLY_ON', False)
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, 'FHR', 6)
+    monkeypatch.setattr(fm, '_IDX_BATCHED', set())
+    fm._NOMADS_REQS.clear()
+    A = {'var_PRMSL': 'on', 'lev_mean_sea_level': 'on', '_t': 'batch-a'}
+    B = {'var_HGT': 'on', 'lev_500_mb': 'on', 'lev_1000_mb': 'on', '_t': 'batch-b'}
+    plans = {'batch-a': [('u', 100, 200)],
+             'batch-b': [('u', 5_000_000, 5_000_100), ('v', 0, 50)]}
+    monkeypatch.setattr(fm, '_idx_plan', lambda p, fhr: list(plans[p['_t']]))
+    pulls = []
+
+    def pull(jobs):
+        pulls.append(list(jobs))
+        return [b'GRIB' + b'x' * (end - off - 4) for _u, off, end in jobs]
+    monkeypatch.setattr(fm, '_idx_pull_spans', pull)
+    # frame 0 asked for both at its own hour
+    fm._note_nomads_request(A, 6, None)
+    fm._note_nomads_request(B, 6, None)
+    assert fm._nomads_grib_blob(A, 6) == b'GRIB' + b'x' * 96
+    assert pulls == [[('u', 100, 200), ('u', 5_000_000, 5_000_100), ('v', 0, 50)]], \
+        "one pull, every span of the hour, in file order"
+    assert fm._nomads_grib_blob(B, 6) == (b'GRIB' + b'x' * 96) + (b'GRIB' + b'x' * 46)
+    assert len(pulls) == 1, "the second field was on disk"
+    fm._NOMADS_REQS.clear()
+
+
+def test_the_index_is_read_once_a_machine(monkeypatch):
+    import uuid
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, '_IDX_TEXT', {})
+    calls = []
+
+    class R:
+        text = '1:0:d=2026070112:TMP:2 m above ground:anl:\n2:100:d=2026070112:PRMSL:mean sea level:anl:\n'
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, timeout=None, **k):
+        calls.append(url)
+        return R()
+    monkeypatch.setattr(fm.requests, 'get', get)
+    url = f'https://nomads.example/{uuid.uuid4().hex}/f.grib2'
+    rows = fm._idx_entries(url)
+    assert [r[0] for r in rows] == ['TMP', 'PRMSL'] and rows[0][3] == 100
+    fm._IDX_TEXT.clear()                      # another process
+    assert fm._idx_entries(url) == rows
+    assert calls == [url + '.idx'], "the second read came off disk"
+
+
+def test_the_prefetch_child_asks_the_tier_under_the_tier(monkeypatch):
+    """A Blend piece's prefetch replays the base's requests on the hourly
+    GFS road and the tier's under the tier; before, the child replayed
+    frame 0's records under whatever model the parent was left on."""
+    import contextlib
+    monkeypatch.setattr(fm, 'MODEL', 'gfs')
+    monkeypatch.setattr(fm, 'MODEL_DOMAIN', None)
+    monkeypatch.setattr(fm, 'BLEND', True)
+    monkeypatch.setattr(fm, 'COMMAND', 'slpprecip')
+    monkeypatch.setattr(fm, 'BLEND_TIER_MODEL', 'rrfs')
+    monkeypatch.setattr(fm, '_TIER_DEPTH', 0)
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, 'FHR', 6)
+    monkeypatch.setattr(fm, 'FHR_UNIT', 'h')
+    monkeypatch.setattr(fm, 'GFS_HOURLY_ON', False)
+
+    @contextlib.contextmanager
+    def as_tier(model, dom=None):
+        save = (fm.MODEL, fm.FHR, fm.GFS_HOURLY_ON)
+        fm.MODEL, fm.FHR, fm.GFS_HOURLY_ON = model, fm.FHR + 6, False
+        try:
+            yield True
+        finally:
+            fm.MODEL, fm.FHR, fm.GFS_HOURLY_ON = save
+    monkeypatch.setattr(fm, '_as_tier', as_tier)
+    got = []
+    monkeypatch.setattr(fm, '_nomads_grib_blob',
+                        lambda params, fhr, box=None: got.append((fm._model_tag(), fhr, params['v'])))
+    plan = {'gfs.1h': [(0, {'v': 'base'}, None)], 'rrfs': [(0, {'v': 'tier'}, None), (-1, {'v': 'tier-1'}, None)]}
+    fm._prefetch_child([7], [], [], [], 6, plan)
+    assert got == [('gfs.1h', 7, 'base'), ('rrfs', 13, 'tier'), ('rrfs', 12, 'tier-1')]
+    assert (fm.FHR, fm.GFS_HOURLY_ON) == (6, False), "the child put the hour back"
 
 
 def test_frame_zeros_nomads_requests_are_replayed_for_the_next_piece(monkeypatch):

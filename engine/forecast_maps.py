@@ -1925,12 +1925,27 @@ def _nomads_hour_posted(run, fhr):
     args = _nomads_path_args(run, fhr)
     url = (md['pub'].format(**args)
            + md['file_tpl'].format(**args) + '.idx')
+    return _nomads_posted(url, run)
+
+
+def _nomads_posted(url, run, tries=2):
+    """Is this index on NOMADS? A yes is kept on disk: a posted file does
+    not unpost within the cache's window, and every worker, lane and
+    prefetch child of a fan used to HEAD it again for every hour."""
+    ck = _fc_cache().key('nomads', run, 'posted', {'url': url}, ext='ok')
+    if ck and _fc_cache().lookup(ck, min_bytes=1):
+        return True
     try:
         def go():
-            return requests.head(url, timeout=20, allow_redirects=True).status_code
-        return _retry(go, 'NOMADS probe', tries=2) == 200
-    except Exception:
+            return requests.head(url, timeout=20,
+                                 allow_redirects=True).status_code
+        # unpaced by this process: the machine-wide gate meters the host
+        ok = _retry(go, 'NOMADS probe', tries=tries, pace=False) == 200
+    except Exception:                                         # noqa: BLE001
         return False
+    if ok and ck:
+        _fc_cache().store(ck, b'1', min_bytes=1)
+    return ok
 
 
 def _nomads_posted_to(run, lo, hi, step):
@@ -2112,14 +2127,27 @@ def _idx_entries(url):
     statistical siblings of it."""
     if url in _IDX_TEXT:
         return _IDX_TEXT[url]
-
-    def go():
-        r = requests.get(url + '.idx', timeout=60)
-        r.raise_for_status()
-        return r.text
+    # Kept on disk as well as in this process: NCEP writes the index after
+    # the file, so a posted index never changes, and every frame worker,
+    # prefetch child and lane of the same hour used to spend a NOMADS slot
+    # reading it again.
+    ck = _fc_cache().key('nomads', RUN_DT, 'idx', {'url': url}, ext='txt')
+    text = None
+    if ck:
+        raw = _fc_cache().lookup(ck, min_bytes=16)
+        if raw:
+            text = raw.decode('ascii', 'replace')
+    if text is None:
+        def go():
+            r = requests.get(url + '.idx', timeout=60)
+            r.raise_for_status()
+            return r.text
+        text = _retry(go, 'NOMADS index')
+        if ck and text:
+            _fc_cache().store(ck, text.encode('ascii', 'replace'), min_bytes=16)
 
     rows = []
-    for ln in _retry(go, 'NOMADS index').splitlines():
+    for ln in text.splitlines():
         part = ln.split(':')
         if len(part) >= 6 and part[1].isdigit():
             rows.append([part[3], part[4], int(part[1]), None, part[5],
@@ -2130,10 +2158,10 @@ def _idx_entries(url):
     return _IDX_TEXT[url]
 
 
-def _nomads_idx_blob(extra_params, fhr):
-    """The messages a filter request names, by byte range -> raw GRIB bytes.
-    Whole-domain messages: nothing crops them server-side, so _grib_subset
-    does it after the decode, as it does for the ECMWF files."""
+def _idx_plan(extra_params, fhr):
+    """[(url, off, end|None)]: the byte ranges a filter request names on the
+    .idx road, in file order, neighbours within _IDX_GAP already one span.
+    The index reads are the only requests this makes."""
     md = _md()
     levels, wanted = set(), set()
     for k, v in extra_params.items():
@@ -2204,24 +2232,51 @@ def _nomads_idx_blob(extra_params, fhr):
                 spans.append([off, end])
         for off, end in spans:
             jobs.append((url, off, end))
-    # SIDE BY SIDE. A surface frame is an index read and four or five
-    # ranges; one after another, each behind _throttle()'s gap, the pacing
-    # alone was most of a 15 s frame. The machine-wide NOMADS gate
-    # (fb_nomads, hooked into requests) still meters the host, so the ranges
-    # here go unpaced by this process. Nothing is left running on return:
-    # the engine forks after frame 0.
-    blob = b''.join(_idx_pull_spans(jobs))
+    return jobs
+
+
+def _nomads_idx_blob(extra_params, fhr):
+    """The messages a filter request names, by byte range -> raw GRIB bytes.
+    Whole-domain messages: nothing crops them server-side, so _grib_subset
+    does it after the decode, as it does for the ECMWF files."""
+    md = _md()
+    jobs = _idx_plan(extra_params, fhr)
+    # The machine-wide NOMADS gate (fb_nomads, hooked into requests) meters
+    # the host, so the ranges here go unpaced by this process. Nothing is
+    # left running on return: the engine forks after frame 0.
+    blob = b''.join(_idx_pull_spans(jobs)) if jobs else b''
     if not blob.startswith(b'GRIB'):
+        asked = sorted(k[4:] for k in extra_params if k.startswith('var_'))
+        at = sorted(k[4:].replace('_', ' ') for k in extra_params
+                    if k.startswith('lev_'))
         raise RuntimeError(f"{md['label']}: the index for F{int(fhr):03d} "
-                           f"lists none of {sorted(wanted)} at "
-                           f"{sorted(levels)}.")
+                           f"lists none of {asked} at {at}.")
     return blob
 
 
+_IDX_MULTI_MAX = 32     # ranges in one request (Apache's own cap is 200)
+_IDX_MULTI_OK = True    # cleared when the server answers a multi-range ask
+                        # with something else; then one range a request
+
+
 def _idx_pull_spans(jobs):
-    """[(url, off, end|None)] -> the bytes of each, in order."""
-    def one(job):
-        url, off, end = job
+    """[(url, off, end|None)] -> the bytes of each, in order.
+
+    ONE REQUEST A FILE. The NOMADS gate meters requests, not bytes, and a
+    Blend frame spent a slot on each of its ~17 ranges while the wire sat at
+    a third of the line. A file's spans go down together ('Range: bytes=a-b,
+    c-d, ...' -> 206 multipart/byteranges; NOMADS answers it, probed
+    2026-10-02). A server that answers with anything else gets the ranges
+    one at a time, as before, and is remembered for the process."""
+    if not jobs:
+        return []
+    out = [None] * len(jobs)
+    by_url = {}
+    for i, (url, _off, _end) in enumerate(jobs):
+        by_url.setdefault(url, []).append(i)
+
+    def one(i):
+        url, off, end = jobs[i]
 
         def go(off=off, end=end):          # defaults: tests read the range here
             r = requests.get(url, timeout=180, headers={
@@ -2230,11 +2285,100 @@ def _idx_pull_spans(jobs):
             return r.content
         return _retry(go, 'NOMADS byte range', pace=False)
 
-    if len(jobs) <= 1:
-        return [one(j) for j in jobs]
-    with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(4, len(jobs))) as ex:
-        return list(ex.map(one, jobs))
+    def whole_file(url, idx):
+        if len(idx) > 1 and _IDX_MULTI_OK:
+            for k in range(0, len(idx), _IDX_MULTI_MAX):
+                chunk = idx[k:k + _IDX_MULTI_MAX]
+                parts = _idx_pull_multi(
+                    url, [(jobs[i][1], jobs[i][2]) for i in chunk])
+                if parts is None:
+                    break
+                for i, b in zip(chunk, parts):
+                    out[i] = b
+        for i in idx:
+            if out[i] is None:
+                out[i] = one(i)
+
+    if len(by_url) <= 1:
+        for url, idx in by_url.items():
+            whole_file(url, idx)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(4, len(by_url))) as ex:
+            list(ex.map(lambda kv: whole_file(*kv), by_url.items()))
+    return out
+
+
+def _idx_pull_multi(url, spans):
+    """[(off, end|None)] of one file, in ONE request -> [bytes] in the same
+    order; None when the server would not (nothing of its reply is read: a
+    200 here is the whole file), or did not cover a span."""
+    global _IDX_MULTI_OK
+    hdr = 'bytes=' + ', '.join(
+        f"{off}-{'' if end is None else end - 1}" for off, end in spans)
+
+    def go():
+        r = requests.get(url, timeout=180, headers={'Range': hdr},
+                         stream=True)
+        try:
+            ctype = str((getattr(r, 'headers', None) or {})
+                        .get('Content-Type', '') or '')
+            if (getattr(r, 'status_code', None) != 206
+                    or 'multipart/byteranges' not in ctype.lower()):
+                return None, None
+            m = re.search(r'boundary="?([^";]+)"?', ctype)
+            return r.content, (m.group(1) if m else None)
+        finally:
+            try:
+                r.close()
+            except Exception:                                 # noqa: BLE001
+                pass
+    body, boundary = _retry(go, 'NOMADS byte ranges', pace=False)
+    if body is None or not boundary:
+        _IDX_MULTI_OK = False
+        logging.info("NOMADS answered a multi-range request with something "
+                     "else; asking one range at a time.")
+        return None
+    parts = _split_byteranges(body, boundary)
+    out = []
+    for off, end in spans:
+        for a, b, total, data in parts:
+            if a <= off and (b + 1 >= end if end is not None
+                             else total is not None and b + 1 >= total):
+                out.append(data[off - a:None if end is None else end - a])
+                break
+        else:
+            return None
+    return out
+
+
+def _split_byteranges(body, boundary):
+    """A multipart/byteranges body -> [(first, last, total|None, bytes)],
+    one per part, by its Content-Range."""
+    out = []
+    sep = b'--' + str(boundary).encode('ascii', 'replace')
+    pos = 0
+    while True:
+        i = body.find(sep, pos)
+        if i < 0:
+            break
+        i += len(sep)
+        if body[i:i + 2] == b'--':
+            break                          # the closing boundary
+        h_end = body.find(b'\r\n\r\n', i)
+        if h_end < 0:
+            break
+        head = body[i:h_end].decode('ascii', 'replace')
+        m = re.search(r'Content-Range:\s*bytes\s+(\d+)-(\d+)/(\d+|\*)',
+                      head, re.I)
+        if not m:
+            break
+        a, b = int(m.group(1)), int(m.group(2))
+        total = int(m.group(3)) if m.group(3).isdigit() else None
+        start = h_end + 4
+        out.append((a, b, total, body[start:start + (b - a + 1)]))
+        pos = start + (b - a + 1)
+    return out
 
 
 # What this process asked the NOMADS roads for, as (hours from FHR, params,
@@ -2251,22 +2395,124 @@ def _note_nomads_request(extra_params, fhr, box):
         d = int(fhr) - int(FHR)
     except (TypeError, ValueError):
         return
-    rec = (d, dict(extra_params), dict(box) if box else None)
+    rec = (d, dict(extra_params), dict(box) if box else None, _model_tag())
     if rec not in _NOMADS_REQS:
         _NOMADS_REQS.append(rec)
 
 
-def _nomads_replayable():
-    """The recorded requests the prefetch child may ask for another hour. A
-    `_time_re` that spells ONE hour's window ('6-12 hour acc fcst') is that
-    hour's alone and is skipped; the run-total pattern ('0-\\d+ ... acc')
-    names no hour and goes."""
+def _nomads_replayable(tag=None):
+    """The recorded requests the prefetch child may ask for another hour,
+    as (d, params, box): those made as model `tag` (every model's when
+    None). A `_time_re` that spells ONE hour's window ('6-12 hour acc
+    fcst') is that hour's alone and is skipped; the run-total pattern
+    ('0-\\d+ ... acc') names no hour and goes."""
     out = []
-    for d, params, box in _NOMADS_REQS:
+    for d, params, box, rtag in _NOMADS_REQS:
+        if tag is not None and rtag != tag:
+            continue
         if re.search(r'\d+-\d+', str(params.get('_time_re') or '')):
             continue
         out.append((d, params, box))
     return out
+
+
+def _nomads_replay_plan():
+    """{model tag: [(d, params, box)]} -- what frame 0 asked each model for,
+    the base's and the tier's apart, so the prefetch child can ask each
+    under the right one."""
+    plan = {}
+    for tag in {r[3] for r in _NOMADS_REQS}:
+        recs = _nomads_replayable(tag)
+        if recs:
+            plan[tag] = recs
+    return plan
+
+
+_IDX_BATCHED = set()    # (model tag, cycle, hour) this process pulled as one
+
+
+def _idx_key(extra_params, fhr):
+    """The disk-cache key of one .idx-road request at one hour."""
+    md = _md()
+    return _fc_cache().key(_model_tag(), RUN_DT, 'grib',
+                           dict(extra_params, fhr=int(fhr), road='idx',
+                                **({'mem': _IDX_MEMBER}
+                                   if md.get('members') else {})),
+                           ext='grib2')
+
+
+def _nomads_idx_batch(fhr):
+    """Every request frame 0 recorded for this model at this hour, pulled as
+    ONE multi-range request a file and filed under each request's own key,
+    so the frame's fetchers find theirs on disk.
+
+    The gate meters requests: a Blend surface frame asked its two models
+    for MSLP, two heights, the precipitation types and the rain window one
+    request each, ~17 slots a frame at 1.8 a second, which was most of a
+    61-hour fan. Once per (model, cycle, hour) in this process; frame 0 of
+    a cold fan has nothing recorded yet and goes field by field."""
+    tag = _model_tag()
+    mark = (tag, str(RUN_DT), int(fhr))
+    if mark in _IDX_BATCHED or FHR is None:
+        return
+    _IDX_BATCHED.add(mark)
+    want = []
+    for d, params, box, rtag in _NOMADS_REQS:
+        if rtag != tag or int(FHR) + int(d) != int(fhr):
+            continue
+        if re.search(r'\d+-\d+', str(params.get('_time_re') or '')):
+            continue
+        ck = _idx_key(params, fhr)
+        if not ck:
+            continue
+        hit = _fc_cache().lookup(ck, min_bytes=64)
+        if hit is not None and hit.startswith(b'GRIB'):
+            continue
+        try:
+            jobs = _idx_plan(params, fhr)
+        except Exception:                                     # noqa: BLE001
+            continue        # the field's own request will say what is wrong
+        if jobs:
+            want.append((ck, jobs))
+    if sum(len(j) for _ck, j in want) < 2:
+        return                           # nothing to put together
+    by_url = {}
+    for _ck, jobs in want:
+        for url, off, end in jobs:
+            by_url.setdefault(url, set()).add((off, end))
+    merged = []                          # [url, off, end]: one entry a range
+    for url, spans in by_url.items():
+        for off, end in sorted(spans, key=lambda s: (s[0], s[1] is None,
+                                                      s[1] or 0)):
+            last = merged[-1] if merged and merged[-1][0] == url else None
+            if last and last[2] is not None and off - last[2] <= _IDX_GAP:
+                last[2] = None if end is None else max(last[2], end)
+            else:
+                merged.append([url, off, end])
+    try:                                 # one request a file, files abreast
+        got = _idx_pull_spans([tuple(m) for m in merged])
+    except Exception as e:                                    # noqa: BLE001
+        logging.info(f"    F{int(fhr):03d}: the frame's fields did not "
+                     f"come down together ({e}); one at a time.")
+        return
+    parts = {}                           # url -> [(off, end, bytes)]
+    for (url, a, b), blob in zip(merged, got):
+        parts.setdefault(url, []).append((a, b, blob))
+    for ck, jobs in want:
+        pieces = []
+        for url, off, end in jobs:
+            for a, b, blob in parts.get(url, ()):
+                if a <= off and (b is None or (end is not None and end <= b)):
+                    pieces.append(blob[off - a:None if end is None
+                                       else end - a])
+                    break
+            else:
+                pieces = None
+                break
+        if pieces:
+            blob = b''.join(pieces)
+            if blob.startswith(b'GRIB'):
+                _fc_cache().store(ck, blob, min_bytes=64)
 
 
 def _nomads_grib_blob(extra_params, fhr, box=None):
@@ -2280,15 +2526,17 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
     md = _md()
     _note_nomads_request(extra_params, fhr, box)
     if md.get('idx'):
-        ck = _fc_cache().key(_model_tag(), RUN_DT, 'grib',
-                             dict(extra_params, fhr=int(fhr), road='idx',
-                                  **({'mem': _IDX_MEMBER}
-                                     if md.get('members') else {})),
-                             ext='grib2')
+        ck = _idx_key(extra_params, fhr)
         hit = _fc_cache().lookup(ck, min_bytes=64)
         if hit is not None and hit.startswith(b'GRIB'):
             logging.info(f"    Reusing the cached F{int(fhr):03d} GRIB "
                          f"({len(hit) / 1e6:.1f} MB).")
+            return hit
+        _nomads_idx_batch(fhr)
+        hit = _fc_cache().lookup(ck, min_bytes=64)
+        if hit is not None and hit.startswith(b'GRIB'):
+            logging.info(f"    F{int(fhr):03d} came down with the frame's "
+                         f"other fields ({len(hit) / 1e6:.1f} MB).")
             return hit
         blob = _nomads_idx_blob(extra_params, fhr)
         _fc_cache().store(ck, blob, min_bytes=64)
@@ -3322,7 +3570,7 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
             ec = list(fb_ecmwf_open.REQUESTS)
         except Exception:                                     # noqa: BLE001
             ec = []
-    nm = _nomads_replayable() if _md()['kind'] == 'nomads_filter' else []
+    nm = _nomads_replay_plan()
     if not hours2 or not (levels or series or ec or nm):
         return None
     sys.stdout.flush()
@@ -3350,19 +3598,46 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
         os._exit(code)
 
 
+def _nomads_replay_hour(plan, h):
+    """Ask for every recorded request of the active model at hour h (and
+    the untagged ones: a plain list of records means every model)."""
+    for d, params, box in (plan.get(None, []) + plan.get(_model_tag(), [])):
+        fh = int(h) + int(d)
+        if fh < 0:
+            continue
+        try:
+            _nomads_grib_blob(params, fh, box=box)
+        except Exception:                                     # noqa: BLE001
+            pass
+
+
 def _prefetch_child(hours2, levels, series, ec, hour0, nm=()):
-    global HOURS_SPAN
+    global HOURS_SPAN, FHR, VALID_DT, GFS_HOURLY_ON
     # The NOMADS frames first, in hour order: the next piece renders them in
-    # that order, and the child has the piece's render time plus 25 s.
-    for h in hours2:
-        for d, params, box in nm:
-            fh = int(h) + int(d)
-            if fh < 0:
-                continue
-            try:
-                _nomads_grib_blob(params, fh, box=box)
-            except Exception:                                 # noqa: BLE001
-                pass
+    # that order, and the child has the piece's render time plus 25 s. Each
+    # hour is set up the way the renderer's _set_hour does it -- under the
+    # Blend the road the GFS base takes is per hour -- and the tier's own
+    # requests are asked under the tier, which nothing did before: a Blend
+    # piece started with its RRFS cold.
+    plan = nm if isinstance(nm, dict) else {None: list(nm)}
+    save = (FHR, VALID_DT, GFS_HOURLY_ON)
+    try:
+        for h in hours2:
+            if FHR_UNIT != 'min':
+                FHR = int(h)
+                VALID_DT = (RUN_DT + timedelta(hours=int(h))) if RUN_DT else None
+                GFS_HOURLY_ON = _gfs_hourly_hour(h)
+            _nomads_replay_hour(plan, h)
+            tier = blend_tier()
+            if tier is not None and any(t for t in plan if t):
+                try:
+                    with _as_tier(tier) as on:
+                        if on:
+                            _nomads_replay_hour(plan, FHR)
+                except Exception:                             # noqa: BLE001
+                    pass
+    finally:
+        FHR, VALID_DT, GFS_HOURLY_ON = save
     if (levels or series) and len(hours2) > 1 and RUN_DT is not None:
         HOURS_SPAN = (RUN_DT + timedelta(hours=hours2[0]),
                       RUN_DT + timedelta(hours=hours2[-1]))
@@ -5592,13 +5867,9 @@ def _tier_run_for(model, valid_dt):
             continue
         url = (md['pub'].format(ymd=cyc.strftime('%Y%m%d'), hh=cyc.hour)
                + tpl.format(hh=cyc.hour, fhr=fhr) + '.idx')
-        try:
-            if requests.head(url, timeout=20,
-                             allow_redirects=True).status_code == 200:
-                out = (cyc, fhr)
-                break
-        except Exception:
-            continue
+        if _nomads_posted(url, cyc, tries=1):
+            out = (cyc, fhr)
+            break
     _tier_run_cache[key] = out
     if out is None:
         logging.info(f"Blend: no {md['label']} run reaches "
