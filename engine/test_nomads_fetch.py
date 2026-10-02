@@ -572,3 +572,75 @@ def test_the_thickness_overlay_raises_the_channel_around_its_own_calls(monkeypat
     assert fm._overlay_thickness_lines(None) is False
     assert seen == [(50000, ('hgt',)), (100000, ('hgt',))]
     assert fm.wm.UA_WANT_FIELDS is None, "the channel was left raised"
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-02 — "trim the GFS THREDDS pull to just the heights too"
+# ---------------------------------------------------------------------------
+_Z = 'Geopotential_height_isobaric'
+
+
+def test_the_gfs_window_is_heights_alone_under_the_channel(monkeypatch):
+    monkeypatch.setattr(fm, 'MODEL', 'gfs')
+    monkeypatch.setattr(fm.wm, 'UA_WANT_FIELDS', None)
+    groups, here, _lv = fm._iso_request_groups(50000)
+    assert here and any('Temperature_isobaric' in g for g in groups)
+    monkeypatch.setattr(fm.wm, 'UA_WANT_FIELDS', ('hgt',))
+    assert fm._iso_request_groups(50000)[0] == [[_Z]]
+
+
+class _NC:
+    def __init__(self, names, nt=2):
+        import numpy as np
+        self.variables = {n: np.zeros((nt, 1, 3, 4), 'float32') for n in names}
+        self.variables['lat'] = np.array([30.0, 31.0, 32.0])
+        self.variables['lon'] = np.array([-100.0, -99.0, -98.0, -97.0])
+
+
+def test_a_heights_only_window_never_answers_a_full_ask(monkeypatch):
+    from datetime import timedelta
+    monkeypatch.setattr(fm, 'MODEL', 'gfs')
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, 'VALID_DT', None)
+    monkeypatch.setattr(fm, 'HOURS_SPAN', (RUN, RUN + timedelta(hours=6)))
+    monkeypatch.setattr(fm, '_TR_CACHE', {})
+    monkeypatch.setattr(fm, '_TR_CACHE_HGT', {})
+    monkeypatch.setattr(fm, '_ncss_prefetch', lambda *a, **k: None)
+    monkeypatch.setattr(fm, '_levels_ahead', lambda level: [])
+    monkeypatch.setattr(fm, '_levels_learn', lambda level: None)
+    monkeypatch.setattr(fm, '_ncss_times', lambda data: [RUN, RUN + timedelta(hours=3)])
+    asked = []
+
+    def ncss(group, level, time_sel):
+        asked.append(list(group))
+        return _NC(group), list(group)
+    monkeypatch.setattr(fm, '_ncss_fetch', ncss)
+    monkeypatch.setattr(fm.wm, 'UA_WANT_FIELDS', ('hgt',))
+    entry = fm._thredds_load(50000)
+    assert set(entry['fields']) == {_Z} and asked == [[_Z]]
+    assert ('gfs', 50000) in fm._TR_CACHE_HGT and ('gfs', 50000) not in fm._TR_CACHE
+    assert fm._thredds_load(50000) is entry, "a second heights-only ask is served from memory"
+    monkeypatch.setattr(fm.wm, 'UA_WANT_FIELDS', None)
+    full = fm._thredds_load(50000)
+    assert 'Temperature_isobaric' in full['fields'], "a full ask was answered with heights alone"
+    assert len(asked) == 2 and 'Temperature_isobaric' in asked[1]
+    monkeypatch.setattr(fm.wm, 'UA_WANT_FIELDS', ('hgt',))
+    assert fm._thredds_load(50000) is full, "a full window answers a heights-only ask"
+
+
+def test_the_thredds_upper_fetch_stands_in_zeros_for_heights_alone(monkeypatch):
+    import numpy as np
+    from datetime import timedelta
+    monkeypatch.setattr(fm, 'MODEL', 'gfs')
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, 'FHR', 3)
+    monkeypatch.setattr(fm, 'VALID_DT', RUN + timedelta(hours=3))
+    entry = {'times': [RUN, RUN + timedelta(hours=3)],
+             'fields': {_Z: np.full((2, 3, 4), 5500.0, 'float32')},
+             'lat2d': np.zeros((3, 4)), 'lon2d': np.zeros((3, 4))}
+    monkeypatch.setattr(fm, '_thredds_load', lambda level: entry)
+    monkeypatch.setattr(fm.wm, 'UA_WANT_FIELDS', ('hgt',))
+    out = fm.fetch_thredds_upper(50000)
+    assert out['hgt'].shape == (3, 4) and float(out['hgt'][0, 0]) == 5500.0
+    for k in ('temp', 'u', 'v', 'rh'):
+        assert out[k] is not None and not np.any(out[k]), k

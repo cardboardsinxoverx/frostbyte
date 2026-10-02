@@ -1234,6 +1234,16 @@ _ISO_DPT = 'Dewpoint_temperature_isobaric'
 # (MODEL, level) -> {'times': [datetime...], 'fields': {name: float32 [t,y,x]},
 #                    'lat2d': ..., 'lon2d': ...}
 _TR_CACHE = {}
+# ...and the HEIGHTS-ONLY windows (wm.UA_WANT_FIELDS == ('hgt',)), kept
+# apart: a full window answers a heights-only ask, never the other way --
+# a window of heights alone served to a product wanting the winds would be
+# a chart of zeros. Same (MODEL, level) keys, so the prefetch child can
+# replay these under the channel too.
+_TR_CACHE_HGT = {}
+
+
+def _ua_heights_only():
+    return tuple(wm.UA_WANT_FIELDS or ()) == ('hgt',)
 HOURS_SPAN = None   # (first_valid, last_valid); set by main() for multi-hour runs
 
 
@@ -1570,6 +1580,10 @@ def _iso_request_groups(level):
     hgt_lv = md.get('hgt_plevels')
     hgt_here = (not hgt_lv) or (level in hgt_lv)
     split_rh = bool(md.get('rh_own_levels'))
+    if _ua_heights_only():
+        # the thickness lines read nothing else (wm.UA_WANT_FIELDS); a
+        # level not posting its own heights still brackets them below
+        return ([[_Z]] if hgt_here else []), hgt_here, hgt_lv
     groups = []
     if hgt_lv:
         if hgt_here:
@@ -1720,9 +1734,12 @@ def _thredds_load(level):
       fetch_thredds_upper later derives RH from specific humidity instead."""
     md = _md()
     key = (MODEL, level)
+    only_hgt = _ua_heights_only()
     rangemode = bool(HOURS_SPAN) and md.get('range_cache', True)
     if rangemode and key in _TR_CACHE:
-        return _TR_CACHE[key]
+        return _TR_CACHE[key]          # a full window answers either ask
+    if rangemode and only_hgt and key in _TR_CACHE_HGT:
+        return _TR_CACHE_HGT[key]
     time_sel = 'range' if rangemode else (VALID_DT if VALID_DT is not None else None)
 
     fields, times, lat2d, lon2d = {}, None, None, None
@@ -1821,7 +1838,7 @@ def _thredds_load(level):
     entry = {'times': times or [], 'fields': fields,
              'lat2d': lat2d, 'lon2d': lon2d}
     if rangemode:
-        _TR_CACHE[key] = entry
+        (_TR_CACHE_HGT if only_hgt else _TR_CACHE)[key] = entry
         span = f"{entry['times'][0]:%d %HZ}..{entry['times'][-1]:%d %HZ}"                if entry['times'] else "?"
         logging.info(f"    Cached {md['label']} {int(level/100)} hPa window "
                      f"({len(entry['times'])} times, {span}); further frames "
@@ -1870,6 +1887,16 @@ def fetch_thredds_upper(level):
     hgt = sl('Geopotential_height_isobaric')
     temp = sl('Temperature_isobaric')
     rh = sl(_ISO_RH)
+    if _ua_heights_only():
+        # heights alone were asked for: stand in zeros for the rest, as the
+        # 3 km fetcher does (the gridder masks on temperature and the
+        # feather mixes every field), and say nothing about humidity
+        z = np.zeros_like(hgt)
+        u, v = sl('u-component_of_wind_isobaric'), sl('v-component_of_wind_isobaric')
+        return {'lat': entry['lat2d'], 'lon': entry['lon2d'], 'hgt': hgt,
+                'u': z if u is None else u, 'v': z if v is None else v,
+                'temp': z if temp is None else temp,
+                'rh': z if rh is None else rh}
     if rh is None and temp is not None:
         dpt = sl(_ISO_DPT)
         if dpt is not None:
@@ -3770,6 +3797,8 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
     except Exception:                                         # noqa: BLE001
         return None
     levels = [lv for (m, lv) in _TR_CACHE if m == MODEL]
+    hgt_levels = [lv for (m, lv) in _TR_CACHE_HGT
+                  if m == MODEL and (MODEL, lv) not in _TR_CACHE]
     # need_bounds series carry no window in their key (the whole posted axis
     # comes down once and is already on disk); the instantaneous ones do.
     series = [k for k in _S2D_CACHE if k[0] == MODEL and not k[3]]
@@ -3781,7 +3810,7 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
         except Exception:                                     # noqa: BLE001
             ec = []
     nm = _nomads_replay_plan()
-    if not hours2 or not (levels or series or ec or nm):
+    if not hours2 or not (levels or hgt_levels or series or ec or nm):
         return None
     sys.stdout.flush()
     sys.stderr.flush()
@@ -3801,7 +3830,8 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
         # Silent: the rota parses this process's output line by line.
         logging.disable(logging.CRITICAL)
         sys.stdout = open(os.devnull, 'w')
-        _prefetch_child(hours2, levels, series, ec, hour0, nm)
+        _prefetch_child(hours2, levels, series, ec, hour0, nm,
+                        hgt_levels=hgt_levels)
     except BaseException:                                     # noqa: BLE001
         code = 1
     finally:
@@ -3821,7 +3851,7 @@ def _nomads_replay_hour(plan, h):
             pass
 
 
-def _prefetch_child(hours2, levels, series, ec, hour0, nm=()):
+def _prefetch_child(hours2, levels, series, ec, hour0, nm=(), hgt_levels=()):
     global HOURS_SPAN, FHR, VALID_DT, GFS_HOURLY_ON
     # The NOMADS frames first, in hour order: the next piece renders them in
     # that order, and the child has the piece's render time plus 25 s. Each
@@ -3848,10 +3878,11 @@ def _prefetch_child(hours2, levels, series, ec, hour0, nm=()):
                     pass
     finally:
         FHR, VALID_DT, GFS_HOURLY_ON = save
-    if (levels or series) and len(hours2) > 1 and RUN_DT is not None:
+    if (levels or hgt_levels or series) and len(hours2) > 1 and RUN_DT is not None:
         HOURS_SPAN = (RUN_DT + timedelta(hours=hours2[0]),
                       RUN_DT + timedelta(hours=hours2[-1]))
         _TR_CACHE.clear()
+        _TR_CACHE_HGT.clear()
         _S2D_CACHE.clear()
         # This child KNOWS the levels -- frame 0 read them. Said up front,
         # they come down side by side instead of one window at a time.
@@ -3862,6 +3893,17 @@ def _prefetch_child(hours2, levels, series, ec, hour0, nm=()):
                 _thredds_load(lv)
             except Exception:                                 # noqa: BLE001
                 pass
+        if hgt_levels:
+            # the thickness lines' levels, heights alone, as frame 0 asked
+            wm.UA_WANT_FIELDS = ('hgt',)
+            try:
+                for lv in hgt_levels:
+                    try:
+                        _thredds_load(lv)
+                    except Exception:                         # noqa: BLE001
+                        pass
+            finally:
+                wm.UA_WANT_FIELDS = None
         _series_prefetch([(list(v), st, vl) for (_m, v, st, _nb, vl) in series])
         for (_m, varnames, st, _nb, vlevel) in series:
             try:
