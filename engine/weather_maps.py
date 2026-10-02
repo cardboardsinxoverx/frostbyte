@@ -12340,6 +12340,13 @@ def fetch_goes_tpw(extent):
 OMEGA_VAR = 'Vertical_velocity_pressure_isobaric'
 UA_WANT_OMEGA = False
 _UA_OMEGA = None
+# ...and the same channel the other way: a chart that reads ONE field off a
+# level (the thickness lines read heights) raises UA_WANT_FIELDS to name it,
+# and a fetcher that sees it pulls that field alone, standing in zeros for
+# the rest so the gridding and the feathering run unchanged. A NAM-nest or
+# RRFS level is five messages when heights are one (2026-10-02). Raised and
+# cleared by the caller around its own calls; None means every field.
+UA_WANT_FIELDS = None
 
 
 def anomaly_display(hgt, temp, normal, variable, grid_res=None):

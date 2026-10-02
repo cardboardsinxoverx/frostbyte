@@ -534,3 +534,41 @@ def test_a_filter_reply_of_the_wrong_count_is_not_split(monkeypatch):
     assert fm._nomads_grib_blob(B, 6, box=sector) == msgs['HGT1000'] + msgs['HGT500']
     assert len(fetched) == 3, "the union, then each field on its own"
     fm._NOMADS_REQS.clear()
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-02 — "trim the upper air pull to just the heights"
+# ---------------------------------------------------------------------------
+def test_the_thickness_lines_pull_heights_alone(monkeypatch):
+    monkeypatch.setattr(fm, 'MODEL', 'nam3k')
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, 'FHR', 3)
+    monkeypatch.setattr(fm, '_fetch_box', lambda cushion=1.5: dict(north=40.0, south=22.75, west=-98.75, east=-75.0))
+    asked = []
+
+    def grib(params, fhr, box=None):
+        asked.append(params)
+        raise _Stop()
+    monkeypatch.setattr(fm, '_nomads_grib', grib)
+    monkeypatch.setattr(fm.wm, 'UA_WANT_FIELDS', ('hgt',))
+    fm.fetch_nomads_upper(50000)
+    on = {k for k, v in asked[0].items() if k.startswith('var_') and v == 'on'}
+    assert on == {'var_HGT'}, on
+    monkeypatch.setattr(fm.wm, 'UA_WANT_FIELDS', None)
+    fm.fetch_nomads_upper(50000)
+    on = {k for k, v in asked[1].items() if k.startswith('var_') and v == 'on'}
+    assert on == {'var_HGT', 'var_TMP', 'var_UGRD', 'var_VGRD', 'var_RH'}, on
+
+
+def test_the_thickness_overlay_raises_the_channel_around_its_own_calls(monkeypatch):
+    seen = []
+
+    def blend(level, extent):
+        seen.append((level, fm.wm.UA_WANT_FIELDS))
+        return (None,) * 7
+    monkeypatch.setattr(fm.wm, 'blend_upper_air_models', blend)
+    monkeypatch.setattr(fm, '_level_ok', lambda *a: True)
+    monkeypatch.setattr(fm.wm, 'UA_WANT_FIELDS', None)
+    assert fm._overlay_thickness_lines(None) is False
+    assert seen == [(50000, ('hgt',)), (100000, ('hgt',))]
+    assert fm.wm.UA_WANT_FIELDS is None, "the channel was left raised"

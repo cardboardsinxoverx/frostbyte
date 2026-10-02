@@ -2784,11 +2784,21 @@ def fetch_nomads_upper(level):
     logging.info(f"Fetching {md['label']} isobaric data for {level} Pa (F{FHR:03d})...")
     path = None
     try:
-        params = {f'lev_{int(level / 100)}_mb': 'on',
-                  'var_HGT': 'on', 'var_TMP': 'on', 'var_UGRD': 'on',
-                  'var_VGRD': 'on', 'var_RH': 'on'}
-        if md.get('q_not_rh'):
-            params['var_SPFH'] = 'on'        # no RH on this feed; q instead
+        # Heights alone when the caller says so (wm.UA_WANT_FIELDS): the
+        # thickness lines on a surface chart read nothing else, and a
+        # level's five messages are 3.5 MB on the nest's sector crop and
+        # 30 MB on the RRFS's whole-domain road.
+        only = tuple(wm.UA_WANT_FIELDS or ())
+        full = not only
+        params = {f'lev_{int(level / 100)}_mb': 'on', 'var_HGT': 'on'}
+        if full or 'temp' in only:
+            params['var_TMP'] = 'on'
+        if full or 'u' in only or 'v' in only:
+            params['var_UGRD'] = params['var_VGRD'] = 'on'
+        if full or 'rh' in only:
+            params['var_RH'] = 'on'
+            if md.get('q_not_rh'):
+                params['var_SPFH'] = 'on'    # no RH on this feed; q instead
         want_omega = bool(wm.UA_WANT_OMEGA and md.get('omega'))
         if want_omega:
             params['var_VVEL'] = 'on'        # the side channel (wm.UA_WANT_OMEGA)
@@ -2815,6 +2825,13 @@ def fetch_nomads_upper(level):
         u = _phys(sub('u'), -175.0, 175.0)
         v = _phys(sub('v'), -175.0, 175.0)
         hgt = _phys(hgt, -800.0, 35000.0)
+        if not full:
+            # stand-ins for what was not asked for: the gridder masks on
+            # temperature and the feather mixes every field
+            temp = np.zeros_like(hgt) if temp is None else temp
+            u = np.zeros_like(hgt) if u is None else u
+            v = np.zeros_like(hgt) if v is None else v
+            rh = np.zeros_like(hgt) if rh is None else rh
         if temp is None or rh is None:
             # A level the file posts only PART of. The GEFS mean's pgrb2a
             # carries HGT/UGRD/VGRD at 300 mb and no TMP or RH at all (checked
@@ -7201,8 +7218,14 @@ def _overlay_thickness_lines(ax):
     if not _level_ok(50000, 100000):
         return False
     try:
-        gx, gy, h500 = wm.blend_upper_air_models(50000, wm.EXTENT)[:3]
-        h1000 = wm.blend_upper_air_models(100000, wm.EXTENT)[2]
+        # heights alone off both levels (wm.UA_WANT_FIELDS): nothing here
+        # reads the temperature, the winds or the humidity
+        wm.UA_WANT_FIELDS = ('hgt',)
+        try:
+            gx, gy, h500 = wm.blend_upper_air_models(50000, wm.EXTENT)[:3]
+            h1000 = wm.blend_upper_air_models(100000, wm.EXTENT)[2]
+        finally:
+            wm.UA_WANT_FIELDS = None
         if gx is None or h500 is None or h1000 is None:
             return False
         thk = gaussian_filter((np.asarray(h500) - np.asarray(h1000)) / 10.0, 1.5)
