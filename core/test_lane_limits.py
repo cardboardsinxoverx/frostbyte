@@ -290,6 +290,9 @@ def test_a_capped_caller_keeps_its_jobs_inside_the_cap(monkeypatch):
     monkeypatch.setattr(fb_limits, "enclosing_memory_max",
                         lambda *a, **k: 8 * 2 ** 30, raising=False)
     monkeypatch.setattr(fb_limits, "_total_ram_gb", lambda: 46.0)
+    # the scope's cap also follows free memory (06e7baf); on a 7 GB CI runner
+    # it floored at 3 GB, under the 8 GB cap, and the job was wrapped
+    monkeypatch.setattr(fb_limits, "_avail_ram_gb", lambda: 30.0, raising=False)
     assert fb_limits.wrap_command(["python3", "x.py"]) == ["python3", "x.py"]
 
 

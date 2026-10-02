@@ -317,14 +317,16 @@ def test_a_playing_loop_decodes_its_next_frames_ahead(tmp_path):
     v._pix.clear()
     v._playing = True
     v._show(0)
-    assert set(k[0] for k in v._decode._jobs) == {paths[1], paths[2]}
+    ahead = G._NexradDecode.AHEAD
+    assert set(k[0] for k in v._decode._jobs) == {paths[i] for i in range(1, 1 + ahead)}
     job = v._decode._jobs[(paths[1], None)]
     job.result(timeout=5)
     v._pix.clear()
     v._show(1)
     assert (paths[1], None) not in v._decode._jobs, "the decoded one unused"
     assert v._pix[paths[1]].width() == 64
-    assert set(k[0] for k in v._decode._jobs) == {paths[2], paths[3]}
+    assert set(k[0] for k in v._decode._jobs) == \
+        {paths[(1 + i) % 4] for i in range(1, 1 + ahead)}, "the loop wraps"
     v._playing = False
     v.hide()
     v._decode.clear()

@@ -855,8 +855,10 @@ def test_a_failed_cycle_listing_is_said_in_the_run_panel(page, tmp_path):
 
 
 def test_the_run_panel_is_cods_per_date_table(page, tmp_path):
-    """One header row per date, the cycles as cells newest-RIGHTMOST, the
-    pinned one selected and the newest marked; 'Latest' stands alone above."""
+    """One date heading per date, the cycles as cells newest-RIGHTMOST in a
+    row that wraps (an hourly model's day is three nav columns wide; c2ac3c7),
+    the pinned one selected and the newest marked; 'Latest' stands alone
+    above."""
     runs = {"items": [{"label": "Latest", "stamp": ""},
                       {"label": "12Z Wed 16 Sep", "stamp": "2026091612"},
                       {"label": "06Z Wed 16 Sep", "stamp": "2026091606"},
@@ -865,8 +867,10 @@ def test_the_run_panel_is_cods_per_date_table(page, tmp_path):
     st = _state(runs=runs, run_stamp="2026091606")
     got = _run(page, """
       W.FB_SET(NEXT);
-      const t = E('runtable');
-      const rows = t.children.map(tr => tr.children.map(td => td.textContent));
+      const p = E('runPanel');
+      const rows = p.children.filter(d => /\\b(rundate|runcells)\\b/.test(d.className))
+                             .map(d => /\\brundate\\b/.test(d.className) ? [d.textContent]
+                                                                       : d.children.map(c => c.textContent));
       events();
       E('run-2026091612').dispatch('click', {});
       console.log(JSON.stringify({rows, latest: !!E('run-Latest'),
@@ -874,8 +878,8 @@ def test_the_run_panel_is_cods_per_date_table(page, tmp_path):
                                   selected: E('run-2026091606').classList.contains('selected'),
                                   pill: r.el('currun').textContent, ev: events()}));
     """, tmp_path, next_state=st)
-    assert got["rows"] == [["09/16/26"], ["06Z", "12Z"], ["09/15/26"], ["", "18Z"]], \
-        "dates newest first, cycles newest rightmost, short rows padded on the left"
+    assert got["rows"] == [["09/16/26"], ["06Z", "12Z"], ["09/15/26"], ["18Z"]], \
+        "dates newest first, cycles newest rightmost, a short day is its own row"
     assert got["latest"] and got["newest"] and got["selected"]
     assert got["pill"] == "06Z Wed 16 Sep 50%", "the pill names the pinned cycle and how much of it is built"
     assert got["ev"] == [{"kind": "run", "value": "12Z Wed 16 Sep"}]

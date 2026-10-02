@@ -151,8 +151,10 @@ def test_values_round_trip_onto_their_own_widgets():
 
 def _positional(win, tab):
     """The pre-key format: one flat [kind, value] list per tab, by position."""
-    return [list(ent) for ent in
-            (win._capture_ui_state()[tab][k] for _, k in win._ui_state_slots(tab))]
+    cap = win._capture_ui_state()[tab]
+    # a widget whose state is saved elsewhere (the NEXRAD Smooth switch) is a
+    # slot the capture leaves out, as the old format left it out
+    return [list(cap[k]) for _, k in win._ui_state_slots(tab) if k in cap]
 
 
 def test_old_positional_snapshot_is_dropped_for_a_tab_with_sub_tabs():
