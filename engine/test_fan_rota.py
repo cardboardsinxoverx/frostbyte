@@ -1742,3 +1742,19 @@ def test_the_lane_hears_the_hours_the_cycle_had_not_posted(card):
     card._fan_read(_P("ANIM_RUN 2026100112\nANIM_HOURS 13,14,15\nANIM_PENDING 16,17\n"))
     assert card._fan_tried == [13, 14, 15]
     assert card._fan_pending == [16, 17]
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-02 — a Southeast fan's card read "CONUS F000–F060"
+# ---------------------------------------------------------------------------
+def test_a_sector_pick_names_the_sector_in_the_fan_label(card):
+    """The label is where the fan IS: the sector picked under CONUS, else
+    the region. The argv already carried --sector se; only the words lied."""
+    card.fcst_sector.setCurrentText("Southeast")
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert "--sector" in spec["command"]
+    assert " — Southeast F" in spec["label"], spec["label"]
+    card.fcst_sector.setCurrentText("CONUS")
+    spec, _why = card._fcst_anim_spec()
+    assert " — CONUS F" in spec["label"], spec["label"]

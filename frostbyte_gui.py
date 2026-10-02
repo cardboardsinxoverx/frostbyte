@@ -35050,6 +35050,14 @@ class WeatherLauncherApp(QMainWindow):
                                 min(LOOP_FPS_MAX, int(float(fps))))))
         except (TypeError, ValueError):
             fps = self._read_fps(self.fcst_fps, 8)
+        # The label names WHERE the fan is: the sector when one is picked
+        # under CONUS (a Southeast fan read "CONUS F000-F060", 2026-10-02),
+        # the region otherwise.
+        where = region
+        if region == "CONUS" and hasattr(self, "fcst_sector"):
+            sector = self.fcst_sector.currentText()
+            if sector and sector != "CONUS":
+                where = sector
         return {"command": [sys.executable, script] + args
                            + ["--animate", "--fps", fps],
                 "key": fan_key([sys.executable, script] + args),
@@ -35059,7 +35067,7 @@ class WeatherLauncherApp(QMainWindow):
                 "lead": lead,
                 "fps": fps,
                 "unit": "min" if by_min else "h",
-                "label": f"{self.fcst_map_type.currentText()} — {region} "
+                "label": f"{self.fcst_map_type.currentText()} — {where} "
                          + (f"+{a // 60}:{a % 60:02d}–+{b // 60}:{b % 60:02d}"
                             if by_min else f"F{a:03d}–F{b:03d}")}, None
 
