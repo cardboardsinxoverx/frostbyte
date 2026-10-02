@@ -259,16 +259,24 @@ def test_frame_zeros_nomads_requests_are_replayed_for_the_next_piece(monkeypatch
                              '_time_re': r'^0-6 hour acc fcst$'}, 6, None)
     fm._note_nomads_request({'var_TMP': 'on', 'lev_2_m_above_ground': 'on'}, 6, box)  # twice: once
     nm = fm._nomads_replayable()
-    assert [d for d, _p, _b in nm] == [0, -6, 0]
+    assert [d for d, _p, _b in nm] == [0, -6, 0, 0]
     assert not any('0-6 hour' in str(p.get('_time_re')) for _d, p, _b in nm), \
-        "an hour's own window was replayed for other hours"
+        "an hour's own window was replayed as that hour's"
+    assert nm[3][1]['_time_rel'] == ['^', (-6, 0, 'hour'), ' fcst$'], \
+        "the window went relative to its hour"
 
     got = []
     monkeypatch.setattr(fm, '_nomads_grib_blob',
-                        lambda params, fhr, box=None: got.append((fhr, params.get('var_TMP', params.get('var_APCP')), box)))
+                        lambda params, fhr, box=None: got.append(
+                            (fhr, params.get('var_TMP', params.get('var_APCP')), box,
+                             params.get('_time_re'), '_time_rel' in params)))
     fm._prefetch_child([7, 8], [], [], [], 6, nm)
-    assert got == [(7, 'on', box), (1, 'on', None), (7, 'on', None),
-                   (8, 'on', box), (2, 'on', None), (8, 'on', None)]
+    assert [g[:3] for g in got] == [
+        (7, 'on', box), (1, 'on', None), (7, 'on', None), (7, 'on', None),
+        (8, 'on', box), (2, 'on', None), (8, 'on', None), (8, 'on', None)]
+    assert got[3][3] == '^1-7 hour acc fcst$' and got[7][3] == '^2-8 hour acc fcst$', \
+        "the window was spelled for each hour"
+    assert not any(g[4] for g in got), "the template never reaches a fetcher"
 
 
 def test_a_nomads_model_with_requests_recorded_gets_a_prefetch_child(monkeypatch):
@@ -354,3 +362,56 @@ def test_a_whole_cycle_is_taken_whole(monkeypatch):
     monkeypatch.setenv('FB_FRAMES_LIVE', '1')
     fm._nomads_resolve_run(36, first_fhr=13)
     assert fm.RUN_DT.hour == 12 and fm.POSTED_TO is None
+
+
+def test_a_window_is_spelled_for_the_hour_it_is_asked_at():
+    rel = fm._time_re_relative(r'^6-12 hour acc fcst$', 12)
+    assert rel == ['^', (-6, 0, 'hour'), ' fcst$']
+    assert fm._time_re_at(rel, 30) == '^24-30 hour acc fcst$'
+    # the HREF's day alternative only where both ends fall on whole days
+    rel = fm._time_re_relative(fm._href_window_re(24, 24), 24)
+    assert fm._time_re_at(rel, 48) == '^(24-48 hour acc|1-2 day acc)'
+    assert fm._time_re_at(rel, 36) == '^(12-36 hour acc|(?!))'
+    import re
+    assert re.search(fm._time_re_at(rel, 36), '12-36 hour acc fcst')
+    assert not re.search(fm._time_re_at(rel, 36), '0-1 day acc fcst')
+    # the run total names no hour and is left alone
+    assert fm._time_re_relative(r'^0-\d+ (hour|day) acc', 12) is None
+    assert fm._time_re_relative(None, 12) is None
+
+
+def test_a_recorded_window_is_batched_under_the_fetchers_own_key(monkeypatch):
+    monkeypatch.setattr(fm, 'MODEL', 'rrfs')
+    monkeypatch.setattr(fm, 'MODEL_DOMAIN', None)
+    monkeypatch.setattr(fm, 'GFS_HOURLY_ON', False)
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, 'FHR', 6)
+    monkeypatch.setattr(fm, '_IDX_BATCHED', set())
+    fm._NOMADS_REQS.clear()
+    A = {'var_PRMSL': 'on', 'lev_mean_sea_level': 'on', '_t': 'win-a'}
+    W = {'var_APCP': 'on', 'lev_surface': 'on', '_time_re': r'^5-6 hour acc fcst$', '_t': 'win-w'}
+    plans = {'win-a': [('u', 100, 200)], 'win-w': [('u', 5_000_300, 5_000_400)]}
+    seen_plans = []
+
+    def plan(p, fhr):
+        seen_plans.append(p.get('_time_re'))
+        return list(plans[p['_t']])
+    monkeypatch.setattr(fm, '_idx_plan', plan)
+    pulls = []
+
+    def pull(jobs):
+        pulls.append(list(jobs))
+        return [b'GRIB' + b'x' * (end - off - 4) for _u, off, end in jobs]
+    monkeypatch.setattr(fm, '_idx_pull_spans', pull)
+    fm._note_nomads_request(A, 6, None)
+    fm._note_nomads_request(W, 6, None)
+    assert fm._NOMADS_REQS[1][1]['_time_rel'] == ['^', (-1, 0, 'hour'), ' fcst$']
+    # the worker drawing F009 asks for the same window at ITS hour
+    fm.FHR = 9
+    assert fm._nomads_grib_blob(A, 9) == b'GRIB' + b'x' * 96
+    assert pulls == [[('u', 100, 200), ('u', 5_000_300, 5_000_400)]]
+    assert '^8-9 hour acc fcst$' in seen_plans, "the window was spelled for F009"
+    W9 = dict(W, _time_re=r'^8-9 hour acc fcst$')
+    assert fm._nomads_grib_blob(W9, 9) == b'GRIB' + b'x' * 96
+    assert len(pulls) == 1, "the F009 window was filed under the fetcher's key"
+    fm._NOMADS_REQS.clear()

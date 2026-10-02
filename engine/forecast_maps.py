@@ -2390,12 +2390,78 @@ def _split_byteranges(body, boundary):
 _NOMADS_REQS = []
 
 
+_WIN_RE = re.compile(r'(\d+)-(\d+) (hour|day) acc')
+
+
+def _time_re_relative(time_re, fhr):
+    """A window regex spelled in hours ('^6-12 hour acc fcst$' asked at
+    F012, '^(0-24 hour acc|0-1 day acc)' at F024) -> the same window as a
+    template relative to `fhr`: a list of literal pieces and (from, to,
+    unit) offsets in hours. None when nothing in it names an hour (the
+    run-total pattern '0-\\d+ ... acc' goes as it is)."""
+    s = str(time_re or '')
+    if not _WIN_RE.search(s):
+        return None
+    out, pos = [], 0
+    for m in _WIN_RE.finditer(s):
+        if m.start() > pos:
+            out.append(s[pos:m.start()])
+        a, b, unit = int(m.group(1)), int(m.group(2)), m.group(3)
+        if unit == 'day':
+            a, b = a * 24, b * 24
+        out.append((a - int(fhr), b - int(fhr), unit))
+        pos = m.end()
+    if pos < len(s):
+        out.append(s[pos:])
+    return out
+
+
+def _time_re_at(rel, fhr):
+    """The template back as the window regex for hour `fhr`. A 'day'
+    alternative that does not fall on whole days at this hour is spelled
+    as a pattern that matches nothing, so the alternation still parses."""
+    out = []
+    for piece in rel:
+        if isinstance(piece, str):
+            out.append(piece)
+            continue
+        da, db, unit = piece
+        a, b = int(fhr) + da, int(fhr) + db
+        if unit == 'day':
+            out.append(f'{a // 24}-{b // 24} day acc'
+                       if a % 24 == 0 and b % 24 == 0 else '(?!)')
+        else:
+            out.append(f'{a}-{b} hour acc')
+    return ''.join(out)
+
+
+def _record_params_at(params, fhr):
+    """A recorded request's params as the fetcher will spell them at hour
+    `fhr`: a window kept relative ('_time_rel') is spelled for this hour,
+    so the batch files it under the key the fetcher then asks for."""
+    rel = params.get('_time_rel')
+    if rel is None:
+        return params
+    out = {k: v for k, v in params.items() if k != '_time_rel'}
+    out['_time_re'] = _time_re_at(rel, fhr)
+    return out
+
+
 def _note_nomads_request(extra_params, fhr, box):
     try:
         d = int(fhr) - int(FHR)
     except (TypeError, ValueError):
         return
-    rec = (d, dict(extra_params), dict(box) if box else None, _model_tag())
+    params = dict(extra_params)
+    # A window spelled for THIS hour ('4-5 hour acc fcst') is kept relative
+    # to it, so the next piece's prefetch and the frame batch can ask for
+    # the same window at their own hours (before 2026-10-02 it was skipped,
+    # and every rain window went down alone).
+    rel = _time_re_relative(params.get('_time_re'), fhr)
+    if rel is not None:
+        params['_time_rel'] = rel
+        del params['_time_re']
+    rec = (d, params, dict(box) if box else None, _model_tag())
     if rec not in _NOMADS_REQS:
         _NOMADS_REQS.append(rec)
 
@@ -2403,9 +2469,10 @@ def _note_nomads_request(extra_params, fhr, box):
 def _nomads_replayable(tag=None):
     """The recorded requests the prefetch child may ask for another hour,
     as (d, params, box): those made as model `tag` (every model's when
-    None). A `_time_re` that spells ONE hour's window ('6-12 hour acc
-    fcst') is that hour's alone and is skipped; the run-total pattern
-    ('0-\\d+ ... acc') names no hour and goes."""
+    None). A window is recorded RELATIVE to its hour ('_time_rel', see
+    _note_nomads_request) and goes; a `_time_re` that still spells one
+    hour's window outright is that hour's alone and is skipped; the
+    run-total pattern ('0-\\d+ ... acc') names no hour and goes."""
     out = []
     for d, params, box, rtag in _NOMADS_REQS:
         if tag is not None and rtag != tag:
@@ -2462,6 +2529,7 @@ def _nomads_idx_batch(fhr):
             continue
         if re.search(r'\d+-\d+', str(params.get('_time_re') or '')):
             continue
+        params = _record_params_at(params, fhr)
         ck = _idx_key(params, fhr)
         if not ck:
             continue
@@ -3606,7 +3674,7 @@ def _nomads_replay_hour(plan, h):
         if fh < 0:
             continue
         try:
-            _nomads_grib_blob(params, fh, box=box)
+            _nomads_grib_blob(_record_params_at(params, fh), fh, box=box)
         except Exception:                                     # noqa: BLE001
             pass
 
