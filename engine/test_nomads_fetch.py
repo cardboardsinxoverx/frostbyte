@@ -415,3 +415,25 @@ def test_a_recorded_window_is_batched_under_the_fetchers_own_key(monkeypatch):
     assert fm._nomads_grib_blob(W9, 9) == b'GRIB' + b'x' * 96
     assert len(pulls) == 1, "the F009 window was filed under the fetcher's key"
     fm._NOMADS_REQS.clear()
+
+
+def test_the_prefetch_child_is_every_animated_runs_not_only_the_rotas(monkeypatch):
+    """The frame hook that starts the next piece's data was installed only
+    under FB_FRAMES_LIVE, so a hand run with FB_FAN_NEXT set never
+    prefetched. The hook is always on; only the move-and-announce is the
+    rota's. And the app's own process is never forked."""
+    import inspect
+    src = inspect.getsource(fm.main)
+    assert "on_frame=_live_frame)" in src
+    assert "on_frame=_live_frame if live else None" not in src
+    monkeypatch.setattr(fm, 'MODEL', 'nam3k')
+    monkeypatch.setattr(fm, 'RUN_DT', RUN)
+    monkeypatch.setattr(fm, 'FHR', 1)
+    monkeypatch.setattr(fm, '_PREFETCH_PID', None)
+    monkeypatch.setattr(fm, '_preflight_hours', lambda hours, command: list(hours))
+    monkeypatch.setattr(fm.os, 'fork', lambda: (_ for _ in ()).throw(AssertionError("forked the app")))
+    fm._NOMADS_REQS.clear()
+    fm._note_nomads_request({'var_TMP': 'on'}, 1, None)
+    monkeypatch.setenv('FROSTBYTE_APP_PID', str(fm.os.getpid()))
+    assert fm._start_next_piece_prefetch('13-24/1', 'mslp', 1) is None
+    fm._NOMADS_REQS.clear()

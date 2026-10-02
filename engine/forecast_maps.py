@@ -3620,6 +3620,8 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
     global _PREFETCH_PID
     if not next_spec or not hasattr(os, 'fork') or _PREFETCH_PID:
         return None
+    if os.environ.get('FROSTBYTE_APP_PID') == str(os.getpid()):
+        return None       # never fork the app itself (an in-process render)
     try:
         hours2 = _preflight_hours(
             _parse_fhr_spec(next_spec, MODELS[MODEL]['max_fhr']), command)
@@ -12784,10 +12786,16 @@ def main(argv=None):
     run_tag = f"{RUN_DT:%Y%m%d%H}" if (animate and RUN_DT is not None) else None
 
     def _live_frame(idx, h, names):
-        dst = _live_frame_move(frames_dir, idx, h, _out_for(idx), names,
-                               run=run_tag)
-        if dst:
-            live_moved[idx] = dst
+        # The move-and-announce is the rota's (live frames); the prefetch
+        # below is every animated run's, a hand run from a terminal or the
+        # page's Generate included (until 2026-10-02 the hook itself was
+        # only installed under FB_FRAMES_LIVE, so only a rota lane ever
+        # started the next piece's data).
+        if live:
+            dst = _live_frame_move(frames_dir, idx, h, _out_for(idx), names,
+                                   run=run_tag)
+            if dst:
+                live_moved[idx] = dst
         if idx == 0 and names:
             # Frame 0 has just shown what this product reads, and the pool
             # is about to take over the rendering: the moment to start on
@@ -12816,7 +12824,7 @@ def main(argv=None):
                   flush=True)
 
     made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label,
-                           on_frame=_live_frame if live else None)
+                           on_frame=_live_frame)
 
     if animate:
         # Assemble in HOUR order, never completion order. MOVE, not copy:

@@ -84,7 +84,7 @@ def test_end_of_run_move_takes_the_sidecar(tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(wm, name, getattr(wm, name))
     wm.OUTPUT_DIR = str(out)
 
-    def resolve(command=None, need_fhr=0):
+    def resolve(command=None, need_fhr=0, first_fhr=None):   # the engine's own signature since c8d27f6
         fm.RUN_DT = datetime(2026, 9, 16, 18, tzinfo=timezone.utc)
 
     def product():
