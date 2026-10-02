@@ -1758,3 +1758,33 @@ def test_a_sector_pick_names_the_sector_in_the_fan_label(card):
     card.fcst_sector.setCurrentText("CONUS")
     spec, _why = card._fcst_anim_spec()
     assert " — CONUS F" in spec["label"], spec["label"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-02 — Generate names the window after its own, as the rota does
+# ---------------------------------------------------------------------------
+def test_generate_hands_the_engine_the_window_after_its_own(card, monkeypatch):
+    """A hand Generate carried no FB_FAN_NEXT, so the engine's parent idled
+    while its pool rendered. It names the same span again past its end,
+    cut at the card's horizon, and nothing when there is no room."""
+    spawned = []
+    monkeypatch.setattr(card, "_spawn_job",
+                        lambda cmd, **kw: spawned.append(kw.get("extra_env")))
+    monkeypatch.setattr(card, "_fan_lookup", lambda key: None)
+    card.fcst_rng.set_range(0, 84)
+    card.fcst_rng.set_handles(0, 24)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    step = spec["step"]
+    card._fan_generate(spec)
+    assert spawned[-1] == {"FB_FAN_NEXT": f"{24 + step}-{48 + step}/{step}"}
+    # one hour of room left: still a range (the engine clamps it)...
+    card.fcst_rng.set_handles(48, 78)
+    spec, _why = card._fcst_anim_spec()
+    card._fan_generate(spec)
+    assert spawned[-1] == {"FB_FAN_NEXT": f"{78 + step}-{78 + 2 * step}/{step}"}
+    # ...and none when the window already reaches it
+    card.fcst_rng.set_handles(60, 84)
+    spec, _why = card._fcst_anim_spec()
+    card._fan_generate(spec)
+    assert spawned[-1] is None

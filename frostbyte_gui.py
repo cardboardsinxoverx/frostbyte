@@ -3383,6 +3383,31 @@ def _fan_rewrite_fhr(command, a, b, step):
     return cmd
 
 
+def _fan_next_window(host, spec):
+    """The --fhr of the window a reader would ask for after `spec`'s:
+    (module-level: a stand-in host that borrows _fan_generate has it)
+    the same span again, starting one step past its end, cut at the
+    card's horizon -- or None when there is no room for another step."""
+    try:
+        hours = [int(h) for h in (spec.get("hours") or [])]
+        step = max(1, int(spec.get("step") or 1))
+        rng = getattr(host, "fcst_rng", None)
+        top = int(getattr(rng, "_hi", 0) or 0)
+        if spec.get("unit") == "min":
+            top = SUBH_LAST_H * 60
+    except (TypeError, ValueError):
+        return None
+    if not hours or top <= hours[-1]:
+        return None
+    a2 = hours[-1] + step
+    b2 = min(a2 + (hours[-1] - hours[0]), top)
+    if b2 <= a2:
+        # --animate needs a RANGE, not an hour; the engine clamps --fhr to
+        # the model's own horizon, as it does for the rota's last piece
+        b2 = a2 + step
+    return f"{a2}-{b2}/{step}"
+
+
 def _fan_leading_run(missing, built, n):
     """The first of `missing` (hours, in order), up to `n` of them, that make
     ONE piece: no BUILT hour lies between any two. A piece is a single --fhr
@@ -22042,7 +22067,7 @@ class WeatherLauncherApp(QMainWindow):
             self._remove_job_card(victim)
 
     def _spawn_job(self, command, output_image_name=None, want_anim=False,
-                   interactive=None, tag=None):
+                   interactive=None, tag=None, extra_env=None):
         """Create a fresh Job card and run `command` against ITS widgets. When
         Interactive mode is on (and this isn't an animation), route to the
         in-process live-figure renderer; otherwise run the static subprocess.
@@ -22064,11 +22089,11 @@ class WeatherLauncherApp(QMainWindow):
             return None
         card = self._make_job_card(self._job_title(command), closable=True)
         self._dispatch_to_card(card, command, output_image_name, want_anim,
-                               interactive, tag)
+                               interactive, tag, extra_env=extra_env)
         return card
 
     def _dispatch_to_card(self, card, command, output_image_name=None, want_anim=False,
-                          interactive=None, tag=None):
+                          interactive=None, tag=None, extra_env=None):
         """Route an already-created card to the interactive or static renderer.
         Split out of _spawn_job so a pre-flight step can create the card, report its
         own progress on it, and then hand the real run to the SAME card.
@@ -22099,7 +22124,8 @@ class WeatherLauncherApp(QMainWindow):
         if interactive and not want_anim:
             self._run_interactive(card, command, output_image_name, want_anim)
         else:
-            self._attach_runner(card, command, output_image_name, want_anim, tag)
+            self._attach_runner(card, command, output_image_name, want_anim, tag,
+                                extra_env=extra_env)
 
     def _preflight_then_spaghetti(self, storm_id, command):
         """Fast pre-flight before the ~60s spaghetti run: is ANYTHING posted for this
@@ -22188,12 +22214,15 @@ class WeatherLauncherApp(QMainWindow):
             QMessageBox.StandardButton.No)
         return resp == QMessageBox.StandardButton.Yes
 
-    def _attach_runner(self, card, command, output_image_name, want_anim, tag=None):
-        """Wire a static-render ScriptRunner (subprocess) to an existing card."""
-        look_env = self._saved_look_env(command)
+    def _attach_runner(self, card, command, output_image_name, want_anim, tag=None,
+                       extra_env=None):
+        """Wire a static-render ScriptRunner (subprocess) to an existing card.
+        `extra_env` rides into the child beside the saved look's switch."""
+        look_env = dict(self._saved_look_env(command) or {})
+        look_env.update(extra_env or {})
         runner = ScriptRunner(command, output_image_name, want_anim=want_anim,
                               out_root=self._job_out_root(),
-                              extra_env=look_env)
+                              extra_env=look_env or None)
         # A loop is filed in the fan index only when it drew the look the
         # index holds, and since 2026-09-19 no loop a person runs does. The
         # page's fans are the PANE look (fb_pane, FB_PANE=1 in _fan_build):
@@ -35192,7 +35221,14 @@ class WeatherLauncherApp(QMainWindow):
                         for h in (spec.get("hours") or [])):
             self._fan_serve(warm, spec)
             return
-        self._spawn_job(spec["command"], want_anim=True)
+        # ...and THE WINDOW AFTER THIS ONE, named the way the rota names a
+        # piece's successor (FB_FAN_NEXT): the engine's parent fetches it
+        # into the on-disk caches while its pool renders, so dragging the
+        # window out next opens on data instead of on the wire.
+        nxt = _fan_next_window(self, spec)
+        self._spawn_job(spec["command"], want_anim=True,
+                        extra_env={"FB_FAN_NEXT": nxt} if nxt else None)
+
 
     def run_fan_loop(self, lo=None, hi=None, step=None, fps=None, look=None):
         """GENERATE THE LOOP + MP4, for the frames the reader picked.
