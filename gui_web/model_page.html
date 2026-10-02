@@ -868,8 +868,9 @@ function syncHourUI() {
   var gh = $("genhour");
   if (gh && S.mode === "Forecast") genHourLabel(gh, lab);
 }
-/* Generate names the hour it makes. With an hour on screen that is the
-   hour. With none (nothing of this fan built yet) the host makes whatever
+/* Generate names the hour it makes (a host that shows it: see buildHours).
+   With an hour on screen that is the hour. With none (nothing of this fan
+   built yet) the host makes whatever
    the Products card's hidden F-hr box holds — F024 by default, or a list
    typed there weeks ago — so the button says THAT, and with nothing usable
    there it does not offer to make anything. */
@@ -1402,6 +1403,7 @@ function buildGrid() {
     /* The analysis rota makes this chart on its own and it lands HERE; the
        button renders it again now. While a chart is up and its replacement
        is rendering, the sentence under the button says so. */
+    $("genhour").style.display = "";
     $("genhour").textContent = S.building ? "↻ Rendering…" : "↻ Render again";
     $("genhour").title = "Render this analysis again now — it lands here, on this page. 💾 files the chart on screen in the output folder.";
     $("genhour").disabled = !!S.building;
@@ -1409,6 +1411,13 @@ function buildGrid() {
     return;
   }
   host.style.display = ""; fc.style.display = ""; gl.style.display = "";
+  /* The Forecast still button is OFF unless the host names it. On Charts
+     it made the hour on screen as a file -- which is what 💾 Save this hour
+     does, from the frame being looked at, pinned to its cycle -- so the
+     page offered the same thing twice (2026-10-02). A host that makes a
+     DIFFERENT thing from the frame (Tropical Models: the broadcast plate
+     off a light frame) says so in labels.genhour and keeps the button. */
+  $("genhour").style.display = (S.labels || {}).genhour ? "" : "none";
   var table = mk("table", "hourtable");
   var tr = mk("tr");
   var head = mk("td", "hourhead", "head", gridHeader());
@@ -1529,7 +1538,7 @@ function buildLoopMaker() {
   var fr = loopFrames(loopPick), secs = fr.length / Math.max(1, Number(loopPick.fps) || 1);
   var gaps = fr.filter(isSkip).length;
   $("loopHint").textContent = fr.length < 2
-      ? "Pick at least two frames — a loop of one is a chart, and Generate this hour makes that."
+      ? "Pick at least two frames — a loop of one is a chart, and 💾 Save this hour keeps that."
       : fr.length + " frames · " + frameLabel(fr[0]) + " to " + frameLabel(fr[fr.length - 1])
         + " · every " + cadence(fanStep() * loopPick.mult) + " · "
         + (Math.round(secs * 10) / 10) + " s at " + loopPick.fps + " fps"

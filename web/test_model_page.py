@@ -330,26 +330,59 @@ def test_the_rate_ladder_is_cods_minus_the_two_rungs_nobody_can_see(page, tmp_pa
     assert got["on"], "the settings panel does not show the rate in force"
 
 
+def test_charts_forecast_has_no_generate_button_save_is_the_file(page, tmp_path):
+    """'Generate F025 as a file' stood under the hour grid beside 💾 Save this
+    hour, and both made the hour on screen as a file -- Save from the very
+    frame being looked at, pinned to its cycle. On Charts the button is gone
+    (2026-10-02); the Analysis side keeps its one button (↻ Render again) and
+    a host that names a different thing to make keeps the still button."""
+    ana = _state(key="Analysis:United States:Surface Analysis (MSLP)", mode="Analysis",
+                 product="Surface Analysis (MSLP)", hours=[], built={}, skip=[])
+    named = dict(_state(), labels={"genhour": "The broadcast version of this hour."})
+    got = _run(page, """
+      W.FB_SET(NEXT); flush(); r.settle();
+      const charts = r.el('genhour').style.display;
+      const save = r.el('saveToggle').style.display;
+      W.FB_SET(NEXT.ana);
+      const ana = {shown: r.el('genhour').style.display, text: r.el('genhour').textContent};
+      W.FB_SET(NEXT.named);
+      const named = {shown: r.el('genhour').style.display, text: r.el('genhour').textContent};
+      W.FB_SET(NEXT);
+      const back = r.el('genhour').style.display;
+      console.log(JSON.stringify({charts, save, ana, named, back}));
+    """, tmp_path, next_state=dict(_state(), ana=ana, named=named))
+    assert got["charts"] == "none", "Charts › Forecast still offers Generate beside Save"
+    assert got["save"] != "none", "Save this hour is the way to a file; it must stay"
+    assert got["ana"] == {"shown": "", "text": "↻ Render again"}
+    assert got["named"] == {"shown": "", "text": "Generate F000 as a file"}
+    assert got["back"] == "none", "coming back from a host that names it left the button up"
+
+
 def test_generate_with_no_hour_on_screen_names_the_hour_it_makes(page, tmp_path):
     """With nothing of the fan built there is no hour on screen, and 'Generate
     this hour' made whatever the Products card's hidden F-hr box held — F024
     by default, or a list typed there weeks ago — with nothing on the page
-    saying so. The button names it, and offers nothing when the box is empty."""
-    none = dict(built={}, output={"mode": "fan", "fhr": "24"})
+    saying so. The button names it, and offers nothing when the box is empty.
+    (A host that shows the button -- labels.genhour -- is the one this is
+    about; Charts does not.)"""
+    lab = {"genhour": "On demand: a file on the Preview tab."}
+    none = dict(built={}, output={"mode": "fan", "fhr": "24"}, labels=lab)
     got = _run(page, """
       const g = () => ({text: r.el('genhour').textContent, off: !!r.el('genhour').disabled});
       W.FB_SET(Object.assign({}, NEXT, NEXT.none)); events();
       const one = g();
+      const shown = r.el('genhour').style.display;
       r.el('genhour').dispatch('click', {});
       const ev = events();
       W.FB_SET(Object.assign({}, NEXT, NEXT.none, {output: {mode: 'fan', fhr: '0, 24,48'}}));
       const many = g();
       W.FB_SET(Object.assign({}, NEXT, NEXT.none, {output: {mode: 'fan', fhr: ''}}));
       const empty = g();
-      W.FB_SET(Object.assign({}, NEXT, {output: {mode: 'fan', fhr: ''}}));
+      W.FB_SET(Object.assign({}, NEXT, {labels: NEXT.none.labels, output: {mode: 'fan', fhr: ''}}));
       const built = g();
-      console.log(JSON.stringify({one, ev, many, empty, built, hour: S().hour}));
+      console.log(JSON.stringify({one, shown, ev, many, empty, built, hour: S().hour}));
     """, tmp_path, next_state=dict(_state(), none=none))
+    assert got["shown"] == "", "a host that names the button must see it"
     assert got["one"] == {"text": "Generate F024 as a file", "off": False}
     assert got["ev"] == [{"kind": "generate", "what": "still", "hour": None}]
     assert got["many"] == {"text": "Generate 3 hours as files", "off": False}
