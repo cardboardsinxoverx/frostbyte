@@ -15871,7 +15871,7 @@ def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
                    cold_color='#00BFFF', warm_color='#FF4500',
                    casing_color='black', linewidth=0.8, casing_lw=1.8,
                    fontsize=CONTOUR_LABEL_FS,
-                   label_stroke_lw=CONTOUR_LABEL_STROKE):
+                   label_stroke_lw=CONTOUR_LABEL_STROKE, label_color=None):
     """alpha fades the LINES only (labels stay full-strength); the RH charts
     use it (with a 4 °C interval) to demote their isotherms to a background
     layer under the isohumes. Colors and the casing are per-chart overridable
@@ -15894,9 +15894,13 @@ def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
     on the theory that bold-in-a-halo shouted over the fill they annotate; in
     practice they were the hardest type on the chart to read (Evan,
     2026-09-30), and 6 pt had already tested too small -- a number you have to
-    lean in for is worse than no number. Each number still wears its own
-    tier's colour, so the cold (cyan) / warm (orange-red) split across freezing
-    reads exactly as before."""
+    lean in for is worse than no number. Each number wears its own tier's
+    colour, so the cold (cyan) / warm (orange-red) split across freezing reads
+    exactly as before -- unless label_color names ONE colour for every
+    number, which is the water-vapor vorticity chart's case: its lines run
+    gold over the imagery and its numbers the house cyan (Evan, 2026-10-02:
+    "change the temp text to frostbyte cyan blue"). The casing is untouched
+    either way."""
     levels_cold = np.arange(-90, 1, levels_interval)
     levels_warm = np.arange(levels_interval, 60, levels_interval)
 
@@ -15906,7 +15910,7 @@ def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
     cs_cold.set_path_effects([pe.Stroke(linewidth=casing_lw, foreground=casing_color), pe.Normal()])
 
     clabels_cold = ax.clabel(cs_cold, fmt='%d°C', inline=True, inline_spacing=2,
-                             fontsize=fontsize, colors=cold_color)
+                             fontsize=fontsize, colors=label_color or cold_color)
     for label in clabels_cold:
         label.set_alpha(1.0)
         label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
@@ -15919,7 +15923,7 @@ def draw_isotherms(ax, grid_x, grid_y, temp_c, levels_interval=2, alpha=1.0,
     cs_warm.set_path_effects([pe.Stroke(linewidth=casing_lw, foreground=casing_color), pe.Normal()])
 
     clabels_warm = ax.clabel(cs_warm, fmt='%d°C', inline=True, inline_spacing=2,
-                             fontsize=fontsize, colors=warm_color)
+                             fontsize=fontsize, colors=label_color or warm_color)
     for label in clabels_warm:
         label.set_alpha(1.0)
         label.set_path_effects([pe.withStroke(linewidth=label_stroke_lw,
@@ -24182,6 +24186,12 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 # matters; the (all-cold at 500 hPa) cyan tier sank into the
                 # blue. Gold contrasts against BOTH lobes; black casing.
                 _iso = dict(cold_color='#FFD700', warm_color='#FFD700')
+                if wv_background:
+                    # Over water-vapor imagery there is no blue lobe to sink
+                    # into, and the NUMBERS take the house cyan -- the data
+                    # bar's own type -- in their black casing, the gold line
+                    # under them unchanged (Evan, 2026-10-02).
+                    _iso['label_color'] = BANNER_ACCENT
             draw_isotherms(ax, grid_x, grid_y, temp_c, **_iso)
             layer_keys.append(tier_key(
                 f"Isotherms ({_iso.get('levels_interval', 2)} \u00b0C)",

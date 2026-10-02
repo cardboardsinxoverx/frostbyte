@@ -168,7 +168,10 @@ CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-29",
                "wind500": "2026-09-21", "wind700": "2026-09-21",
                "wind850": "2026-09-21", "wind925": "2026-09-21",
                "scp": "2026-09-24", "scplm": "2026-09-24",
-               "sigtor": "2026-09-24", "sigtorf": "2026-09-24"}
+               "sigtor": "2026-09-24", "sigtorf": "2026-09-24",
+               # the WV vorticity charts' isotherm numbers went house cyan
+               "500wv": "2026-10-02w", "500wvup": "2026-10-02w",
+               "500wvlo": "2026-10-02w"}
 
 # forecast_maps' precip and snow AMOUNT charts, 2026-09-30p: each prints its
 # own amount at spots across the map, in its band's color wrapped in black

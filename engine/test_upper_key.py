@@ -110,11 +110,39 @@ def test_every_upper_air_layer_hands_the_key_an_entry():
 
 def test_the_isotherm_entry_wears_each_charts_own_colors():
     """The vorticity chart's isotherms run gold on gold; the temperature
-    chart's wear the dark-grey casing; RH's are drawn every 4 C."""
+    chart's wear the dark-grey casing; RH's are drawn every 4 C. Over
+    water-vapor imagery the vorticity chart's NUMBERS are the house cyan
+    (Evan, 2026-10-02) and its line stays gold, so the key swatch does too."""
     src = inspect.getsource(wm.generate_upper_air_map)
     assert "_iso = dict(cold_color='#FFD700', warm_color='#FFD700')" in src
+    assert "_iso['label_color'] = BANNER_ACCENT" in src
     assert "_iso = dict(casing_color='#383838')" in src
     assert "_iso = dict(levels_interval=4, alpha=0.6)" in src
     assert "draw_isotherms(ax, grid_x, grid_y, temp_c, **_iso)" in src
     k = wm.tier_key("Isotherms (2 °C)", ['#FFD700', '#FFD700'])
     assert k.colors == ['#FFD700', '#FFD700'] and k.dashed and k.casing == 'black'
+    assert "_iso.get('cold_color', '#00BFFF')" in src, \
+        "the key swatch reads the LINE colour; label_color must not reach it"
+
+
+def test_wv_isotherm_numbers_are_house_cyan_on_a_gold_line():
+    """label_color colours every number and nothing else: the dashed line
+    keeps its tier colour and the casing stays black."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    from matplotlib.colors import to_hex
+    x, y = np.meshgrid(np.linspace(-100, -80, 30), np.linspace(30, 45, 30))
+    t = -30.0 + (y - 30.0) * 1.2                       # -30 … -12 °C, all cold
+    fig = plt.figure(figsize=(4, 3))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent([-100, -80, 30, 45], crs=ccrs.PlateCarree())
+    wm.draw_isotherms(ax, x, y, t, cold_color='#FFD700', warm_color='#FFD700',
+                      label_color=wm.BANNER_ACCENT)
+    labels = [a for a in ax.texts if '°C' in a.get_text()]
+    assert labels, "no isotherm number was placed"
+    assert {to_hex(a.get_color()).upper() for a in labels} == {wm.BANNER_ACCENT.upper()}
+    lines = [c for c in ax.collections if c.get_linestyle() and c.get_linestyle()[0][1]]
+    assert lines and all(to_hex(c.get_edgecolor()[0]).upper() == '#FFD700' for c in lines)
+    plt.close(fig)
