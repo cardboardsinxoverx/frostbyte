@@ -605,3 +605,19 @@ def test_every_globe_builder_launch_relays_its_stderr():
         sites.append((node.name, "_relay_stderr(" in body))
     assert len(sites) >= 4, sites
     assert all(ok for _name, ok in sites), [n for n, ok in sites if not ok]
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-02 — a lane's cap followed total RAM, not what was free
+# ---------------------------------------------------------------------------
+def test_a_lanes_cap_follows_free_memory(monkeypatch):
+    monkeypatch.setattr(fb_limits, "_total_ram_gb", lambda: 46.0)
+    monkeypatch.setattr(fb_limits, "LANE_HEADROOM_GB", 2.0)
+    monkeypatch.setattr(fb_limits, "_avail_ram_gb", lambda: 40.0)
+    assert fb_limits.default_limits()["MemoryMax"] == "37.7G", "plenty free: 82% of RAM"
+    monkeypatch.setattr(fb_limits, "_avail_ram_gb", lambda: 10.0)
+    assert fb_limits.default_limits()["MemoryMax"] == "8.0G", "tight: what is free, less headroom"
+    monkeypatch.setattr(fb_limits, "_avail_ram_gb", lambda: 2.0)
+    assert fb_limits.default_limits()["MemoryMax"] == "3.0G", "the floor"
+    monkeypatch.setattr(fb_limits, "_avail_ram_gb", lambda: None)
+    assert fb_limits.default_limits()["MemoryMax"] == "37.7G", "unknown: the old rule"

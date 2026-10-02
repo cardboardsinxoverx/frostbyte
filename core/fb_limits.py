@@ -62,8 +62,22 @@ def _total_ram_gb():
             return 8.0
 
 
+def _avail_ram_gb():
+    """What the kernel says it could give out right now, or None."""
+    try:
+        import psutil
+        return psutil.virtual_memory().available / 2 ** 30
+    except Exception:
+        return None
+
+
 def _cores():
     return os.cpu_count() or 4
+
+
+# What a lane leaves for everything else when it is sized off free memory:
+# the desktop, the app's own growth, the next lane's start.
+LANE_HEADROOM_GB = float(os.environ.get("FROSTBYTE_LANE_HEADROOM_GB", "2"))
 
 
 @functools.lru_cache(maxsize=1)
@@ -165,6 +179,15 @@ def default_limits(profile="default"):
     ram = _total_ram_gb()
     cores = _cores()
     mem_max = max(3.0, ram * 0.82)               # hard backstop ~82% of RAM
+    # ...and no more than the box can actually give right now. 82% of RAM
+    # is no guard when other holders already have most of it: on 2026-10-02
+    # a 5 GB globe lane tipped a 46 GB box whose model server, system
+    # monitor and stale sessions held ~30 GB, and the OOM killer took the
+    # desktop apart instead. Sized off free memory at launch, a lane that
+    # outgrows what was there dies inside its own scope.
+    avail = _avail_ram_gb()
+    if avail is not None:
+        mem_max = max(3.0, min(mem_max, avail - LANE_HEADROOM_GB))
     # ~75% of the box (900% on 12 cores). This is the utilization CONTRACT for
     # renders: sat.py's animation pool fans out wide enough to fill it (its
     # small-region fan-out may briefly want one core per frame) and this quota

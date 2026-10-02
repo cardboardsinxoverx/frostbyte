@@ -29301,6 +29301,12 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_timer = QTimer(self)
         self._fan_timer.timeout.connect(self._fan_tick)
         self._fan_timer.start(60_000)
+        # The local model server's idle watchdog (fb_llm.reap_idle): the
+        # model it parks is ~16 GB the OOM killer cannot see (2026-10-02).
+        self._llm_idle_timer = QTimer(self)
+        self._llm_idle_timer.setInterval(60_000)
+        self._llm_idle_timer.timeout.connect(self._llm_idle_tick)
+        self._llm_idle_timer.start(60_000)
         QTimer.singleShot(120_000, self._fan_tick)
         # ...and a fan piece steps aside while a loop on screen loads (see
         # _fan_yield_tick), which a minute is far too slow to notice.
@@ -35099,6 +35105,14 @@ class WeatherLauncherApp(QMainWindow):
                 "label": f"{self.fcst_map_type.currentText()} — {where} "
                          + (f"+{a // 60}:{a % 60:02d}–+{b // 60}:{b % 60:02d}"
                             if by_min else f"F{a:03d}–F{b:03d}")}, None
+
+    def _llm_idle_tick(self):
+        try:
+            import fb_llm
+            if fb_llm.reap_idle():
+                logging.info("local AI: idle model server stopped")
+        except Exception as e:                                # noqa: BLE001
+            logging.debug("llm idle tick: %s", e)
 
     def _fan_blend_twin(self):
         """The FrostByte Blend's fan of the product on screen, as a recipe:
