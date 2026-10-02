@@ -405,7 +405,7 @@ feed from its AWS bucket.
 \textbf{Correlation Coefficient} & Tilts 1--4.\\
 \textbf{Specific Differential Phase} & Tilts 1--4.\\
 \textbf{Precipitation} & \uikey{1 hour} and \uikey{Storm Total}.\\
-\textbf{Other Products} & \uikey{VIL}, \uikey{Echo Tops}, \uikey{VWP} (the VAD wind profile, drawn as a time-height wall of barbs), and \uikey{HHC} (the hybrid hydrometeor classification).\\
+\textbf{Other Products} & \uikey{VIL}, \uikey{Echo Tops}, \uikey{VWP} (the VAD wind profile, drawn as a time-height wall of barbs), \uikey{HHC} (the hybrid hydrometeor classification), and \uikey{Nowcast}: the newest reflectivity scan carried forward on the motion of the last five, one frame every five minutes to an hour out, each wearing the warnings in effect at its own time. It is extrapolation and says so---where what is on the scope will be, nothing about a cell that has not formed. A lone scan, or a still one, is carried unmoved and the bar says so.\\
 \end{tabularx}
 \end{optbox}
 
@@ -434,10 +434,18 @@ loop does not carry it.
 
 \menu{Select Number of Images} sets how many scans the loop holds---$6$, $12$, $24$, $48$,
 $96$ or $200$, at roughly six minutes a scan; for VWP, how many volume scans wide the wall
-is. \menu{FPS} paces the loop ($8$ to start), and \emph{Warnings}, on by default, draws the
-active NWS watch, warning and advisory polygons on every scan. They are drawn once for the
-view and reused for every scan they have not changed on, so a coastal storm's thousands of
-zone polygons no longer slow the loop or the pointer.
+is. \menu{FPS} is a slider on its own row, $1$ to $30$ with the rate written beside it ($8$
+to start); it moves a playing loop at once, and the loop plays at the rate asked---the next
+frames are decoded ahead on worker threads, so a deep loop with every layer on no longer
+settles at the dozen frames a second the drawing used to allow. \emph{Warnings}, on by
+default, draws the NWS watch, warning and advisory polygons as rims, and they \textbf{trail
+the loop}: each scan wears the alerts that were in effect at its own time, read from the
+NWS alert history, so a tornado warning issued at the end of the loop is not on the storm
+an hour before anyone warned it, and one that ran out mid-loop leaves when it ran out. The
+newest scan, while it is under fifteen minutes old, takes the moment it is drawn, so a
+warning out since that scan shows now. The map and the range rings are drawn once for the
+view and reused; each polygon is stamped from a copy, so a coastal storm's thousands of zone
+polygons slow neither the loop nor the pointer.
 
 \emph{Smooth}, beside it and off to start, draws a Level II or Level III scan as a continuous
 field instead of blocks, the smoothed look GR2Analyst offers. Each pixel blends the four gate
@@ -458,7 +466,7 @@ play/pause, forward and fit
 buttons, a scrub track, and the frame count. Scroll to zoom, drag to pan, double-click to
 reset; the zoom holds while the loop plays, while new scans land, and when you change only
 the image count or \emph{Warnings}. While the pane is on screen it checks for new scans
-every five minutes. The bar under the scan names the volume coverage pattern and the
+every two minutes. The bar under the scan names the volume coverage pattern and the
 operating mode, and the scans are drawn for the pane's own shape: a wide pane gets more
 map east and west rather than black bars, with town names and the scale at true size.
 The pop-out button in the player row takes the radar out into its own window, the way a quad view
@@ -472,6 +480,8 @@ wants a whole screen; closing that window puts it back.
 \uikey{!} & The radar's latest status message---an NWS outage or free-text notice.\\
 \textbf{Share} & Copy the scan on screen as an image, or copy the College of DuPage link for the same view.\\
 \textbf{Save} & Save the loop: choose how many of the loaded scans (the newest are kept), then \uikey{GIF} or \uikey{MP4} for one animated loop, or \uikey{ZIP} for the scans as PNGs. A threshold you have set rides along, and so do the lightning, the storm marks and any placefiles you have on (Section~\ref{sec:nexradoverlays}). This, and the cross-section's own save, are the only things in this mode that write a file to the output tree.\\
+\textbf{Probe} ($\oplus$) & Arms a click on the main pane (a drag still pans). The click's spot is read off the Level II volume nearest the scan on screen, from the cache alone, at every tilt on disk: reflectivity, velocity and spectrum width in knots, ZDR, CC, KDP and the beam's height above the radar, one row a tilt, RF where the gate folded. The readout sits inside the pane where you clicked and says so when no volume is cached within eight minutes. Press it again to put it away.\\
+\textbf{Key} & A key to every symbol the \emph{Storms} layer draws (Section~\ref{sec:fbstorms}), each row drawn by the same code that draws the pane, so it cannot drift. Its \uikey{$\times$} hides it, and FrostByte remembers whether it was up.\\
 \textbf{Cross-section} & The rising diagonal at the foot of the strip. Press it, then drag a line across the scan: the Level II volume behind the scan on screen is sliced along that line (Section~\ref{sec:nexradl2}). Press it again to cancel.\\
 \end{tabularx}
 \end{optbox}
@@ -488,7 +498,11 @@ sends them. KDP is derived by FrostByte from $\Phi_{DP}$ over a $5$\,km fit. The
 progress comes from Unidata's companion chunks bucket as each cut finishes, so the newest
 frame does not wait for the volume to close, and each frame is stamped with its own cut's
 start time rather than the volume's. A volume is downloaded only as far as the cut you asked
-for, so a low tilt does not pay for the whole volume.
+for, so a low tilt does not pay for the whole volume. Under SAILS and MESO-SAILS the radar
+comes back to the lowest tilt once or twice mid-volume, and the loop draws a frame for every
+pass, so Level II velocity keeps pace with the Level III reflectivity beside it instead of
+updating every other scan; a pass the radar has not made yet is drawn by the next
+catch-up.
 
 \textbf{Level II: Select Tilt (\degree)} picks the elevation, $0.5\degree$ through
 $19.5\degree$. The tilt is linked: every Level II pane steps to the volume's nearest cut
@@ -502,7 +516,7 @@ the TDWRs send no Level II to AWS.
 \begin{optbox}[The Level II Analysis band]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{Dealias} & Velocity with the folds unfolded, at the picked tilt.\\
-\uikey{SRV} & Dealiased velocity less a storm motion, at the picked tilt. The \textbf{Storm motion} box under the band sets it: leave it empty for the Bunkers right mover off the RAP (or GFS) column at the radar for that hour, or type \texttt{DIR/KT}, the direction it comes \emph{from}---\texttt{240/35} is from $240\degree$ at $35$\,kt. The SRV cross-section uses the same motion.\\
+\uikey{SRV} & Dealiased velocity less a storm motion, at the picked tilt. The \textbf{Storm motion} box under the band sets it: leave it empty for the Bunkers right mover off the RAP (or GFS) column at the radar for that hour, or type \texttt{DIR/KT}, the direction it comes \emph{from}---\texttt{240/35} is from $240\degree$ at $35$\,kt---or \texttt{cell}, the picked storm's own motion from the tracking product (Bunkers until one is picked; a new pick reloads the SRV panes). The SRV cross-section uses the same motion.\\
 \uikey{Tops}, \uikey{VIL}, \uikey{VILD} & Column products off the whole volume: $18$\,dBZ echo tops, VIL, and VIL density.\\
 \uikey{MESH}, \uikey{POSH} & Maximum expected hail size and the probability of severe hail, off the whole volume with the model's $0\,\degC$ and $-20\,\degC$ heights at the radar.\\
 \end{tabularx}
@@ -563,10 +577,41 @@ carry them.
 \begin{optbox}[Pane overlays]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \emph{Lightning} & GOES GLM flashes, every flash in the five minutes up to each scan, colored purple (oldest) through red to yellow (newest), with the earliest, middle and latest flash times at the pane's foot. The bird is whichever GOES has the radar nearest its sub-satellite point; past GLM's reach there is none, and the bar says so. The bar also says when flashes are being fetched and how many are drawn, and newer granules reach every scan already up as they arrive.\\
-\emph{Storms} & The radar's own storm attributes: each cell's track, past positions and the $15$--$60$-minute forecast, MDA mesocyclones and TVSs, as icons over every pane. Beside the scan, a sortable \textbf{Storm cells} table---\menu{dBZ max}, \menu{Hgt kft}, \menu{Top kft}, the hail columns, \menu{Meso}, \menu{TVS}, \menu{Motion}, \menu{Az/Ran}---and, for the cell you pick, when it reaches the towns in its path and your saved location watches (Chapter~\ref{ch:interactive}). The live feed carries the tracking and mesocyclone products; the hail index and TVS products left it in 2022, so the hail columns fill only when a feed still has them, while the TVS column comes from the mesocyclone product. A cell's top is the same volume's enhanced echo top.\\
+\emph{Storms} & The radar's own storm attributes and FrostByte's own detections (Section~\ref{sec:fbstorms}): each cell's track, past positions and the $15$--$60$-minute forecast, MDA mesocyclones, FrostByte's tornado vortex and rotation signatures off Level II with their trails, the timing zones on rotating cells, and the hour's rotation and hail swaths, as icons over every pane. Beside the scan, a sortable \textbf{Storm cells} table---\menu{TDS FB}, \menu{dBZ max}, \menu{Hgt kft}, \menu{Top kft}, the hail columns, \menu{Meso}, \menu{TVS}, \menu{Motion}, \menu{Az/Ran}---and, for the cell you pick, when it reaches the towns in its path and your saved location watches (Chapter~\ref{ch:interactive}). The live feed carries the tracking and mesocyclone products; the hail index and TVS products left it in 2022, so the hail columns fill only when a feed still has them. A cell's top is the same volume's enhanced echo top.\\
 \uikey{Placefiles\ldots} & GRLevelX placefiles---Spotter Network, IEM's storm attributes and warning tracks, any chaser or station feed. The manager adds one by URL (or a local file path), switches it on or off and removes it, and \menu{Suggested} offers public feeds that need no key: \menu{Spotter Network positions}, \menu{IEM Level III storm attributes}, \menu{IEM warning tracks (TIME...MOT...LOC, TOR+SVR)} and \menu{IEM SPC watches by county}. IEM asks that its non-government data not go on air without the provider's permission.\\
 \end{tabularx}
 \end{optbox}
+
+\subsection{Storms: FrostByte's own detections}
+\label{sec:fbstorms}
+
+The radar's own tornado vortex signature left the public feed in 2022, and the TVS column
+of its mesocyclone product fires rarely---on the Amarillo radar one evening with twenty-odd
+tornado warnings out it named one in half an hour. So with \emph{Storms} on, FrostByte
+runs a detector of its own on the newest Level II volumes, the way a forecaster reads a
+couplet off the velocity display: the lowest five velocity cuts are dealiased, the
+strongest inbound and outbound gates across the beam within about a kilometer of each
+other make a couplet, couplets near a tracked storm and on echo are chained up through the
+cuts, and a circulation that is deep and in rain is named. The methods and thresholds are
+in the \uikey{Theory \& Math} reference. A detection costs a few seconds and reads only the
+front of the volume, the same file the Level II velocity pane grows.
+
+\begin{optbox}[What the Storms layer draws]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{TVS and rotation} & A red triangle rimmed white is FrostByte's TVS: $70$\,kt across the couplet, $50$ on its lowest cut, deep. A yellow ring rimmed white is \textbf{rotation}: a $40$\,kt couplet through three cuts, the mesocyclone-scale spin that keeps a supercell tracked between the volumes it has a TVS on. Each storm's TVSs through the last hour trail behind it. A couplet that stays put while its storm moves---a wind farm, a clutter target---is dropped, and each radar remembers its fixed spots, so the farm never flashes on a night's first volume.\\
+\textbf{Debris} & The TVS triangle with a black ball in it: a tornadic debris signature, low correlation coefficient inside strong echo around the couplet on the lowest two cuts---lofted debris, a tornado on the ground whatever the couplet's strength. It leads the table's \menu{TDS FB} column, and the panel says so: \emph{debris lofted (CC 0.61)}.\\
+\textbf{Timing zones} & A cone off each rotating cell's motion, cut every fifteen minutes to the hour, with the times in Z and the towns in its path with their ETAs. It starts at the cell's \emph{circulation}---FrostByte's TVS or rotation, else the radar's TVS, else its mesocyclone---rather than the cell's centroid, which can sit several kilometers off, and the panel says which. A mesocyclone or rotation earns its zone only once the same storm has rotated on an earlier volume within fifteen minutes; a TVS or debris earns it at once. The picked cell always gets its cone, blue until the rotation holds. Rims only, orange for a storm with a TVS.\\
+\textbf{Swaths} & Under everything, translucent squares binned to half a kilometer: every gate of the lowest cut whose couplet reached $40$\,kt over the last hour (yellow, orange, red by knots) and every column whose MESH reached three-quarters of an inch (three greens by inch), from the hour's volumes behind the frame. The radar's own, at once, where MRMS's rotation tracks run minutes behind at mosaic resolution. The \emph{Swaths} box beside the storm table turns them off.\\
+\textbf{Follow} & A box beside the storm table: the picked cell's circulation stays centered in every pane as the loop plays, at the zoom you are at.\\
+\textbf{Cell trends} & Under the table, one sparkline a line for the picked cell back through the volumes the pane holds---max dBZ and its height, echo top, hail probability, mesocyclone rank and FrostByte's couplet strength---with the latest value written out.\\
+\textbf{Alerts} & Each volume's rotating cells are put against your saved location watches (Chapter~\ref{ch:interactive}): a place inside a cell's timing zone is notified once per radar, place and cell, again when the threat escalates or twenty minutes on, and as critical for a TVS or debris.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+A click on a cell or its TVS picks it. The storm layer is drawn once per view into a
+sprite and reused while the loop plays, so a pane with fifty haloed labels still runs at
+the slider's rate; a saved loop carries the zones, trails and swaths.
 
 \noindent
 Placefiles follow the GR Place File Specification: titles, refresh intervals, the distance

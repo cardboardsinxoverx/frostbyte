@@ -1,6 +1,6 @@
 ===============================================================================
                     FrostByte  —  Weather Visualization Suite
-                              Version 0.6.3 (Beta)
+                              Version 0.6.4 (Beta)
                                   README.txt
 ===============================================================================
 
@@ -31,8 +31,10 @@ docs/userguide/frostbyte_userguide.pdf.
     animation loops is demanding, and the app also builds some products in
     the background (the globe, the tropical products). On Linux desktops
     running systemd, render jobs run at lower priority inside a hard memory
-    and CPU ceiling, so one runaway render is stopped before it takes the
-    desktop down; Windows has no such ceiling yet. Either way, several heavy
+    and CPU ceiling, sized to what the machine has free when the job starts,
+    so one runaway render is stopped before it takes the desktop down;
+    Windows has no such ceiling yet. A local AI model's server is stopped
+    after five idle minutes and reloaded on the next request. Either way, several heavy
     jobs at once will load the system. A modern multi-core CPU and at least
     16 GB of RAM are needed; 32 GB is recommended (see Section 2).
 
@@ -137,7 +139,9 @@ docs/userguide/frostbyte_userguide.pdf.
                       timer bar you slide through; a lit hour is one
                       already built in the background, and idle time keeps
                       your last few products built on the Blend, GFS and
-                      ECMWF.
+                      ECMWF. Every chart prints its contour numbers in
+                      bold, stamps the fill's own values across the map,
+                      and names each layer it draws in the key.
                       Analysis maps cover CONUS (with SPC sector zooms and an
                       archive), the Atlantic, East and Central Pacific,
                       Europe, the Middle East, West Pacific, Australia, the
@@ -165,11 +169,17 @@ docs/userguide/frostbyte_userguide.pdf.
                     - Radar : NEXRAD single-site dual-pol scans, Level III
                       and Level II at every tilt, with dealiased and
                       storm-relative velocity, column products, cross-
-                      sections, a 3D volume, GLM lightning, storm
-                      attributes, GR placefiles and a Smooth switch on the
-                      pane; US and
-                      world mosaics (NOAA MRMS inside the US, severe-weather
-                      products included) one mode button away.
+                      sections, a 3D volume, a data probe, a nowcast, GLM
+                      lightning, GR placefiles and a Smooth switch on the
+                      pane. Warnings trail the loop, each scan wearing the
+                      alerts in effect at its own time. The Storms layer
+                      carries the radar's storm attributes and FrostByte's
+                      own tornado vortex, rotation and debris detections
+                      off Level II, with timing zones, rotation and hail
+                      swaths, cell trends and alerts on your saved places.
+                      US and world mosaics (NOAA MRMS inside the US,
+                      severe-weather products included) are one mode
+                      button away.
 
   SPECIALTY PLOTS Seven sub-tabs:
                     - Tropical : the storm tracker (spaghetti tracks, which
@@ -186,8 +196,9 @@ docs/userguide/frostbyte_userguide.pdf.
                       forecast), cross-sections along a route you type or
                       draw on a map, the AIRMET/SIGMET hazard map, and one
                       station along the clock -- observed and forecast
-                      meteograms, the GEFS and ECMWF ensemble plumes, and
-                      wind roses.
+                      meteograms, MOS guidance, the GEFS and ECMWF ensemble
+                      plumes, and wind roses; the map carries the world's
+                      airports, and a right-click reads a field's reports.
                     - Space & Astro : the live sky over any place
                       (Astronomy), a picture of the day there (Sky Poster),
                       the world daylight map (Sun Map), aurora, the

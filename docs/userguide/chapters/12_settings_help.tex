@@ -399,13 +399,16 @@ account can still produce a complete discussion.
 \end{tipbox}
 
 \noindent
-\textbf{The model server sleeps when it is idle.} A local model runs in a server process
-of its own, \texttt{llama-server}. After five minutes with no request it unloads the model
-and drops to about $170$\,MB, which frees the RAM and the graphics card; the next request
-wakes it, and a wake of the $30$\,B model measured just under a minute. Set
-\texttt{FROSTBYTE\_LLM\_SLEEP} to a number of seconds to change the idle time, or to
-\texttt{0} to keep the model loaded. The sleep needs a \texttt{llama-server} build that
-offers it; an older one simply stays loaded.
+\textbf{The model server is stopped when it is idle.} A local model runs in a server process
+of its own, \texttt{llama-server}, and its weights sit in memory the system's own tools
+never list against it---some $16$\,GB of the $30$\,B models, pinned for the graphics card.
+FrostByte stops its own server after five minutes with no request (it checks once a
+minute; a request in flight anywhere holds it off), which frees the RAM and the card, and
+the next request starts it again and reloads the model---just under a minute for the
+$30$\,B. Set \texttt{FROSTBYTE\_LLM\_SLEEP} to a number of seconds to change the idle time,
+or to \texttt{0} to keep the model loaded. On Linux a background lane's memory ceiling is
+also sized to what the machine has free when the lane starts, so a lane that outgrows
+what the box can give ends inside its own ceiling rather than taking the desktop with it.
 
 \textbf{Closing FrostByte ends its helpers.} The model server and the warm-render process
 run apart from the window on purpose, so a crash in one never takes the app with it. That

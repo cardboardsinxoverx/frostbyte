@@ -206,7 +206,9 @@ By default $\vv{c}$ is the \citet{bunkers2000} right mover (Eq.~\eqref{eq:bunker
 MetPy's \texttt{bunkers\_storm\_motion} computes it). It comes from one model column
 at the radar, from the RAP or else the GFS, cached per site and hour. A direction
 and speed typed on the rail replaces it,
-$\vv{c}=-S(\sin\theta_{\mathrm{from}},\cos\theta_{\mathrm{from}})$.
+$\vv{c}=-S(\sin\theta_{\mathrm{from}},\cos\theta_{\mathrm{from}})$; \texttt{cell} on the
+rail takes instead the picked storm's own motion from the tracking product (NST), so the
+field is relative to that cell rather than to the environment's right mover.
 
 \section{Column products}
 \label{sec:l2column}
@@ -302,6 +304,125 @@ spacing of its center and $0$ beyond. Range-folded gates are resampled by the sa
 shown where their own weight reaches $\tfrac12$ and no echo does. The threshold floor and
 the hover read $x$, not the gates.
 
+\section{Tornado vortex and rotation signatures}
+\label{sec:fbtvs}
+
+The radar's own tornado vortex signature (NTV) left the public Level~III feed in 2022
+and the TVS column of the mesocyclone product fires rarely, so FrostByte finds them
+itself on the lowest velocity cuts of each Level~II volume, after \citet{mitchell1998}'s
+Tornado Detection Algorithm but measured the way a couplet is read off the display rather
+than by the TDA's strict gate pairs, which on super-resolution data are all noise or
+nothing. Each of the lowest $K=5$ velocity cuts up to $2.5\degree$ is dealiased
+(Section~\ref{sec:dealias}) and despeckled: a gate more than $0.6V_N$ off the median of the
+five along its radial is dropped. The couplet at a gate is the strongest outbound on the
+clockwise side less the strongest inbound on the counter-clockwise side, each within
+$w=1.1\,\si{\kilo\meter}$ across the beam and one gate either way along it:
+
+\begin{modelbox}[Model — couplet delta-V and the circulation (\texttt{nexrad\_tvs.detect})]
+\begin{equation}
+  \Delta V(r,\varphi)=\max_{\substack{|r'-r|\le\Delta r\\ 0<r(\varphi'-\varphi)\le w}}v_D(r',\varphi')
+  \;-\;\min_{\substack{|r'-r|\le\Delta r\\ 0<r(\varphi-\varphi')\le w}}v_D(r',\varphi'),
+  \label{eq:couplet}
+\end{equation}
+positive for cyclonic shear. A gate counts where either side carries $Z\ge20$\,dBZ,
+$10\le r\le120\,\si{\kilo\meter}$, and the gate lies within $20\,\si{\kilo\meter}$ of a
+cell the radar is tracking. Touching gates with $\Delta V\ge20\,\si{\meter\per\second}$
+($39$\,kt) are one two-dimensional feature of strength $\max\Delta V$; a feature running
+more than $8\,\si{\kilo\meter}$ along the radial is a dealiasing seam and is dropped.
+Features within $2.5\,\si{\kilo\meter}$ on successive cuts are one circulation, chained up
+from the lowest cut that has one, with one missing cut stepped over. A circulation must be
+in precipitation---the median $\rho_{hv}$ around its peak at least $0.80$, or a compact
+low-$\rho_{hv}$ core inside rain---or reach three cuts, since clutter does not and lofted
+debris can blank $\rho_{hv}$ on two. Then
+\begin{align}
+  \text{TVS:}\quad&\text{depth}\ge1.5\,\si{\kilo\meter}\ \text{or three cuts},\quad
+  \max_k\Delta V_k\ge36\,\si{\meter\per\second}\ (70\,\text{kt}),\quad
+  \Delta V_{\mathrm{lowest}}\ge25.7\,\si{\meter\per\second}\ (50\,\text{kt}),\notag\\
+  \text{ROT:}\quad&\Delta V\ge20.6\,\si{\meter\per\second}\ (40\,\text{kt})\ \text{through three cuts},
+  \label{eq:tvsrot}
+\end{align}
+a TVS whose base is above $0.6\,\si{\kilo\meter}$ ARL and not on the lowest cut being an
+elevated TVS. Rotation is the mesocyclone-scale spin that keeps a supercell tracked
+between the volumes it has a TVS on.
+\end{modelbox}
+
+\paragraph{Fixed targets.} A couplet that stays put while its storm moves is a wind
+farm or a clutter target. With the storm moving at $c\ge10$\,kt, a couplet within
+$\operatorname{clip}(0.35\,c\,\Delta t,\ 1.5,\ 6)\,\si{\kilo\meter}$ of another
+volume's couplet $\Delta t\ge10$\,min away is fixed, and so is anything within
+$4\,\si{\kilo\meter}$ of a couplet already called fixed in another volume; the test waits
+until the allowance reaches $1\,\si{\kilo\meter}$. Each radar remembers its fixed spots
+(merged within $1\,\si{\kilo\meter}$, at most $400$): a spot that dropped couplets in two
+volumes within $45$ days drops the next within $2\,\si{\kilo\meter}$ at once, so a farm
+never fires on a night's first volume.
+
+\paragraph{Debris.} Around a couplet on the lowest two cuts, at least five gates within
+$1\,\si{\kilo\meter}$ with $\rho_{hv}\le0.82$ inside $Z\ge35$\,dBZ, and $Z_{DR}<2$\,dB
+where the cut has it, are a tornadic debris signature \citep{ryzhkov2005}: lofted debris
+scatters like nothing rain does, so the couplet is a tornado on the ground whatever its
+$\Delta V$. Debris ranks first among the threats, then a TVS, rotation, and the radar's
+mesocyclone.
+
+\paragraph{Corroboration and the timing zone.} A TVS or debris earns a timing zone at
+once; a mesocyclone or rotation only once the same storm---by tracking id, or within
+$8\,\si{\kilo\meter}$ of where it was---rotated on an earlier volume within $15$
+minutes. The zone is the broadcast storm tracker's cone off the cell's NST motion
+$(\theta,c)$, starting at its \emph{circulation} (FrostByte's TVS or rotation, else the
+radar's TVS, else its mesocyclone, else the centroid):
+\begin{equation}
+  h(t)=h_0+c\,t\tan\alpha,\qquad h_0=4\,\si{\kilo\meter},\ \alpha=12\degree,\ 0\le t\le60\,\text{min},
+  \label{eq:zone}
+\end{equation}
+its half-width either side of the track, cut across every $15$ minutes with a half-disc
+of radius $h_0$ behind the cell; the towns inside it are timed from the circulation.
+
+\paragraph{Swaths.} Every gate of the lowest cut with $\Delta V\ge40$\,kt near a tracked
+cell and on echo is a rotation point, binned to $0.5\,\si{\kilo\meter}$ (the strongest
+per bin, at most $1500$ a volume), and every column of the cached MESH field
+(Eq.~\eqref{eq:mesh}) at or above $0.75$\,in a hail point binned to $1\,\si{\kilo\meter}$.
+The hour's points behind a frame, oldest first, are the pane's rotation track and hail
+swath: the radar's own, at once, where MRMS's rotation tracks run minutes behind at mosaic
+resolution.
+
+\section{Nowcast by phase-correlation advection}
+\label{sec:nowcast}
+
+The nowcast carries the newest reflectivity scan forward on the motion the last $N=5$
+scans show---extrapolation only: no growth, no decay, no model, and nothing about a cell
+that has not formed. Each Level~III reflectivity scan is sampled by nearest gate onto a
+$1\,\si{\kilo\meter}$ Cartesian grid $\pm230\,\si{\kilo\meter}$ about the radar, with
+$-32$\,dBZ where there is no echo. Between consecutive scans the motion is found block by
+block, $96\times96$ pixels at a $32$-pixel stride, by phase correlation
+(\texttt{skimage.registration.phase\_cross\_correlation}) wherever both blocks hold echo
+(at least $4\%$ of gates $\ge20$\,dBZ); a block vector past $2.5\,\si{\kilo\meter\per\minute}$
+(about $80$\,kt) matched noise and is dropped.
+
+\begin{modelbox}[Model — motion field and semi-Lagrangian advection (\texttt{nexrad\_nowcast})]
+Each block's vector $\vv{u}_b$ is weighted by the echo under the middle of a Hann window
+on the block, $w_b=\sum_{ij}H_{ij}\,[Z_{ij}\ge20]$---a storm that only crosses a block's
+edge reads low---and the field is smoothed on those weights, blocks far from echo taking
+the weighted mean. The $N-1$ pair fields are averaged with the newest counted twice,
+\begin{equation}
+  \vv{u}=\frac{2\,\vv{u}_{N-1}+\sum_{n=1}^{N-2}\vv{u}_n}{N},
+  \label{eq:nowmotion}
+\end{equation}
+and each lead $\tau\in\{5,10,\dots,60\}$\,min reads the newest scan at the point the flow
+carries back to it,
+\begin{equation}
+  Z_\tau(\vv{x})=Z_0(\vv{x}-\vv{u}\,\tau),
+  \label{eq:nowadvect}
+\end{equation}
+by bilinear interpolation (\texttt{scipy.ndimage.map\_coordinates}). Gates under $5$\,dBZ
+are left blank.
+\end{modelbox}
+
+\noindent
+Each lead's grid is sampled back onto a $0.5\degree\times1\,\si{\kilo\meter}$ polar grid
+and drawn by the same renderer as a scan, wearing the warnings in effect at its own time;
+the bar names the lead, the scans used and the mean motion. A walking blob lands where its
+walk says ($20.4$\,kt read for $20.5$ in the test); a lone or still scope is carried
+unmoved, and the bar says so.
+
 \section{The three-dimensional volume}
 \label{sec:vol3d}
 
@@ -357,6 +478,12 @@ Column grid & $0.5\ \si{\kilo\meter}\times1\degree$ to $300\ \si{\kilo\meter}$; 
 Echo top / VIL & $18$ dBZ (quiet tilt $0$ dBZ) / cap $56$ dBZ, floor $1\ \si{\kilo\gram\per\meter\squared}$ \\
 Cross-section & $400$ pts, $100\ \si{\meter}$ to $18\ \si{\kilo\meter}$; bridge $\le4\degree$; half beam $0.475\degree$ \\
 3D cube & $\le1.6\times10^7$ voxels; $\Delta z=250\ \si{\meter}$ to $20\ \si{\kilo\meter}$; half beam $0.5\degree$ \\
+Couplet & $5$ cuts to $2.5\degree$; $w=1.1\ \si{\kilo\meter}$; $Z\ge20$ dBZ; $10$--$120\ \si{\kilo\meter}$; cell $20\ \si{\kilo\meter}$; feature $\ge20\ \si{\meter\per\second}$, $\le8\ \si{\kilo\meter}$; chain $2.5\ \si{\kilo\meter}$ \\
+TVS / ROT / TDS & $36$ / $25.7$ (lowest) / $20.6\ \si{\meter\per\second}$; depth $1.5\ \si{\kilo\meter}$ or 3 cuts; $\rho_{hv}\ge0.80$; TDS $\ge5$ gates, $\rho_{hv}\le0.82$, $Z\ge35$, $Z_{DR}<2$ \\
+Fixed targets & $0.35\,c\Delta t$ in $[1.5,6]\ \si{\kilo\meter}$ ($c\ge10$ kt, $\Delta t\ge10$ min); near $4\ \si{\kilo\meter}$; memory $2$ volumes / $45$ d / $2\ \si{\kilo\meter}$ \\
+Timing zone & $h_0=4\ \si{\kilo\meter}$, $\alpha=12\degree$, $60$ min, ticks $15$ min; persist $15$ min / $8\ \si{\kilo\meter}$ \\
+Swaths & $\Delta V\ge40$ kt on $0.5\ \si{\kilo\meter}$ bins, $\le1500$; MESH $\ge0.75$ in on $1\ \si{\kilo\meter}$ bins \\
+Nowcast & $1\ \si{\kilo\meter}$ grid $\pm230\ \si{\kilo\meter}$; blocks $96$ px / stride $32$; echo $4\%\ge20$ dBZ; $\le2.5\ \si{\kilo\meter\per\minute}$; $5$ scans; leads $5$--$60$ min \\
 3D scales & REF $-30$--$97$ dBZ; VEL $\pm127$ kt; SW $0$--$40$ kt; ZDR $-4$--$8$ dB; RHO $0.2$--$1.05$ \\
 \bottomrule
 \end{tabular}
@@ -369,7 +496,10 @@ GOES-corrected PWAT analysis (\texttt{weather\_maps.py} \texttt{pwat}). The Leve
 pane's derived codes: KDP, DV and SRV at any tilt, and the whole-volume
 \texttt{L2ET}, \texttt{L2VIL}, \texttt{L2VILD}, \texttt{L2MESH} and \texttt{L2POSH},
 which carry no tilt (\texttt{radar\_nexrad.py}). Also the pane's cross-section
-tool and the rail's 3D Volume window (\texttt{gui\_web/radar\_volume.html}).
+tool, the rail's 3D Volume window (\texttt{gui\_web/radar\_volume.html}), the
+\texttt{NOWC} nowcast frames (\texttt{nexrad\_nowcast.py}), and the Storms layer's
+FrostByte TVS, rotation and debris icons, timing zones and swaths
+(\texttt{nexrad\_tvs.py}, \texttt{nexrad\_storms.py}).
 \end{prodbox}
 
 \begin{implnote}
@@ -391,5 +521,12 @@ rings are cached beside the volume, and so are the column products, keyed by the
 $0/{-20}\,\degC$ heights. The model column at the radar
 (\texttt{fb\_point\_sounding}) is cached per site and hour, and a miss is cached too,
 so an archived volume does not wait on a timeout every frame. The 3D gridding is
-\texttt{nexrad\_vol3d.py}, and the browser page ray-marches the cube.
+\texttt{nexrad\_vol3d.py}, and the browser page ray-marches the cube. The couplet
+search is \texttt{nexrad\_tvs.py} (\texttt{detect}, \texttt{drop\_fixed},
+\texttt{learn\_fixed}, \texttt{shear\_points}), run by the storms lane on the newest
+twelve volumes; \texttt{nexrad\_storms.py} chains it to the tracking product
+(\texttt{circulation}, \texttt{corroborated}, \texttt{timing\_zone}, \texttt{threats},
+\texttt{hail\_points}, \texttt{cell\_trend}), and each radar's fixed targets live in
+\texttt{storms/<ICAO>/fixed\_targets.json}. The nowcast is \texttt{nexrad\_nowcast.py}
+(\texttt{to\_grid}, \texttt{motion\_field}, \texttt{advect}, \texttt{to\_radial}).
 \end{implnote}
