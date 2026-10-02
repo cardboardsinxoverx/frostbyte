@@ -193,9 +193,9 @@ from 12N to 18N between 122W and 131W, and from 01N to 09N W of
 125W.
 """
 
-# WFO Guam writes the west Pacific monsoon trough by ISLAND, which is why
-# AXPQ20 is not in TWD_WMO. The parser has to come back empty on it rather
-# than turning the one stray coordinate into a line.
+# WFO Guam writes the west Pacific monsoon trough by ISLAND on some days.
+# The parser has to come back empty on those rather than turning the one
+# stray coordinate into a line.
 TWD_GUAM = """000
 AXPQ20 PGUM 090110
 TWDPQ
@@ -211,6 +211,45 @@ The monsoon trough enters our Area of Responsibility (AOR) near
 as southeast through Yap. From there, the trough turns west-
 northwest through Chuuk, Pohnpei, and Kosrae, and then west
 through Majuro and past the Dateline.
+"""
+
+# ...and on most days by position: the 27 Sep 2026 00Z issuance, verbatim
+# through the trough section and the header that ends it. The col branch
+# doubles back to 13N130E, and the circulation "just south of the trough
+# near 11.9N 157.2E" is not a point on the axis.
+TWD_GUAM_POS = """000
+AXPQ20 PGUM 270006
+TWDPQ
+
+Tropical Weather Discussion
+National Weather Service Tiyan GU
+1006 AM ChST Sun Sep 27 2026
+
+Tropical Weather Discussion for the Western North Pacific between
+the Equator and 25N from 130E to 180. The following information is
+based on recent satellite imagery/data, weather observations, radar,
+and meteorological analysis.
+
+...SPECIAL FEATURES...
+
+None.
+
+...OTHER WEATHER SYSTEMS...
+
+MONSOON TROUGH...
+The monsoon trough enters Guam's AOR at 20N130E and extends
+southeast through a col at 18N132E. It then continues to 13N130E,
+turning east and passes through Guam to 14N160E, turning east-
+southeast to 12N170E, to exit the AOR at 9N180. This position is
+about 1 degree further south than yesterday, but, the trough looks
+to perhaps be in the stalling process. A low-level circulation
+looks to be trying to form just south of the trough near 11.9N
+157.2E.
+
+SURFACE TROUGHS...
+A surface trough stretches from near 11N166E to near 19N167E.
+
+$$
 """
 
 
@@ -494,6 +533,18 @@ def test_where_a_wave_is_heading_is_not_how_far_its_axis_reaches():
         [(0.0, 20.0, "s")]
 
 
+def test_a_wave_the_desk_says_is_analyzed_along_a_meridian_is_read():
+    """The 27 Sep 2026 17Z AXNT20's one wave, verbatim. The participle
+    between "is" and "along" hid it, and the globe struck out the Tropical
+    waves row on a day TAFB had analyzed one."""
+    got = SA.parse_waves(_twd_wave(
+        "A tropical wave is analyzed along 69W, south of 16N, moving west\n"
+        "at 10 to 15 kt. No significant convection is depicted over water\n"
+        "at this time near this wave.", "AXNT20"), "atlantic")
+    assert [(g["lon"], g["lat0"], g["lat1"], g["open"]) for g in got] == \
+        [(-69.0, 0.0, 16.0, "s")]
+
+
 def test_the_abbreviated_S_of_is_read_as_south_of():
     """TAFB writes "S of 20N" on a busy day. Read as nothing, the wave was
     drawn across the whole domain with both ends open."""
@@ -630,13 +681,98 @@ def test_the_valid_time_is_the_chart_the_discussion_read_not_its_own_clock():
 
 
 def test_the_west_pacific_discussion_yields_nothing_rather_than_islands():
-    """WFO Guam writes its trough as 'through Chuuk, Pohnpei, and Kosrae'. A
-    parser that turned island names into a polyline would be inventing
-    positions, so AXPQ20 is not read at all -- and even handed to the parser
-    it produces no line from its one stray coordinate."""
+    """WFO Guam writes its trough as 'through Chuuk, Pohnpei, and Kosrae' on
+    some days. A parser that turned island names into a polyline would be
+    inventing positions -- so a day written that way is no line, from either
+    parser, whatever its one stray coordinate."""
     assert "AXPQ20" not in SA.TWD_WMO
     assert SA.parse_itcz(TWD_GUAM, "wpac") == []
     assert SA.parse_waves(TWD_GUAM, "wpac") == []
+    assert SA.parse_guam(TWD_GUAM) == []
+
+
+# --- WFO Guam ----------------------------------------------------------------
+def test_guam_s_trough_is_read_position_by_position():
+    """Every position on the axis in the order written -- the col branch that
+    doubles back included, and "9N180" with no E or W on it -- and not the
+    circulation the section locates "just south of the trough", nor the
+    SURFACE TROUGHS section after it."""
+    (run,) = SA.parse_guam(TWD_GUAM_POS)
+    assert run["pts"] == [[130.0, 20.0], [132.0, 18.0], [130.0, 13.0],
+                          [160.0, 14.0], [170.0, 12.0], [180.0, 9.0]]
+    assert (run["src"], run["kind"], run["basin"]) == \
+        ("guam", "monsoon", "west pacific")
+
+
+def _guam(sentences):
+    head = TWD_GUAM_POS.split("MONSOON TROUGH...")[0]
+    return head + "MONSOON TROUGH...\n" + sentences + "\n\n$$\n"
+
+
+def test_guam_s_shorthand_is_read_and_its_typos_are_not():
+    """The desk's own ways of writing a position, off the 23 Jul - 27 Sep 2026
+    issuances: the date line by latitude, an exit beyond the domain's top,
+    an east longitude with the E left off. And the two typos that month --
+    "185N130E" and "6N1277E" -- are no position at all."""
+    (run,) = SA.parse_guam(_guam(
+        "The monsoon trough enters Guam's AOR at 13N140, and extends east-\n"
+        "northeast to 94W. From Bang-lang, the trough turns ESE, crossing\n"
+        "the Date Line near 7N."))
+    assert run["pts"] == [[140.0, 13.0], [180.0, 7.0]]
+    (run,) = SA.parse_guam(_guam(
+        "The weakening monsoon trough enters the region near 24N130E,\n"
+        "extending E into Invest 93W, then turns NE beyond 25N near 148E."))
+    assert run["pts"] == [[130.0, 24.0], [148.0, 25.0]]
+    assert SA.parse_guam(_guam(
+        "The monsoon trough enters the region near 185N130E, extending to\n"
+        "a broad circulation near 6N1277E.")) == []
+
+
+def test_guam_s_positions_that_are_not_the_axis_are_left_out():
+    """A bounding line, a forecast, an "It" the desk glosses as something
+    else, a squall line, and anything past the date line."""
+    assert SA.parse_guam(_guam(
+        "The monsoon trough continues to weaken. It's currently positioned\n"
+        "north of a line from 8N130E to 20N162E.")) == []
+    (run,) = SA.parse_guam(_guam(
+        "The monsoon trough enters the AOR at 15N130E and passes a col near\n"
+        "13N156E. It then continues east-southeast, exiting the AOR at\n"
+        "8N180. It (the moisture ribbon) then extends northward to near\n"
+        "25N171E. A squall line extends from 15N131E to 16N136E. Overall,\n"
+        "the monsoon trough looks to reorientate near 10N over the next few\n"
+        "days, before a disturbance currently near 8N172W drags it north."))
+    assert run["pts"] == [[130.0, 15.0], [156.0, 13.0], [180.0, 8.0]]
+
+
+def test_a_stray_full_stop_only_continues_the_axis():
+    """"...to 92C near 13N178E. before exiting Guam's AOR at 12N180." is one
+    sentence cut in two; a lower-case fragment after a sentence about
+    something else is not the trough's."""
+    (run,) = SA.parse_guam(_guam(
+        "Today, it enters Guam's AOR near 10N130 and extends to near Yap at\n"
+        "10N138E. It curves northeast to 92C near 13N178E. before exiting\n"
+        "Guam's AOR at 12N180. This pattern looks to continue. that's\n"
+        "currently located near 10N170W."))
+    assert run["pts"] == [[130.0, 10.0], [138.0, 10.0], [178.0, 13.0],
+                          [180.0, 12.0]]
+
+
+def test_a_stale_guam_discussion_hands_the_west_pacific_back(monkeypatch):
+    """Guam writes about once a day. A discussion older than GUAM_MAX_AGE_H
+    is a day behind the field it would be drawn on, and the detector keeps
+    the ground."""
+    from datetime import timedelta
+    issued = _issued(TWD_GUAM_POS)
+    monkeypatch.setattr(SA, "latest_product",
+                        lambda wmo, timeout=20: (TWD_GUAM_POS, issued))
+    runs, at = SA.guam(now=issued + timedelta(hours=12))
+    assert at == issued and len(runs) == 1
+    assert SA.guam(now=issued + timedelta(
+        hours=SA.GUAM_MAX_AGE_H + 1)) == ([], None)
+    # ...and a day written in islands hands it back too
+    monkeypatch.setattr(SA, "latest_product",
+                        lambda wmo, timeout=20: (TWD_GUAM, _issued(TWD_GUAM)))
+    assert SA.guam(now=_issued(TWD_GUAM)) == ([], None)
 
 
 # ---------------------------------------------------------------------------
@@ -994,6 +1130,174 @@ def test_the_build_fits_the_analyzed_belt_and_says_so(monkeypatch):
     assert all(len(z["pts"]) > len(z["anchors"]) for z in belts)
     assert "between TAFB's own positions" in got["source"]
     assert json.dumps(got)              # it has to survive the wire
+
+
+# --- The seams between boxes -------------------------------------------------
+def _det(pts, basin="west pacific"):
+    return {"kind": "itcz", "pts": [list(p) for p in pts], "basin": basin,
+            "src": "gfs"}
+
+
+def _line(x0, x1, lat, step=0.25):
+    import numpy as np
+    return [[round(float(x), 2), lat] for x in np.arange(x0, x1 + 1e-9, step)]
+
+
+def test_the_detected_belt_bends_onto_the_desks_end_at_140w():
+    """The 27 Sep 2026 12Z seam: TAFB carried the monsoon trough into its
+    boundary low at 11N140W, and the detector's line arrived at 140.6W a
+    couple of degrees off. The desk's position stands; the model's line
+    bends onto it over a taper, and the rest of it does not move."""
+    import numpy as np
+    desk = {"kind": "monsoon", "basin": "epac", "src": "tafb",
+            "pts": [[-124.0, 17.0], [-130.0, 11.0], [-140.0, 11.0]]}
+    det = _det(_line(-180.0, -140.6, 13.9))
+    got = SA.join_belt_seams([desk, det])
+    assert got[0] == desk, "a desk's run is never moved"
+    pts = np.asarray(got[1]["pts"])
+    assert pts[-1].tolist() == [-140.0, 11.0]
+    assert (pts[:, 0] <= -140.0).all()
+    # ...the far end is where the detector put it
+    assert np.allclose(pts[pts[:, 0] < -160.0, 1], 13.9)
+    # ...and the bend never climbs faster than the frame span may drift
+    dy = np.abs(np.diff(pts[:, 1])) / np.maximum(np.diff(pts[:, 0]), 1e-6)
+    assert dy.max() <= SA.SEAM_TAPER_SLOPE + 0.05
+
+
+def test_two_detected_belts_meet_halfway_across_their_box_edge():
+    """The north Indian and west Pacific boxes split at 105E, over land the
+    belt crosses without noticing. Neither side is the analysis, so each
+    bends half the step and they share one point on the seam."""
+    ni = _det(_line(40.75, 104.25, 16.9), "north indian")
+    wp = _det(_line(105.75, 180.0, 11.6))
+    a, b = SA.join_belt_seams([ni, wp])
+    assert a["pts"][-1] == b["pts"][0] == [105.0, 14.25]
+    assert a["pts"][0] == [40.75, 16.9] and b["pts"][-1] == [180.0, 11.6]
+
+
+def test_a_seam_leaves_the_desks_breaks_and_two_features_alone():
+    """TAFB's own gaps are the analysis ("it resumes south of Odalys"), and
+    two ends further apart than SEAM_JOIN_MAX_DEG are two features."""
+    east = {"kind": "monsoon", "basin": "epac", "src": "tafb",
+            "pts": [[-101.0, 12.0], [-107.0, 14.0]]}
+    west = {"kind": "monsoon", "basin": "epac", "src": "tafb",
+            "pts": [[-108.0, 16.0], [-120.0, 17.0]]}
+    assert SA.join_belt_seams([east, west]) == [east, west]
+    far = _det(_line(105.75, 180.0, 16.9 - SA.SEAM_JOIN_MAX_DEG - 1.0))
+    ni = _det(_line(40.75, 104.25, 16.9), "north indian")
+    assert SA.join_belt_seams([ni, far]) == [ni, far]
+    # ...and a dateline cut, which already shares its vertex, is not a seam
+    w = _det(_line(170.0, 180.0, 8.0))
+    e = _det(_line(-180.0, -170.0, 8.0))
+    assert SA.join_belt_seams([w, e]) == [w, e]
+
+
+def test_the_build_joins_the_belt_across_the_desks_edge(monkeypatch):
+    """End to end through analysis(): whatever the detector found west of
+    140W ends ON the desk's 140W position."""
+    monkeypatch.setattr(SA, "_gfs_fields", lambda **k: _belt_mesh())
+    monkeypatch.setattr(SA, "products", _as_products(
+        lambda wmo, timeout=20: (TWD_EPAC, _issued(TWD_EPAC))
+        if wmo == "AXPZ20" else (None, None)))
+    monkeypatch.setattr(SA, "detect_itcz", lambda **k: (
+        [_det(_line(-180.0, -140.6, 12.0))], None))
+    got = SA.analysis(want_storms=False, fresh_s=0)
+    ends = [p for z in got["itcz"] if z["src"] == "tafb"
+            for p in z["pts"] if p[0] == -140.0]
+    assert ends == [[-140.0, 9.0]], "the fixture's belt ends at 09N140W"
+    (det,) = [z for z in got["itcz"] if z["src"] == "gfs"]
+    assert det["pts"][-1] == [-140.0, 9.0]
+    assert det["pts"][0] == [-180.0, 12.0]
+
+
+def _wp_detected(lat=13.0, bow=0.0):
+    """The detector's west Pacific belt as the wire carries it: 105.75E to
+    140.75W at `lat`, bowed `bow` deg north around 155E, cut at the date
+    line."""
+    import numpy as np
+    xs = np.arange(105.75, 219.26, 0.25)
+    ys = lat + bow * np.exp(-((xs - 155.0) / 8.0) ** 2)
+    west = [[round(float(x), 2), round(float(y), 2)]
+            for x, y in zip(xs, ys) if x <= 180.0]
+    east = [[round(float(x) - 360.0, 2), round(float(y), 2)]
+            for x, y in zip(xs, ys) if x >= 180.0]
+    east[0][0] = -180.0
+    return [_det(west), _det(east)]
+
+
+def test_guam_s_positions_are_drawn_on_the_model_s_trough():
+    """Two positions fifty degrees apart, and the trough bowing four degrees
+    north between them (the 24 Sep "passing over the Marianas" day): the
+    line meets both positions exactly and follows the model's bow between
+    them, where a ruled line would sit four degrees south of it."""
+    import numpy as np
+    det = _wp_detected(lat=11.0, bow=4.0)
+    run = {"kind": "monsoon", "basin": "west pacific", "src": "guam",
+           "pts": [[130.0, 11.5], [180.0, 10.5]]}
+    (got,) = SA.draw_on_field([run], det, None)
+    assert got["anchors"] == run["pts"] and got["fit"] == "gfs"
+    pts = np.asarray(got["pts"])
+    assert pts[0].tolist() == [130.0, 11.5] and pts[-1].tolist() == [180.0,
+                                                                     10.5]
+    curve = SA._belt_curve(det, "west pacific")
+    mid = float(np.interp(155.0, pts[:, 0], pts[:, 1]))
+    assert abs(mid - float(np.interp(155.0, *curve))) < 0.3
+    assert mid > 14.0, "the ruled line would be at 11.0N here"
+
+
+def test_a_position_the_model_is_nowhere_near_is_drawn_as_the_desk_wrote_it():
+    """Guam's 27 Sep col branch, 20N130E to 18N132E, is seven degrees off
+    the model's axis: another branch, so that leg stays straight."""
+    run = {"kind": "monsoon", "basin": "west pacific", "src": "guam",
+           "pts": [[130.0, 20.0], [140.0, 19.0]]}
+    (got,) = SA.draw_on_field([run], _wp_detected(lat=12.0), None)
+    assert got["pts"] == run["pts"] and "fit" not in got
+
+
+def test_the_detector_gives_guam_its_ground_and_meets_it_at_both_ends():
+    """Once Guam has analyzed the trough, the detected line inside 130E-180
+    goes; what is left joins Guam's west end at 130E -- the 13N vertex the
+    belt continues from, not the col branch's 20N -- and its east end across
+    the date line, where the next detected run starts on -180."""
+    guam = {"kind": "monsoon", "basin": "west pacific", "src": "guam",
+            "pts": [[130.0, 20.0], [132.0, 18.0], [130.0, 13.0],
+                    [160.0, 14.0], [180.0, 9.0]]}
+    det = SA.yield_to_desk(_wp_detected(lat=12.0), SA.GUAM_DOMAIN)
+    assert all(not (130.0 <= (x + 360.0 if x < 0 else x) <= 180.0)
+               for z in det for x, _ in z["pts"])
+    got = SA.join_belt_seams([guam] + det)
+    assert got[0] == guam
+    west, east = got[1]["pts"], got[2]["pts"]
+    assert west[-1] == [130.0, 13.0]
+    assert east[0] == [-180.0, 9.0] and east[-1] == [-140.75, 12.0]
+
+
+def test_the_build_reads_guam_and_says_so(monkeypatch):
+    """End to end: Guam's run on the wire with its positions as anchors, its
+    clock on `guam`, its name on the source line, and the detector nowhere
+    inside its domain."""
+    import numpy as np
+    issued = _issued(TWD_GUAM_POS)
+    monkeypatch.setattr(SA, "products", _as_products(
+        lambda wmo, timeout=20: (TWD_GUAM_POS, issued)
+        if wmo == "AXPQ20" else (None, None)))
+    monkeypatch.setattr(SA, "datetime", type("dt", (SA.datetime,), {
+        "now": staticmethod(lambda tz=None: issued)}))
+    monkeypatch.setattr(SA, "_gfs_fields", lambda **k: _belt_mesh())
+    monkeypatch.setattr(SA, "detect_itcz",
+                        lambda **k: (_wp_detected(lat=13.0), None))
+    got = SA.analysis(want_storms=False, fresh_s=0)
+    (g,) = [z for z in got["itcz"] if z["src"] == "guam"]
+    assert g["anchors"][0] == [130.0, 20.0] and g["anchors"][-1] == [180.0,
+                                                                     9.0]
+    assert got["guam"] == "00Z 27 Sep"
+    assert "WFO Guam tropical weather discussion (AXPQ20)" in got["source"]
+    inside = [x for z in got["itcz"] if z["src"] == "gfs"
+              for x, y in z["pts"]
+              if 130.0 < (x + 360.0 if x < 0 else x) < 180.0]
+    assert inside == []
+    assert np.isfinite(np.asarray(g["pts"], dtype=float)).all()
+    assert json.dumps(got)
 
 
 def _front_mesh():
@@ -1912,6 +2216,31 @@ def test_the_hover_says_which_line_it_is(page):
     """)
     assert got["desk"] == "ITCZ (TAFB)"
     assert "GFS 850 hPa" in got["model"] and "not analyzed" in got["model"]
+
+
+def test_guam_s_trough_is_named_for_its_desk_and_dated_by_its_own_clock(page):
+    """Guam's line says whose it is under the cursor and on the rack, and
+    its hour goes on the key line beside TAFB's -- Guam writes once a day,
+    so its trough can be most of a day older than the rest of the analysis.
+    A Guam hour with no Guam line on the map is not claimed."""
+    (g,) = SA.draw_on_field(SA.parse_guam(TWD_GUAM_POS),
+                            _wp_detected(lat=13.5), None)
+    got = _run(page, """
+      const G = %s;
+      r.window.FB_OVERLAY({sfc: Object.assign({}, SFC, {guam: "00Z 27 Sep"})});
+      on(['itcz']);
+      const bare = r.el('keys').innerHTML;
+      r.window.FB_OVERLAY({sfc: Object.assign({}, SFC, {
+        guam: "00Z 27 Sep", itcz: SFC.itcz.concat([G])})});
+      console.log(JSON.stringify({
+        bare: bare, keys: r.el('keys').innerHTML,
+        hover: r.window.FB_SFC_AT(145.0, 13.5),
+        rack: r.el('lay').textContent || r.el('lay').innerHTML}));
+    """ % json.dumps(g))
+    assert got["hover"].startswith("Monsoon trough (WFO Guam)"), got["hover"]
+    assert "WFO Guam 00Z 27 Sep" in got["keys"] and "TAFB" in got["keys"]
+    assert "WFO Guam" not in got["bare"]
+    assert "Guam" in got["rack"], got["rack"]
 
 
 def test_the_key_line_names_the_models_hour_only_where_the_model_draws(page):

@@ -774,6 +774,27 @@ def test_enlarge_and_put_back_round_trip(win, tmp_path):
     assert len(pw._slides) == n, "the round trip rebuilt the deck"
 
 
+def test_closing_the_enlarged_deck_puts_it_back(win, tmp_path):
+    """The window's ✕ (or Esc) on an enlarged deck is ⧉ Put back, not a
+    hide: a hide left the Preview tab saying products will appear here over
+    a deck that still held them, with no way back short of another run."""
+    _goto(win)
+    host = _slot(win)
+    win._route_preview_batch([_png(tmp_path, "d.png")], "Astro")
+    QApplication.processEvents()
+    pw = win._product_win
+    n = len(pw._slides)
+    pw._toggle_dock()                   # -> its own window
+    QApplication.processEvents()
+    assert not pw.docked
+    pw.close()
+    QApplication.processEvents()
+    assert pw.docked and pw.parentWidget() is host, \
+        "closing the enlarged deck did not bring it home"
+    assert win.preview_empty.isHidden()
+    assert len(pw._slides) == n
+
+
 def test_every_tab_routes_to_the_same_slot(win):
     """No tab decides where a product goes any more, so it does not matter
     which one the reader is standing on when a run reports."""

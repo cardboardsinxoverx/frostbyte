@@ -134,24 +134,67 @@ tapering to unity in the deep tropics.
 \section{Jet classification}
 
 A detected jet core is assigned to the subtropical (STJ), polar-front (PFJ), or
-arctic (AJ) jet by an air-mass, latitude, and curvature test on the
-$500\,\si{\hecto\pascal}$ temperature $T_{500}$, the column thickness, and the
-gradient-wind-scaled wind speed. The decision reduces to
+arctic (AJ) jet by the tropopause it sits under. The extratropical tropopause
+comes in three steps \citep{defant1957}---polar (near $300\,\si{\hecto\pascal}$),
+middle (near $250$) and tropical (near $100$)---with the PFJ on the polar break and
+the STJ on the tropical one, and \citet{christenson2017} house the polar jet in the
+$315$--$330\,\si{\kelvin}$ isentropic layer and the subtropical jet in
+$340$--$355\,\si{\kelvin}$. FrostByte reads the break off the potential temperature
+of the $2$\,PVU surface, the dynamic tropopause $\theta_{\text{DT}}$: the GFS's own
+$\pm2$\,PVU fields (the $+2$ surface in the north, the $-2$ in the south, where the
+sign of the vorticity flips), smoothed $0.5\degree$. The decision reduces to
 \begin{align}
-  \text{STJ}:&\quad T_{500}>-16\,\degC,\ \lvert\phi\rvert\le40\degree,\
-    z\ge z_{\text{floor}},\ \kappa_{\text{cyc}}\ \text{small},\\
+  \text{STJ}:&\quad \theta_{\text{DT}}\ge337.5\,\si{\kelvin},\
+    \lvert\phi\rvert\le\phi_{\text{cap}},\ \kappa_{\text{cyc}}\ \text{small},\\
   \text{AJ}:&\quad T_{500}\le-34\,\degC,\ \lvert\phi\rvert\ge50\degree,\
     V<\text{PFJ core floor},
 \end{align}
-with the PFJ as the residual class. Superposition (a stacked STJ+PFJ) is confirmed
-only where a $3\degree$ box spans both air masses ($T_{500}>-16\,\degC$ \emph{and}
-$\le-26\,\degC$) and the core exceeds a class-specific speed. The per-level
-membership floors and core speeds (in knots) are tabulated below. Membership is
-what makes a cell part of a jet of that class; the core speed is now used only to
-read fast air over an arctic column as the PFJ. The STJ's floors are the $50$-knot
-jet-stream definition at both levels: the class gates---$T_{500}$, latitude, height
-and anticyclonic curvature---are what keep subtropical fluff out, not the speed, and
-an autumn STJ running $55$--$60$\,kt at $300\,\si{\hecto\pascal}$ is marked.
+with the PFJ as the residual class. The threshold sits halfway between the two
+plateaus the dynamic tropopause shows outside summer---polar-cap medians of
+$297$--$313\,\si{\kelvin}$ and $10$--$20\degree$ medians of $366$--$379\,\si{\kelvin}$
+on four dates across 2026---and inside the gap between the paper's two layers. In a
+hemisphere's summer months the whole extratropical tropopause warms, and a single
+mid-latitude jet can sit under $\theta_{\text{DT}}\approx350\,\si{\kelvin}$ while
+being the PFJ in its summer position, so $\phi_{\text{cap}}=40\degree$ there; the
+rest of the year it is a $60\degree$ sanity bound. Where the frame has no $2$\,PVU
+field---another model's forecast past $48$\,h, or a fetch that failed---the older
+air-mass proxy decides, $T_{500}>-16\,\degC$, $\lvert\phi\rvert\le40\degree$ and
+$z\ge z_{\text{floor}}$, with the same curvature test.
+
+Superposition is one core over a single-step tropopause: the polar and tropical
+steps meet in one wall with no middle step between, the column in which both
+layers' steep PV gradients stand in \citeauthor{christenson2017}'s identification.
+On the $\theta_{\text{DT}}$ map a core is superposed when a cell at or below
+$322.5\,\si{\kelvin}$ and one at or above $347.5\,\si{\kelvin}$---the middles of the
+two layers---lie within $1.5\degree$ of it and within $1.25\degree$ of each other,
+and the core is inside $\phi_{\text{cap}}$. Two jets a few degrees apart---a PFJ
+trough base over an STJ ridge crest, the side-by-side kind of what forecasters call
+shared energy---are not superposed: they remain two cores of two classes, with the
+middle tropopause still between them.
+
+A core's tropopause is not read at the core. Beside a jet maximum the $2$\,PVU
+surface folds down under the cyclonic flank, and the break can stand
+$1.5$--$2\degree$ to the cold side of the core, so a value read at the core's own
+cell lands on the fold's warm lip: on 26 September 2024 at 18\,UTC a
+$134$-kt core round a cold low over Quebec read $363\,\si{\kelvin}$ at its cell with
+$318\,\si{\kelvin}$ $1.75\degree$ across the flow. A core's neighborhood is
+therefore the $1.5\degree$ disc slid across the flow toward its cyclonic
+side---left of the wind in the north, right in the south---until its far edge
+stands $2.5\degree$ out; the slide only adds cells, so any wall the plain disc
+finds is still found. A PFJ core with the polar step ($\le322.5\,\si{\kelvin}$) in
+that neighborhood is kept as polar even when its own cell reads subtropical, and
+is exempt from the rule that drops a PFJ lying equatorward of an STJ (a cut-off
+low's jet can lie well south of a weak ridge-top ``STJ''). The superposition test
+reads the same neighborhood. A warm cyclonic maximum with only the middle step
+beside it is still dropped.
+
+The per-level membership floors and core
+speeds (in knots) are tabulated below. Membership is what makes a cell part of a jet
+of that class; the core speed is now used only to read fast air over an arctic
+column as the PFJ. The STJ's floors are the $50$-knot jet-stream definition at both
+levels: the tropopause and the anticyclonic curvature test are what keep
+subtropical fluff out, not the speed, and an autumn STJ running $55$--$60$\,kt at
+$300\,\si{\hecto\pascal}$ is marked.
 
 \begin{constbox}[Constants — jet thresholds (knots at 300 / 200\,hPa)]
 \centering\small
@@ -162,8 +205,11 @@ an autumn STJ running $55$--$60$\,kt at $300\,\si{\hecto\pascal}$ is marked.
 $300\ \si{\hecto\pascal}$ & $50/65$ & $60/80$ & $50/60$ \\
 $200\ \si{\hecto\pascal}$ & $40/55$ & $50/70$ & $50/70$ \\
 max prominence & \multicolumn{3}{c}{$10$\,kt above its col, on the class's mask}\\
-height floor & \multicolumn{3}{c}{$9350\ \si{\meter}$ (300) / $12100\ \si{\meter}$ (200)}\\
-$T_{500}$ gates & \multicolumn{3}{c}{STJ $>-16\,\degC$, AJ $\le-34\,\degC$}\\
+$\theta_{\text{DT}}$ (2\,PVU) & \multicolumn{3}{c}{STJ $\ge337.5\,\si{\kelvin}$; cap $40\degree$ in summer, $60\degree$ otherwise}\\
+superposed & \multicolumn{3}{c}{$\le322.5$ and $\ge347.5\,\si{\kelvin}$ within $1.5\degree$, $\le1.25\degree$ apart}\\
+core neighborhood & \multicolumn{3}{c}{$1.5\degree$ disc slid to the cyclonic side, far edge $2.5\degree$ out}\\
+height floor (proxy) & \multicolumn{3}{c}{$9350\ \si{\meter}$ (300) / $12100\ \si{\meter}$ (200)}\\
+$T_{500}$ gates & \multicolumn{3}{c}{STJ proxy $>-16\,\degC$, AJ $\le-34\,\degC$}\\
 \bottomrule
 \end{tabular}
 \end{constbox}
@@ -291,6 +337,38 @@ $25\degree$ of the equator. Candidate segments must be quasi-zonal (tilt
 $\le0.9$), long ($\ge2200\,\si{\kilo\meter}$), and cross a minimum shear
 ($0.6\,\si{\meter\per\second}$ per degree), and are drawn in the WMO double-dash
 convention.
+
+Two candidates that share more than a quarter of the shorter one's longitude span
+are a fork, not two features---off West Africa the ITCZ near $12\degree$N and the
+intertropical discontinuity near $20\degree$N, say---and only the stronger is kept,
+ranked by mean cyclonic shear times path length, with latitude breaking a tie; a
+split ITCZ in separate longitude bands keeps both. Before that, no candidate may
+lie within $3\degree$ of a storm-grade $850\,\si{\hecto\pascal}$ vorticity core:
+cyclonic relative vorticity of at least $4\times10^{-4}\,\si{\per\second}$ at
+$0.5\degree$ smoothing, one core per connected patch, at its peak. On the
+calibration analysis (27 September 2026, 12\,UTC) named storms measured
+$5.1$--$8.5\times10^{-4}$, depressions and invests $0.6$--$3.0\times10^{-4}$---a
+depression riding the trough is part of it, and stays---and the belt's own
+$99.9$th percentile $1.6\times10^{-4}\,\si{\per\second}$. The two rules are coupled.
+Every tropical cyclone puts a $u=0$ line with violent cyclonic shear through its
+center, and two storms side by side string one between them that out-shears any
+belt, so strongest-first without the storm disc hands a basin to its hurricanes;
+equatorward-first, the older rule, let a short fragment south of the belt replace
+it. Scored over twelve GFS analyses (22--27 September 2026) against the desks'
+stated positions, the mean latitude error went from $2.79\degree$ to $2.37\degree$
+in the East Pacific and from $1.15\degree$ to $0.99\degree$ in the west Pacific, with
+the Atlantic unchanged at $1.04\degree$; a $4\degree$ disc scored worse than $3$.
+
+Where a desk states positions---TAFB for the Atlantic and East Pacific, WFO Guam
+for the west Pacific from $130\degree$E to the date line---the globe draws the
+desk's line and the detector stands aside. Between two stated positions the line
+follows the detected $850\,\si{\hecto\pascal}$ axis, bent onto each position locally
+(by at most $4\degree$); carrying one position's offset along a whole leg scored
+worse on held-out positions ($1.57\degree$ against $0.71\degree$). Where a detected
+run meets a desk's end at the edge of its area, the desk's end stands and the
+detected run bends to it, the bend spread over at least $6\degree$ of longitude and
+climbing no more than $0.5\degree$ of latitude per degree; two detected runs meet
+halfway, and ends more than $6\degree$ of latitude apart are left as two features.
 
 \begin{prodbox}
 \textbf{Products.} Upper-level jet analyses (STJ/PFJ/AJ streaks with

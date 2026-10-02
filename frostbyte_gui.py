@@ -31,13 +31,6 @@ import fb_sources as _fb_sources
 _fb_sources.install()
 import fb_paths
 
-# The header module, for MIN_SUFFIX / twin_path (see look_path). Importing it
-# also installs its dual save, which belongs in the ENGINE children and not
-# here: the launcher's own figures are views, and 💾 Save re-renders at full
-# size in a lane whose child picks the setting up from the environment.
-import fb_banner
-fb_banner.set_both_looks(False)
-
 # Crash log, on-demand stack dumps, and a Ctrl-C that ends the app. FIRST,
 # ahead of every other import: a relaunched instance has no terminal to print
 # to (fb_relaunch detaches it), so until this runs every warning and traceback
@@ -81,6 +74,15 @@ if __name__ == "__main__":
         _fb_memwatch.pin_mmap_threshold()
     except Exception as _mm_err:
         print(f"[FrostByte] malloc tuning skipped: {_mm_err}", file=_sys.stderr)
+
+# The header module, for MIN_SUFFIX / twin_path (see look_path). Importing it
+# also installs its dual save, which belongs in the ENGINE children and not
+# here: the launcher's own figures are views, and 💾 Save re-renders at full
+# size in a lane whose child picks the setting up from the environment.
+# Below the crash log on purpose: it is the first import of numpy and
+# matplotlib, and a DLL that dies loading must leave a trace in the log.
+import fb_banner
+fb_banner.set_both_looks(False)
 
 # Data-only NWS CLI site catalog (state -> climate-report stations). Guarded:
 # a missing catalog only degrades the climate-report pickers, never the GUI.
@@ -145,6 +147,9 @@ try:
     # The cross-lane budget: a dozen lanes each allowing themselves one
     # child is a dozen renders. Only rotas ask -- see may_start_lane.
     from fb_limits import may_start_lane as _may_start_lane
+    # A lane's stderr into the app's log (the globe's imagery builders say
+    # there why a tile was not made; nothing used to read it).
+    from fb_limits import relay_stderr as _relay_stderr
 except Exception:
     def _wrap_command(cmd, **_kw):
         return list(cmd)
@@ -170,6 +175,9 @@ except Exception:
 
     def _may_start_lane(*_a, **_kw):
         return True
+
+    def _relay_stderr(*_a, **_kw):
+        pass
 from datetime import datetime, timedelta, timezone
 
 # The Products view's model page (NEXLAB's shape). Guarded like every other
@@ -192,7 +200,7 @@ os.environ.setdefault("QT_API", "pyqt6")
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF,
                           QEvent, QThread, QProcess, pyqtSignal, pyqtSlot,
                           QUrl, QDate, QByteArray, QEventLoop)
-from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
+from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont, QFontMetricsF,
                          QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QLineEdit,
@@ -286,6 +294,12 @@ try:
     import fb_errlog
 except Exception:
     fb_errlog = None
+# ...and what in it keeps coming back (the status bar's "⚠ N problems
+# repeating" link; see _health_tick).
+try:
+    import fb_health
+except Exception:
+    fb_health = None
 
 
 def _journal(where, message, detail="", level="ERROR"):
@@ -311,6 +325,12 @@ try:
     import fb_school_export
 except Exception:
     fb_school_export = None
+# The first-launch tour. Guarded like the rest: without it, Take the tour
+# says so and a first launch opens on the globe exactly as it always did.
+try:
+    import fb_tour
+except Exception:
+    fb_tour = None
 # The three picker maps (Regional / State / Specialty). Guarded like the rest:
 # every panel builder returns early when this is None, and the tab is fully
 # usable without it — the maps aim the rows, they never launch anything.
@@ -486,6 +506,15 @@ if __name__ == "__main__":
         _BOOT = fb_splash.begin(sys.argv)
     except Exception as _boot_err:
         print(f"[FrostByte] boot window unavailable: {_boot_err}", file=sys.stderr)
+    # The last launch died on this screen? Say so now, before this one gets
+    # as far, and let the person save the report (fb_lastrun).
+    if _BOOT is not None:
+        try:
+            import fb_lastrun
+            fb_lastrun.offer(_BOOT.win)
+        except Exception as _lr_err:                          # noqa: BLE001
+            print(f"[FrostByte] last-launch report skipped: {_lr_err}",
+                  file=sys.stderr)
 
 
 def _boot_step(key, text, detail=None):
@@ -1905,6 +1934,7 @@ def build_stylesheet():
     QLabel#StatusDot {{ color: {C('success')}; font-size: 11px; }}
     QLabel#StatusHint {{ color: {C('text_faint')}; font-size: 11px; }}
     QLabel#StatusUpdate {{ font-size: 11px; font-weight: 600; }}
+    QLabel#StatusHealth {{ font-size: 11px; font-weight: 600; }}
     """
 
 
@@ -2693,7 +2723,7 @@ SCRIPT_FILES = {
     "il_wpc": "state_maps/il_wpc.py",
     "oh_md": "state_maps/oh_md.py",
     "oh_wpc": "state_maps/oh_wpc.py",
-    "ga_ndfd_fcst": "products/ga_wx_fcst.py",
+    "ga_ndfd_fcst": "state_maps/ga_wx_fcst.py",
     "atl_maps": "engine/atl_weather_maps.py",
     "conus_maps": "engine/weather_maps.py",
     "eu_maps": "engine/eu_weather_maps.py",
@@ -2757,6 +2787,8 @@ SCRIPT_FILES = {
     "main_cli": "products/frostbyte.py",
     "fcst_meteogram": "products/forecast_meteogram.py",
     "obs_meteogram": "products/obs_meteogram.py",
+    # station MOS text guidance (MAV/MET/MEX/LAMP/NBM) against its raw model
+    "mos_guidance": "products/mos_guidance.py",
     "gefs_plume": "products/gefs_plume_meteogram.py",
     # ...and ECMWF's two ensembles, member by member (fb_ecmwf_ens)
     "ecmwf_plume": "products/ecmwf_ens_plume.py",
@@ -2874,7 +2906,7 @@ _MINIMAL_LOOK_SCRIPTS = frozenset(
         "tc_diag", "tc_ace", "tc_recon",
         # the rest of the whole-figure specialty plots
         "astro", "windrose", "airsigmet", "bathymetry", "gfswave_maps",
-        "fcst_meteogram", "obs_meteogram", "cfs_plume",
+        "fcst_meteogram", "obs_meteogram", "cfs_plume", "mos_guidance",
     ))
 
 # --- Utilities menus --------------------------------------------------------
@@ -3065,6 +3097,8 @@ def _fan_activity(owner):
         lab = (rec.get("spec") or {}).get("label") or "the previous model"
         model = _fan_model_of(rec.get("spec") or {})
         who = f"{model} · {lab}" if model else lab
+        if rec.get("why"):
+            return f"Paused {who} while {rec['why']} loads."
         return f"Paused {who}. It resumes when this page is idle."
     return ""
 
@@ -3151,13 +3185,18 @@ def _fan_release_parked(owner):
         del later[:]
 
 
-def _fan_park(owner):
+def _fan_park(owner, why=""):
     """SIGSTOP the piece in flight and take it off the lane.
 
     The frames it already filed stay filed. The process keeps the window it
     was cutting, frozen, and does not hold a lane slot (fb_limits.note_paused).
     False when there is nothing to pause or the process has no pid yet — the
-    caller kills that one, which is the old path."""
+    caller kills that one, which is the old path.
+
+    `why` names what the piece stepped aside for when that is not a model
+    switch -- a loop the reader is watching load (_fan_yield_tick) -- so the
+    page can say so, and so that pause is resumed the moment the loop lands
+    rather than on the rota's next minute."""
     proc = getattr(owner, "_fan_proc", None)
     spec = getattr(owner, "_fan_spec", None)
     if proc is None or not spec or not spec.get("key"):
@@ -3192,9 +3231,11 @@ def _fan_park(owner):
         "hours": list(getattr(owner, "_fan_hours", []) or []),
         "run": getattr(owner, "_fan_run", "") or "",
         "tried": getattr(owner, "_fan_tried", None),
+        "pending": getattr(owner, "_fan_pending", None),
         "live": dict(getattr(owner, "_fan_live", None) or {}),
         "paused_at": time.time(),
         "run_s": run_s,
+        "why": why or "",
     }
     owner._fan_proc = None
     owner._fan_spec = None
@@ -3202,6 +3243,7 @@ def _fan_park(owner):
     owner._fan_hours = []
     owner._fan_run = ""
     owner._fan_tried = None
+    owner._fan_pending = None
     owner._fan_live = {}
     owner._fan_run_at = 0.0
     owner._fan_run_s = 0.0
@@ -3310,6 +3352,7 @@ def _fan_unpark(owner, key=None):
     owner._fan_hours = list(rec.get("hours") or [])
     owner._fan_run = rec.get("run") or ""
     owner._fan_tried = rec.get("tried")
+    owner._fan_pending = rec.get("pending")
     owner._fan_live = dict(rec.get("live") or {})
     owner._fan_run_s = float(rec.get("run_s") or 0.0)
     owner._fan_run_at = time.time()
@@ -3338,6 +3381,31 @@ def _fan_rewrite_fhr(command, a, b, step):
     else:
         cmd += ["--fhr", token]
     return cmd
+
+
+def _fan_next_window(host, spec):
+    """The --fhr of the window a reader would ask for after `spec`'s:
+    (module-level: a stand-in host that borrows _fan_generate has it)
+    the same span again, starting one step past its end, cut at the
+    card's horizon -- or None when there is no room for another step."""
+    try:
+        hours = [int(h) for h in (spec.get("hours") or [])]
+        step = max(1, int(spec.get("step") or 1))
+        rng = getattr(host, "fcst_rng", None)
+        top = int(getattr(rng, "_hi", 0) or 0)
+        if spec.get("unit") == "min":
+            top = SUBH_LAST_H * 60
+    except (TypeError, ValueError):
+        return None
+    if not hours or top <= hours[-1]:
+        return None
+    a2 = hours[-1] + step
+    b2 = min(a2 + (hours[-1] - hours[0]), top)
+    if b2 <= a2:
+        # --animate needs a RANGE, not an hour; the engine clamps --fhr to
+        # the model's own horizon, as it does for the rota's last piece
+        b2 = a2 + step
+    return f"{a2}-{b2}/{step}"
 
 
 def _fan_leading_run(missing, built, n):
@@ -3465,13 +3533,25 @@ def _fan_note_recent(owner, spec, model=""):
     hours = [int(h) for h in (spec.get("hours") or [])]
     if rec and rec[0].get("key") == spec["key"] and rec[0].get("hours") == hours:
         return
-    entry = {k: spec.get(k) for k in ("key", "step", "lead", "fps", "unit",
-                                      "label")}
-    entry.update(command=[str(a) for a in spec["command"]], hours=hours,
-                 model=model or _fan_model_of(spec), seen=time.time())
+    entry = _fan_entry(spec, model)
     rec[:] = ([entry] + [s for s in rec if s.get("key") != spec["key"]]
               )[:FAN_RECENT_MAX]
-    path = _fan_recent_path()
+    _fan_write_list(_fan_recent_path(), rec, "recent list")
+
+
+def _fan_entry(spec, model=""):
+    """What a list on disk keeps of a recipe: enough to build it again."""
+    entry = {k: spec.get(k) for k in ("key", "step", "lead", "fps", "unit",
+                                      "label")}
+    entry.update(command=[str(a) for a in spec["command"]],
+                 hours=[int(h) for h in (spec.get("hours") or [])],
+                 model=model or _fan_model_of(spec), seen=time.time())
+    return entry
+
+
+def _fan_write_list(path, rec, what):
+    """Write one of the rota's lists beside the fan index, atomically. `path`
+    None is a test that has not moved the preview root: nothing is written."""
     if not path:
         return
     try:
@@ -3481,7 +3561,131 @@ def _fan_note_recent(owner, spec, model=""):
             json.dump(rec, f)
         os.replace(tmp, path)
     except OSError as e:                                      # noqa: BLE001
-        logging.debug("fan rota: the recent list was not written (%s)", e)
+        logging.debug("fan rota: the %s was not written (%s)", what, e)
+
+
+# THE KEEP-WARM LIST. Evan, 2026-09-27, asked whether idle time should load
+# every model. Not every one: the link is ~40-45 Mbit/s, the forecast cache
+# has a ceiling, and the hourly models are stale an hour after they are
+# built, so a queue of all of them never empties and every loop and click
+# waits behind it. What idle time keeps instead is the last few PRODUCTS
+# looked at, each on the three models they get compared on -- the Blend, the
+# GFS and the ECMWF -- so flipping models on a product he reads finds it
+# built. Read off the card while the product was on it (_fan_warm_twins lends
+# the model picker, as the Blend twin does), never a catalog of its own, and
+# on disk beside the recent list so a relaunch keeps it. A fan here is
+# rebuilt on its model's own cadence (_fan_keep_s): once a cycle for these.
+FAN_WARM_MODELS = ("GFS", "ECMWF")      # ...after the Blend, always first
+FAN_WARM_PRODUCTS = 3
+
+
+def _fan_warm_models(owner):
+    """The models the keep-warm list holds each product on, the Blend first
+    (by the card's own label, as _fan_is_blend reads it)."""
+    return ((getattr(owner, "_FCST_BLEND_LABEL", "FrostByte Blend"),)
+            + FAN_WARM_MODELS)
+
+
+def _fan_warm_path():
+    """PREVIEW_ROOT/_fan_warm.json, or None under a test that has not moved
+    the preview root (see _fan_recent_path)."""
+    if (os.environ.get("PYTEST_CURRENT_TEST")
+            and PREVIEW_ROOT == _FAN_RECENT_HOME):
+        return None
+    return os.path.join(PREVIEW_ROOT, "_fan_warm.json")
+
+
+def _fan_warm(owner):
+    """The keep-warm list, newest product first: [{product, hours, seen,
+    fans: [spec, ...]}, ...], read from disk once per process. Each fan's key
+    is derived again from its command and a fan whose engine has gone is
+    dropped, as the recent list does (_fan_recent)."""
+    rec = getattr(owner, "_fan_warm_list", None)
+    if rec is not None:
+        return rec
+    rec = []
+    path = _fan_warm_path()
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for e in data if isinstance(data, list) else []:
+                fans = []
+                for s in e.get("fans") or []:
+                    cmd = [str(a) for a in (s.get("command") or [])]
+                    if (len(cmd) >= 2 and s.get("hours")
+                            and os.path.exists(cmd[1])):
+                        fans.append({**s, "command": cmd,
+                                     "key": fan_key(cmd)})
+                if fans and e.get("product"):
+                    rec.append({**e, "fans": fans})
+        except (OSError, ValueError, TypeError, AttributeError):
+            rec = []
+    try:
+        owner._fan_warm_list = rec
+    except AttributeError:
+        pass
+    return rec
+
+
+def _fan_card_product(owner):
+    """[product, region, sector] as the card names them: what "the same
+    product" means to the keep-warm list, whichever model draws it (the
+    recipes themselves differ by model: a world region's ECMWF is a
+    different engine from its GFS). None where there is no card."""
+    try:
+        prod = [str(owner.fcst_map_type.currentText()),
+                str(owner.fcst_region.currentText())]
+    except (AttributeError, RuntimeError):
+        return None
+    try:
+        sector = owner.fcst_sector.currentText()
+    except (AttributeError, RuntimeError):
+        sector = ""
+    return prod + [str(sector or "")]
+
+
+def _fan_note_warm(owner, spec, model=""):
+    """Put the product on screen at the head of the keep-warm list, with its
+    fan on each of _fan_warm_models: the card's own recipe for the model it
+    is on, a twin read off the card for the others (_fan_warm_twins).
+
+    A no-op while the head is already this product over these hours (the
+    rota ticks once a minute forever), and for a pinned run, which is one
+    cycle of one model and not a product kept current. A product none of
+    the three can draw is still noted, so the twins are not asked again
+    every minute, but it never costs a kept product its place."""
+    if not spec or not spec.get("key") or not spec.get("command"):
+        return
+    if "--run" in [str(a) for a in spec["command"]]:
+        return
+    product = _fan_card_product(owner)
+    if not product:
+        return
+    rec = _fan_warm(owner)
+    hours = [int(h) for h in (spec.get("hours") or [])]
+    if (rec and rec[0].get("product") == product
+            and rec[0].get("hours") == hours):
+        return
+    model = model or _fan_card_model(owner)
+    twins = {}
+    twins_of = getattr(owner, "_fan_warm_twins", None)
+    if callable(twins_of):
+        try:
+            twins = twins_of() or {}
+        except Exception:                                     # noqa: BLE001
+            logging.debug("fan rota: no keep-warm twins", exc_info=True)
+    fans = []
+    for m in _fan_warm_models(owner):
+        s = spec if m == model else twins.get(m)
+        if s and s.get("key") and s.get("command"):
+            fans.append(_fan_entry(s, m))
+    others = [e for e in rec
+              if e.get("product") != product and e.get("fans")]
+    rec[:] = ([{"product": product, "hours": hours, "seen": time.time(),
+                "fans": fans}]
+              + others[:FAN_WARM_PRODUCTS - (1 if fans else 0)])
+    _fan_write_list(_fan_warm_path(), rec, "keep-warm list")
 
 
 def _fan_card_model(owner):
@@ -3512,8 +3716,13 @@ def _fan_idle_queue(owner):
     2026-09-21). Within the Blend and then within everything else: a fan
     the reader left part-built (_fan_later), then the Blend of the product
     on screen (_fan_blend_twin, when the card is on another model), then the
-    fans looked at lately (_fan_recent), newest first. The fan on screen is
-    not here; it is the rota's own (_fan_tick)."""
+    keep-warm list (_fan_warm: the last few products on the Blend, GFS and
+    ECMWF), then the fans looked at lately (_fan_recent), newest first. The
+    fan on screen is not here; it is the rota's own (_fan_tick).
+
+    NO HOURLY MODEL (_fan_is_hourly). A fan of one is stale an hour after it
+    is built, so in idle time it is a queue that never empties, downloading
+    for good; it is built while it is on screen (Evan, 2026-09-27)."""
     on_key = (getattr(owner, "_fan_seen", None) or (None, None))[0]
     later = list(getattr(owner, "_fan_later", None) or [])
     twin = None
@@ -3523,12 +3732,14 @@ def _fan_idle_queue(owner):
             twin = twin_of()
         except Exception:                                     # noqa: BLE001
             logging.debug("fan rota: no Blend twin", exc_info=True)
-    pool = later + ([twin] if twin else []) + list(_fan_recent(owner))
+    warm = [s for e in _fan_warm(owner) for s in (e.get("fans") or [])]
+    pool = (later + ([twin] if twin else []) + warm
+            + list(_fan_recent(owner)))
     out, seen = [], {on_key}
     for blend in (True, False):
         for spec in pool:
             key = (spec or {}).get("key")
-            if (not key or key in seen
+            if (not key or key in seen or _fan_is_hourly(spec)
                     or _fan_is_blend(owner, spec) is not blend):
                 continue
             seen.add(key)
@@ -3536,10 +3747,21 @@ def _fan_idle_queue(owner):
     return out
 
 
+def _fan_is_hourly(spec):
+    """Does `spec`'s own model post a run every hour (_fan_cadence)? Idle
+    time leaves those to the screen (_fan_idle_queue)."""
+    return _fan_cadence((spec or {}).get("key")) < FAN_DEFAULT_REFRESH_S
+
+
 def _fan_idle(owner):
     """The model on screen needs nothing. Resume a paused piece, then take
     the next piece of the first fan down _fan_idle_queue that is missing
-    hours, so idle time keeps downloading -- the Blend's first."""
+    hours, so idle time keeps downloading -- the Blend's first.
+
+    Not while the reader is watching a satellite or radar loop load
+    (_imagery_in_flight): idle time is what is left over, and on one link a
+    background fan and a loop both crawl. A piece already running steps
+    aside for the loop too (_fan_yield_tick)."""
     if not getattr(owner, "fan_prebuild_enabled", False):
         return False
     if getattr(owner, "_fan_proc", None) is not None:
@@ -3547,6 +3769,8 @@ def _fan_idle(owner):
     if getattr(owner, "_runners", None):
         return False
     if _ana_click_in_flight(owner):
+        return False
+    if _imagery_in_flight(owner):
         return False
     if _fan_unpark(owner):
         return True
@@ -3578,6 +3802,110 @@ def _charts_click_in_flight(owner):
     minutes behind a forecast fan, an RTOFS pull and satellite prefetch.
     Nothing in flight elsewhere is killed for it -- only new starts wait."""
     return _ana_click_in_flight(owner) or _fan_click_in_flight(owner)
+
+
+def _widget_seen(w):
+    """Is `w` on screen (its own window, or its tab current)? False for a
+    missing or deleted widget."""
+    try:
+        return bool(w is not None and w.isVisible())
+    except (RuntimeError, AttributeError):
+        return False
+
+
+def _map_fetching(panel):
+    """Is a sector map's imagery build still running, or held a few hundred
+    ms by its debounce? The build's thread lives until the whole loop has
+    landed (its frames drape as they arrive), and a superseded one is not
+    counted (sector_map._start_imagery)."""
+    if getattr(panel, "_img_pending", None) is not None:
+        return True
+    flight = getattr(panel, "_img_flight", None)
+    try:
+        return bool(flight is not None and flight[1].is_alive()
+                    and flight[0] == getattr(panel, "_img_token", None))
+    except (AttributeError, IndexError, TypeError):
+        return False
+
+
+def _imagery_in_flight(owner):
+    """The satellite or radar loop the reader can SEE still loading, in a
+    few words for the model page ("the satellite loop"), or "" when none is.
+
+    Evan, 2026-09-27, on idle time loading models in the background: "when a
+    task, or sat/radar loop, etc isn't being loaded". A clicked chart and a
+    running task already held the background lanes; a loop did not, because
+    the sector maps fetch on threads inside the app and a lane budget counts
+    only lanes, so a 48-frame sandwich shared the link with a Blend fan's
+    ICON pulls and both crawled. Only what is on screen counts: a loop
+    warming on a page nobody is looking at is background work too."""
+    sat = getattr(owner, "sat_map_panel", None)
+    if _widget_seen(sat) and _map_fetching(sat):
+        return "the satellite loop"
+    rad = getattr(owner, "radar_map_panel", None)
+    if _widget_seen(rad) and _map_fetching(rad):
+        return "the radar loop"
+    globe = getattr(owner, "satrad_globe", None)
+    if _widget_seen(globe) and (
+            getattr(globe, "_proc", None) is not None
+            or getattr(globe, "_page_proc", None) is not None):
+        return "the globe loop"
+    viewer = getattr(owner, "nexrad_viewer", None)
+    if _widget_seen(viewer):
+        if getattr(owner, "_nexrad_proc", None) is not None:
+            return "the NEXRAD loop"
+        try:
+            for i in range(1, int(viewer.pane_count())):
+                if viewer.pane(i).proc is not None:
+                    return "the NEXRAD loop"
+        except (AttributeError, IndexError, RuntimeError, TypeError,
+                ValueError):
+            pass
+    return ""
+
+
+def _charts_page_visible(owner):
+    """Is the Charts page on screen?"""
+    return _widget_seen(getattr(owner, "model_browser", None))
+
+
+# How often a running fan piece checks for a loop it should step aside for.
+# Cheap -- a few attribute reads -- and short, because a loop's first frames
+# are the ones being waited for.
+FAN_YIELD_POLL_MS = 2000
+
+
+def _fan_yield_tick(owner):
+    """Pause the fan piece in flight while a loop the reader is watching
+    loads (_imagery_in_flight), and look again the moment it has landed.
+
+    Paused, not killed: SIGSTOP holds the piece where it was (_fan_park),
+    and what it had downloaded is on disk either way. A fan the reader aimed
+    at keeps going while the Charts page is on screen -- that one is being
+    watched too. When the loop lands the rota is ticked at once rather than
+    on its next minute, which resumes the paused piece or starts the next
+    one by the rota's own rules (_fan_tick, _fan_idle)."""
+    why = _imagery_in_flight(owner)
+    was = getattr(owner, "_fan_yield_why", "")
+    try:
+        owner._fan_yield_why = why
+    except AttributeError:
+        pass
+    if why:
+        spec = getattr(owner, "_fan_spec", None) or {}
+        if (getattr(owner, "_fan_proc", None) is not None
+                and not (_fan_is_aimed(owner, spec.get("key"))
+                         and _charts_page_visible(owner))):
+            _fan_park(owner, why=why)
+        return
+    if was:
+        # The loop has landed; a pause the rota does not resume now (the
+        # page is on Analysis, a task is running) is an ordinary pause.
+        for rec in (getattr(owner, "_fan_parked", None) or {}).values():
+            rec["why"] = ""
+        tick = getattr(owner, "_fan_tick", None)
+        if callable(tick):
+            tick()
 
 
 def _charts_side(owner):
@@ -3802,6 +4130,13 @@ WINDOW_FLOOR = {"p6": 6, "p12": 12, "p24": 24,
                 "tmax24": 24, "tmin24": 24, "hgtchg500": 12,
                 "spreadqpf": 24, "probqpf05": 24, "probqpf1": 24,
                 "probqpf2": 24}
+
+# ...and the RUN TOTALS (F000 -> F), which have no frame at F000 itself but
+# no fixed floor either: the first frame is one step in. Mirrors
+# forecast_maps._NO_F000, pinned by test_fan_rota. A Total Precip fan that
+# asked for F000 stopped at the end of its first piece (Evan, 2026-09-27).
+NO_F000 = frozenset({"ptotal", "cprecip", "sntot", "snktot", "fzra",
+                     "snowchg", "ensqpf"})
 
 # --- and what a model simply has no road to --------------------------------
 # forecast_maps._unsupported_products() is where this is decided, off the
@@ -4255,6 +4590,15 @@ FAN_CADENCE = {"hrefpmm3": 3, "hreflpmm3": 3, "hrefavg3": 3,
 WINDOW_FLOOR.update({"hrefpmm3": 3, "hreflpmm3": 3, "hrefavg3": 3,
                      "hrefp_qpf3h1": 3, "hrefp_qpf6h2": 6,
                      "hrefp_qpf24h3": 24, "hrefp_sn6h3": 6})
+# THE CONUS BLEND IS HOURLY since 2026-09-28 -- its GFS base comes off
+# NOMADS's hourly files between UCAR's 3-hour steps (forecast_maps
+# GFS_HOURLY) -- except on these, whose GFS road is UCAR's alone: the winter
+# totals, snow depth and the 24-h extremes walk every bucket of the run
+# through THREDDS. Their Blend fans step every third hour, as a FAN_CADENCE
+# does. Mirror of forecast_maps._GFS_HOURLY_NO, pinned by test_fan_rota.
+BLEND_3H = frozenset({"sn6", "sn12", "sn24", "sntot", "snk6", "snk12",
+                      "snk24", "snktot", "fzra", "snod", "snowchg",
+                      "tmax24", "tmin24", "hgtchg500"})
 
 # THE SREF, the HREF's elder: 26 members at 16 km, 3-hourly to F87 off the
 # 03/09/15/21Z runs, and the same shape -- NCEP's own mean, member-max,
@@ -4322,6 +4666,20 @@ def plume_command(loc, hours, model="GEFS"):
                "--model", sysn]
     if hours:
         cmd.extend(["--hours", hours])
+    return cmd
+
+
+def mos_command(icao, guidance="MAV", raw="parent"):
+    """The argv for the MOS Guidance row, or None when the station box does
+    not hold something that could be an airport id. A bare three-letter id
+    is passed through: mos_guidance puts the K on it."""
+    icao = re.sub(r"\s+", "", str(icao or "")).upper()
+    if not re.fullmatch(r"[A-Z0-9]{3,4}", icao):
+        return None
+    cmd = [sys.executable, SCRIPT_FILES["mos_guidance"], icao,
+           "--guidance", (guidance or "MAV").upper()]
+    if raw and raw != "parent":
+        cmd += ["--raw", raw]
     return cmd
 
 
@@ -4523,6 +4881,13 @@ GLOBE_FAIL_COOLDOWN_MAX_S = 3 * 3600
 # a radar mosaic every two, and a warning is issued the moment it is issued.
 # Nothing is fetched at all unless a switch is on (see _globe_overlay_tick).
 GLOBE_OVERLAY_REFRESH_S = 5 * 60
+# ...but a LAUNCH opens on the last session's sky up to this old. The splash
+# holds for the imagery pane's first sky, and under a five-minute window
+# every relaunch ten or twenty minutes after the last one sat out the whole
+# 75 s leash on a fresh fetch (2026-09-28). The bundle is adopted, the pane
+# shows it with its own valid time, and the tick fetches a new one at once
+# -- adopting is the first answer, not the last (see _adopt, _tick).
+GLOBE_OVERLAY_ADOPT_S = 2 * 3600
 
 # How old the storm globe may be before opening it re-asks the feeds. The
 # advisory cycle is six-hourly and the b-decks update on the same beat, so
@@ -4552,6 +4917,45 @@ METAR_FRESH_S = 5 * 60
 # spin brings into frame — so the request covers the whole frame and then
 # some, and moving around inside it costs nothing.
 METAR_MAX_IDS = 400
+# The METAR fields on the Aviation map: thousands of plain airports with
+# nothing to launch and no profile written for them, so they come in last
+# and dimmest, past the BUFKIT sites' gate (WeatherLauncherApp._BUFKIT_ZOOM)
+# -- over one state, not over a quarter of the country.
+METAR_SITE_ZOOM = 6.0
+METAR_SITE_RGB = (105, 122, 142)
+
+
+def _metar_site_dots(have):
+    """The METAR fields as Aviation-map dots, minus the ICAOs in `have` (a
+    sounding site keeps its own dot). [] when the catalog cannot be read:
+    the map then shows what it always showed, not nothing.
+
+    A module function rather than a method because the dot builder is
+    borrowed by stand-in hosts in the tests, and a helper reached through
+    `self` is one they do not have."""
+    if fb_pickmap is None:
+        return []
+    try:
+        import sector_map as SM
+        codes, names, lats, lons = SM._airport_catalog("world")
+    except Exception as e:                                    # noqa: BLE001
+        print(f"[WARN] aviation map: airport catalog unread ({e}).")
+        return []
+    out = []
+    for code, name, lat, lon in zip(codes, names, lats, lons):
+        icao = str(code or "").strip().upper()
+        if not icao or icao in have:
+            continue
+        have.add(icao)
+        lat, lon = float(lat), float(lon)
+        out.append(fb_pickmap.Dot(
+            "ap:" + icao, icao, lon, lat, color=METAR_SITE_RGB,
+            min_zoom=METAR_SITE_ZOOM,
+            tip="%s · METAR site — click for the station time series "
+                "· right-click for the current obs" % name,
+            payload={"kind": "metar", "code": icao, "icao": icao,
+                     "lat": lat, "lon": lon, "place": name}))
+    return out
 # How much of the frame may be airports the last fetch did not name before
 # the next settle re-asks. A drag pauses often and slides the frame by a few
 # fields each time; a real move changes a real fraction of them.
@@ -7240,7 +7644,93 @@ class PointWindow(QDialog):
         f.setStyleHint(QFont.StyleHint.Monospace)
         f.setPointSize(10)
         self.body.setFont(f)
-        lay.addWidget(self.body, 1)
+        lay.addWidget(self.body, 3)
+        # THE COLUMN OF REPORTS HAS A BOX OF ITS OWN. Evan, 2026-10-02: "a
+        # scrollable box with as many obs as possible where this pink box
+        # is". The AWC hands back a station's last 400 reports; printed in
+        # the one text box they pushed the TAF a fortnight down the page
+        # and the whole window scrolled past the report to reach it. So
+        # the column scrolls inside its own frame, in the place the
+        # section always had -- after the remarks, before the forecast --
+        # and the report above it and the TAF below it stay where they
+        # are. The two boxes under it stay hidden until a station fills
+        # them; a point on a field with no station has nothing to put
+        # there, and an empty frame says "broken" rather than "none".
+        self._hist_head = QLabel("")
+        self._hist_head.setFont(f)
+        self._hist_head.setWordWrap(True)
+        self.history = QPlainTextEdit()
+        self.history.setReadOnly(True)
+        self.history.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.history.setFont(f)
+        self.tail = QPlainTextEdit()
+        self.tail.setReadOnly(True)
+        self.tail.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.tail.setFont(f)
+        for w in (self._hist_head, self.history, self.tail):
+            w.hide()
+        lay.addWidget(self._hist_head)
+        # Three parts to the report and its remarks, two to the column: the
+        # report is read first and whole, the column is read by scrolling.
+        lay.addWidget(self.history, 2)
+        lay.addWidget(self.tail)
+        self._line_px = QFontMetricsF(f).lineSpacing()
+
+    # The section that goes into its own scrolling box. One name, so the
+    # two fillers and the section builder cannot drift apart.
+    HISTORY_HEAD = "THE HOURS BEFORE IT"
+
+    def _render(self, sections):
+        """Lay [(HEADING, lines), ...] out across the three boxes: what
+        comes before the column in `body`, the column in `history`, what
+        follows it in `tail`. A heading of "" is a block already formatted
+        by its caller. Without a column everything lands in `body` as it
+        always did and the two lower boxes stay hidden."""
+        before, after, hist = [], [], None
+        for title, lines in sections:
+            lines = [str(ln) for ln in (lines or [])]
+            if title == self.HISTORY_HEAD:
+                if lines:
+                    hist = lines
+                continue
+            if not lines:
+                continue          # a heading with nothing under it teaches
+            dest = after if hist is not None else before   # people the
+            if dest:                                       # section is broken
+                dest.append("")
+            if title:
+                dest.append(title)
+                dest += [("  " + ln).rstrip() for ln in lines]
+            else:
+                dest += lines
+        if hist is None:
+            self.body.setPlainText("\n".join(
+                before + ([""] if before and after else []) + after))
+            for w in (self._hist_head, self.history, self.tail):
+                w.hide()
+            return
+        self.body.setPlainText("\n".join(before))
+        # history_section's shape: a parenthesised note, a blank, the lines.
+        note = hist[0] if hist[0].startswith("(") else ""
+        raw = list(hist[1:] if note else hist)
+        while raw and not raw[0].strip():
+            raw.pop(0)
+        self._hist_head.setText("%s — %d report%s %s" % (
+            self.HISTORY_HEAD, len(raw), "" if len(raw) == 1 else "s",
+            note))
+        self.history.setPlainText("\n".join(raw))
+        self.history.verticalScrollBar().setValue(0)
+        self._hist_head.show()
+        self.history.show()
+        if after:
+            self.tail.setPlainText("\n".join(after))
+            # Sized to what it holds, up to a dozen lines: the forecast is
+            # short and must not take the column's room from it.
+            rows = min(12, len(after)) + 1
+            self.tail.setFixedHeight(int(rows * self._line_px + 14))
+            self.tail.show()
+        else:
+            self.tail.hide()
 
     # -- wording -----------------------------------------------------------
     @staticmethod
@@ -7298,19 +7788,13 @@ class PointWindow(QDialog):
         self._head.setText(head)
         self.setWindowTitle("FrostByte — " + head)
         self._sub.setText(sub)
-        out = []
+        blocks = []
         for title, body in sections:
-            if not body:
-                continue          # a heading with nothing under it teaches
-            if out:               # people the section is broken
-                out.append("")
-            out.append(title)
             rows = list(body or [])
             if rows and isinstance(rows[0], (tuple, list)):
-                out += self._table([(str(a), str(b)) for a, b in rows])
-            else:
-                out += [("  " + str(ln)).rstrip() for ln in rows]
-        self.body.setPlainText("\n".join(out))
+                rows = self._rows([(str(a), str(b)) for a, b in rows])
+            blocks.append((title, rows))
+        self._render(blocks)
 
     def show_point(self, d, report=None, why=None, history=None,
                    taf=None, taf_why=None, remarks=None):
@@ -7386,13 +7870,11 @@ class PointWindow(QDialog):
                 out += ["  " + why]
             else:
                 out += ["  asking…"]
-            for title, lines in (self.remarks_section(remarks),
-                                 self.history_section(history),
-                                 self.taf_section(taf, taf_why)):
-                if lines:
-                    out += ["", title] + [("  " + ln).rstrip()
-                                          for ln in lines]
-        self.body.setPlainText("\n".join(out))
+            self._render([("", out), self.remarks_section(remarks),
+                          self.history_section(history),
+                          self.taf_section(taf, taf_why)])
+            return
+        self._render([("", out)])
 
     @staticmethod
     def remarks_section(remarks):
@@ -9386,6 +9868,10 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._sharp_have = None      # frames carrying a fine half for _focus
         self._built_have = None      # (which loop, have, sharp) last reported
         self._sharpen_due = False    # a chained sharpening pass is owed
+        self._base_have = 0          # world-base tiles standing (sat.base)
+        self._base_want = 0          # ...and how many the world wants
+        self._base_due = False       # the warm just finished the base: refetch
+        self._base_warms = 0         # base-level closings while still short
         self._sector_blob = None     # the box set the page was last handed
         self._more_sig = None        # ...and which tail it was streamed
         self._product_have = ""      # which imagery that bundle wears
@@ -9626,6 +10112,17 @@ class SatRadGlobePanel(QWidget, PopsOut):
 
     def _pop_title(self):
         return "The Satellite & Radar globe"
+
+    def closeEvent(self, ev):
+        """Closing the enlarged window puts the globe back, as the storm,
+        Space and bathymetry panels do. Without this the window's ✕ only
+        HID the panel: it stayed popped out, its ⧉ Put back went with it,
+        and the tab was left showing the placeholder with no way home."""
+        if self.popped_out:
+            ev.ignore()
+            self.put_back()
+            return
+        super().closeEvent(ev)
 
     # -- keeping one -------------------------------------------------------
     def _keep_clicked(self):
@@ -10094,7 +10591,8 @@ class SatRadGlobePanel(QWidget, PopsOut):
                 and self._loop_cap != self._loop_key()) \
             or (self.stride_wanted() != getattr(self, "_stride_have", 1)) \
             or (self.product_wanted() != self._product_have) \
-            or (self._sharpen_due and self.frames_wanted() > 1)
+            or (self._sharpen_due and self.frames_wanted() > 1) \
+            or self._base_due
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self._view_box(
             lambda box, w=want, p=path, st=stale:
@@ -10178,6 +10676,52 @@ class SatRadGlobePanel(QWidget, PopsOut):
                 return True
         return False
 
+    def _note_base(self, data):
+        """Read the builder's world-base census off a bundle (sat.base:
+        {want, have}). A bundle from a builder without the field counts
+        as complete -- there is nothing to hold for."""
+        base = ((data or {}).get("sat") or {}).get("base") \
+            if isinstance(data, dict) else None
+        try:
+            self._base_want = max(0, int((base or {}).get("want") or 0))
+            self._base_have = max(0, int((base or {}).get("have") or 0))
+        except (TypeError, ValueError, AttributeError):
+            self._base_want = self._base_have = 0
+        if self._base_have >= self._base_want:
+            self._base_warms = 0
+
+    # How many times the warm may close the base level with the base still
+    # short before the hold on sharpening is released anyway. A bird that
+    # answers the world sheet but never a tile over its ground (a WMS that
+    # times out at tile resolution, say) would otherwise hold the view at
+    # world resolution for as long as the tab stayed open; three sweeps is
+    # long past any transient.
+    BASE_WARM_GIVEUP = 3
+
+    def _base_complete(self):
+        """Has the FULL GLOBE loaded -- every world-base tile the world's
+        birds need, on disk and standing against that world? Evan:
+        "DO NOT SHARPEN IMAGES UNTIL THE FULL GLOBE HAS LOADED." Until
+        this says yes, no fetch carries a box, and the warm builds the
+        base instead (see _start_fetch). Released only by the base
+        completing or by BASE_WARM_GIVEUP sweeps failing to complete it."""
+        if self._base_have >= self._base_want:
+            return True
+        return self._base_warms >= self.BASE_WARM_GIVEUP
+
+    def base_warmed(self, built=1):
+        """The warm (the panel's own, or the splash's) just closed the
+        world-base level. If it built anything and the page's base is
+        still short, the next tick refetches the un-aimed picture so the
+        new tiles reach the page -- and only then may the view sharpen."""
+        if self._base_have >= self._base_want:
+            return
+        self._base_warms += 1
+        if not built and self._base_warms < self.BASE_WARM_GIVEUP:
+            return
+        self._base_due = True
+        self.wake()
+
     def _whole_image_up(self):
         """Is the ENTIRE picture on the page already?
 
@@ -10192,6 +10736,8 @@ class SatRadGlobePanel(QWidget, PopsOut):
         _start_fetch."""
         if self._stamp is None or not self._blob:
             return False
+        if not self._base_complete():
+            return False            # the full globe has not loaded
         if set(self.wanted()) - set(self._have):
             return False
         if self.product_wanted() != self._product_have:
@@ -10215,8 +10761,20 @@ class SatRadGlobePanel(QWidget, PopsOut):
             # moves somewhere that has never been built.
             self._maybe_prewarm()
             return                               # fresh, and still aimed
+        if box and not stale and not self._base_complete():
+            # THE PICTURE IS FRESH BUT ITS BASE IS NOT ALL THERE. Fetching
+            # again would only re-read the same short lattice; what is
+            # owed is the WARM, which rebuilds the missing (or outage-
+            # struck) base tiles, and base_warmed brings them to the page
+            # when it closes the level. No box goes out until then.
+            self._maybe_prewarm()
+            self.status.setText(
+                "🌍 Loading the full globe — %d of %d base tiles, "
+                "sharpening waits…" % (self._base_have, self._base_want))
+            return
         self._stop_prewarm()
         self._sharpen_due = False
+        self._base_due = False
         # THE ZOOM IS THE LAST THING THE LOADING ANSWERS TO.
         #
         # A picture the page does not have yet is fetched WHOLE — the
@@ -10288,6 +10846,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
             lambda code, _st, w=want, b=box, fr=frames,
                    pr=self.product_wanted(), sd=self.stride_wanted():
                 self._fetch_done(w, code, b, fr, pr, sd))
+        _relay_stderr(proc, "sat-globe sky", quiet=True)
         self._proc = proc
         if frames > 1:
             # THE PAGE HAS TO KNOW WHAT IS COMING BEFORE THE FIRST BUNDLE
@@ -10317,7 +10876,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
     def _adopt(self, path):
         import time
         try:
-            if time.time() - os.path.getmtime(path) > GLOBE_OVERLAY_REFRESH_S:
+            if time.time() - os.path.getmtime(path) > GLOBE_OVERLAY_ADOPT_S:
                 return
             with open(path, "r", encoding="utf-8") as fh:
                 blob = fh.read().strip()
@@ -10338,6 +10897,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
         except (OSError, ValueError, AttributeError):
             return
         self._blob = blob.replace("</", "<\\/")
+        self._note_base(data)
         self._have = tuple(keys)
         self._frames_have = frames
         self._product_have = prod
@@ -10434,6 +10994,9 @@ class SatRadGlobePanel(QWidget, PopsOut):
             __import__("fb_globe_overlays").__file__)
         proc = QProcess(self)
         proc.finished.connect(self._prewarm_done)
+        _relay_stderr(proc, "sat-globe warm", quiet=True)
+        proc.readyReadStandardOutput.connect(
+            lambda p=proc: self._prewarm_said(p))
         self._prewarm = proc
         argv = [script, os.path.join(self._page_dir(), "_prewarm.json"),
                 "--sat-mode", "imagery",
@@ -10449,6 +11012,29 @@ class SatRadGlobePanel(QWidget, PopsOut):
         _start_lane(proc, sys.executable, argv)
         logging.info("satrad globe: warming the globe to level %d",
                      self.PREWARM_LEVEL)
+
+    def _prewarm_said(self, proc):
+        """The warm's own narration (see fb_globe_overlays.main): the line
+        that matters here is WARM_LEVEL closing the world-base level."""
+        try:
+            text = bytes(proc.readAllStandardOutput()).decode(
+                "utf-8", "replace")
+        except Exception:                                    # noqa: BLE001
+            return
+        try:
+            import fb_globe_overlays as GO
+            base_level = GO.WORLD_BASE_LEVEL
+        except Exception:                                    # noqa: BLE001
+            base_level = 1
+        for line in text.splitlines():
+            bits = line.split()
+            if len(bits) >= 3 and bits[0] == "WARM_LEVEL":
+                try:
+                    z, built = int(bits[1]), int(bits[2])
+                except ValueError:
+                    continue
+                if z >= base_level:
+                    self.base_warmed(built)
 
     def _prewarm_done(self, code=0, _st=None):
         proc, self._prewarm = self._prewarm, None
@@ -10573,6 +11159,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
             merged.update(stage)
         self._blob = json.dumps(
             merged, separators=(",", ":")).replace("</", "<\\/")
+        self._note_base(merged)
         return bool(self._push_bundle())
 
     def _fetch_done(self, want, code, box=None, frames=1, product="",
@@ -10629,9 +11216,19 @@ class SatRadGlobePanel(QWidget, PopsOut):
             data = None
         if not isinstance(data, dict):
             data = {}
+        self._note_base(data)
         loop = (data.get("sat") or {}).get("loop")
         if not isinstance(loop, dict):
             loop = None
+        # WHICH BUCKETS THE LOOP IS, in the builder's words: it steps on the
+        # clock of the birds in view (30 minutes with Meteosat-9's share on
+        # screen) and steps past a bucket a painting bird has no scan of its
+        # own in, so the tail streamed after the bundle is read off this
+        # list rather than counted back from the anchor in ten-minute steps.
+        lb = loop.get("buckets") if loop else None
+        self._loop_buckets = (
+            ((max(1, int(frames)), max(1, int(stride)), product or ""),
+             [str(b) for b in lb]) if isinstance(lb, list) else None)
         # WHAT THE LAST PASS OF THIS SAME LOOP REPORTED -- the builder's
         # number against the builder's number. It used to be read off
         # `_frames_have`, which the page's own count overwrites: frames now
@@ -10744,10 +11341,19 @@ class SatRadGlobePanel(QWidget, PopsOut):
             # SETTLE_POLLS exists to prevent. Zeroed rather than left
             # alone so the second of quiet is counted from HERE.
             self._settle, self._settle_box = 0, None
-        logging.info("satrad globe: %s ready (%.1f MB%s)", ",".join(want),
+        logging.info("satrad globe: %s ready (%.1f MB%s%s)", ",".join(want),
                      len(blob) / 1e6,
                      f", {self._frames_have}/{want_n} frames"
-                     if want_n > 1 else "")
+                     if want_n > 1 else "",
+                     f", base {self._base_have}/{self._base_want}"
+                     if self._base_want else "")
+        if not self._base_complete() and not note:
+            # NOT DONE. The world sheet is up but the full globe is not:
+            # say so rather than "Live", and let the tick's idle path
+            # start the warm that builds the rest (see _start_fetch).
+            note = ("🌍 Loading the full globe — %d of %d base tiles, "
+                    "sharpening waits…" % (self._base_have,
+                                           self._base_want))
         self.status.setText(note or ("🌍 Live · " + ", ".join(want)
                                      + (" · looping" if want_n > 1
                                         and self.sw_loop.isChecked()
@@ -11048,6 +11654,14 @@ class SatRadGlobePanel(QWidget, PopsOut):
             (anchor - timedelta(minutes=GO.LOOP_STEP_MIN * stride * i)
              ).strftime("%Y%m%d%H%M")
             for i in order]
+        # ...unless the builder has said which buckets this loop IS (its
+        # clock and the buckets it stepped past; see _fetch_done), which
+        # it has for every loop but the very first ask of a session.
+        told = getattr(self, "_loop_buckets", None)
+        if told and told[0] == (want, stride, self.product_wanted() or ""):
+            lb = told[1]                                # oldest first
+            buckets = (list(reversed(lb)) if everything
+                       else lb[:max(0, len(lb) - GO.FRAME_EMBED_MAX)])
 
         CH = 4
 
@@ -13182,6 +13796,7 @@ class ProductWindow(QWidget):
             self._sync_dock_buttons()
             return
         self._release_host()
+        self._enlarged = False
         self._hidden = []
         for i in range(lay.count()):
             w = lay.itemAt(i).widget()
@@ -13224,6 +13839,7 @@ class ProductWindow(QWidget):
         if self.docked:
             self._last_host = self._host
             self._release_host()
+            self._enlarged = True       # closing the window comes home too
             self.setParent(self.owner, Qt.WindowType.Window
                            | Qt.WindowType.WindowMinimizeButtonHint
                            | Qt.WindowType.WindowMaximizeButtonHint
@@ -13899,6 +14515,22 @@ class ProductWindow(QWidget):
             ev.ignore()
             self._back_to_host()
             return
+        # An ENLARGED deck -- one ⧉ Enlarge took out of a tab -- goes back
+        # into that tab, the same as ⧉ Put back. A plain hide took the deck
+        # off screen and left the Preview tab saying "Products will appear
+        # here" over products it still held (Evan, 2026-09-26: "same issue
+        # with the preview screen"). A deck that was a window because there
+        # was no slot to dock in just hides, as it always has.
+        if getattr(self, "_enlarged", False) \
+                and getattr(self, "_last_host", None) is not None:
+            try:
+                self._toggle_dock()
+            except RuntimeError:        # the tab it came from is gone
+                self._enlarged = False
+            else:
+                if self.docked:
+                    ev.ignore()
+                    return
         self.owner._forget_popup(self)
         super().closeEvent(ev)
 
@@ -14909,6 +15541,10 @@ class ZoomPanImage(QWidget):
         self._line = None
         self._line_press = None
         self.on_line = None
+        # A click (not a drag) on a storm cell's marker or its TVS picks it
+        # in the storm table: on_storm_pick(cell id).
+        self.on_storm_pick = None
+        self.on_probe = None             # the ⌖ tool: cb(at, pos) on a click
         # The wheel GLIDES to its new zoom (_GLIDE_MS) instead of jumping a
         # notch at a time; `moving` tells the painter to reuse what it drew
         # a moment ago for the map's lines while the view is on the way.
@@ -14917,6 +15553,17 @@ class ZoomPanImage(QWidget):
         self._glide_timer.setInterval(15)
         self._glide_timer.timeout.connect(self._glide_step)
         self.moving = False
+        # THE VALUE UNDER THE CURSOR, stood on the key as a white rule edged
+        # in black with the number beside it (Evan, 2026-09-28: "a bar that
+        # scrolls up and down the colorbar ... that shows you the value of
+        # whatever the mouse cursor is on top of"). Read off the frame's
+        # index layer (nexrad_tools.value_at), never its colors. The owner
+        # sets `value_floor` with each frame: a gate the reader's threshold
+        # took off the picture reads nothing, as it shows nothing.
+        self.value_floor = None
+        self._hover = None               # pane point under the cursor
+        self._hover_val = None           # (value, text) on the key, or None
+        self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
         self.setMinimumSize(200, 200)
@@ -14997,6 +15644,8 @@ class ZoomPanImage(QWidget):
             self.reset_view()
         else:
             self._clamp_center()
+        # a resting cursor over a playing loop: the marker follows the scan
+        self._hover_val = self._hover_value()
         self.update()
 
     def _aspect(self):
@@ -15010,6 +15659,7 @@ class ZoomPanImage(QWidget):
         self._glm = None
         self._places = None
         self._storms = None
+        self._hover_val = None
         self.update()
 
     def set_places(self, layers):
@@ -15189,6 +15839,16 @@ class ZoomPanImage(QWidget):
             self._line_press = None
             self._sync_cursor()
 
+    def arm_probe(self, cb):
+        """The ⌖ tool: while armed, a click (not a drag) calls cb(at, pos)
+        with the frame point in 0..1 terms and the pane point; a drag
+        still pans. None disarms."""
+        self.on_probe = cb
+        if cb is not None:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self._sync_cursor()
+
     def set_line(self, line):
         """Show (or, with None, take off) a cross-section's line."""
         self._line = line
@@ -15215,9 +15875,21 @@ class ZoomPanImage(QWidget):
                 smooth=self._zoom <= self._SMOOTH_TO, slack=self._FILL_SLACK,
                 moving=self.moving, glm=self._glm, places=self._places)
             if self._storms is not None:
-                _nexrad_view().paint_storms(painter, self._storms, pl)
+                # From the sprite cache once the view settles; drawn
+                # straight while a drag moves it every paint.
+                if self.moving:
+                    _nexrad_view().paint_storms(painter, self._storms, pl)
+                else:
+                    _nexrad_view().paint_storms_cached(
+                        painter, self._storms, pl, self.width(),
+                        self.height())
             if self._line is not None:
                 self._paint_line(painter)
+            if self._hover_val is not None and self._ov is not None:
+                # after paint(), which Save shares: on screen only
+                _nexrad_view().paint_key_marker(
+                    painter, self._ov, self.width(), self.height(),
+                    *self._hover_val)
         elif self._pix is None and self._placeholder:
             painter.setPen(QColor("#00BFFF"))
             f = painter.font()
@@ -15348,6 +16020,7 @@ class ZoomPanImage(QWidget):
             ev.accept()
 
     def mouseMoveEvent(self, ev):
+        self._set_hover(ev.position())
         if self._line_press is not None:
             at = self.image_at(ev.position())
             if at is not None:
@@ -15373,6 +16046,47 @@ class ZoomPanImage(QWidget):
         self._moved()
         ev.accept()
 
+    def leaveEvent(self, ev):
+        self._set_hover(None)
+        super().leaveEvent(ev)
+
+    def _set_hover(self, pos):
+        """The cursor is at pane point `pos` (None: it left the pane)."""
+        self._hover = None if pos is None else QPointF(pos)
+        val = self._hover_value()
+        if val != self._hover_val:
+            self._hover_val = val
+            self.update()
+
+    def hover_value(self):
+        """(value, text) the key's marker is showing, or None."""
+        return self._hover_val
+
+    def _hover_value(self):
+        """(value, text) of the gate under the cursor, or None: off the
+        frame, no echo there, a frame with no index layer or no scale, or a
+        gate under the reader's threshold."""
+        if (self._hover is None or self._ov is None or self._pix is None
+                or self._pix.isNull() or not getattr(self._ov, "frame", None)):
+            return None
+        at = self.image_at(self._hover)
+        if at is None:
+            return None
+        try:
+            if _nexrad_view().key_scale(self._ov) is None:
+                return None
+            import nexrad_tools
+            got = nexrad_tools.value_at(self._ov.frame, at[0], at[1],
+                                        self.value_floor)
+            if got is None:
+                return None
+            value, over = got
+            unit = _nexrad_view().key_scale(self._ov).get("unit")
+            return value, nexrad_tools.value_text(self._ov.frame, value, over,
+                                                  unit=unit or None)
+        except Exception:                                # noqa: BLE001
+            return None
+
     def mouseReleaseEvent(self, ev):
         if self._line_press is not None:
             a, self._line_press = self._line_press, None
@@ -15397,6 +16111,15 @@ class ZoomPanImage(QWidget):
             self.moving = False
             self.update()                # let go: the map drawn sharp
             self._moved()
+        elif callable(self.on_probe):
+            at = self.image_at(ev.position())
+            if at is not None:
+                self.on_probe(at, QPointF(ev.position()))
+        elif self._storms is not None and callable(self.on_storm_pick):
+            cell = _nexrad_view().storm_at(self._storms, self._placement(),
+                                           QPointF(ev.position()))
+            if cell is not None:
+                self.on_storm_pick(cell["id"])
         ev.accept()
 
     def mouseDoubleClickEvent(self, ev):
@@ -15440,6 +16163,26 @@ class ZoomPanImage(QWidget):
         return _nexrad_view().hit_text(infos) if infos else ""
 
 
+# How long after a volume starts the radar may still be coming back to its
+# lowest tilt (SAILS / MESO-SAILS), and how long after a frame the next pass
+# can be there at the earliest.
+_L2_VOLUME_S = 8 * 60
+_L2_PASS_GAP_S = 90
+
+
+def _l2_pass_may_be_due(code, listed, held, now=None):
+    """Whether a Level II catch-up should look although no newer volume is
+    listed: the Level II listing names volumes, not cuts, so a SAILS pass
+    of the volume the radar is on never shows as a newer scan. True while
+    that volume is young enough to have one coming and the loop's newest
+    frame is at least a pass old."""
+    if not str(code or "").upper().startswith("L2"):
+        return False
+    now = now or datetime.now(timezone.utc)
+    return ((now - listed).total_seconds() <= _L2_VOLUME_S
+            and (now - held).total_seconds() >= _L2_PASS_GAP_S)
+
+
 def _nexrad_view():
     """fb_nexrad_view: the radar pane's painter and Save's (Qt-only, and
     light to import, but only the NEXRAD pane needs it)."""
@@ -15447,11 +16190,12 @@ def _nexrad_view():
     return fb_nexrad_view
 
 
-def _nexrad_frame_pixmap(path, floor):
-    """A panel frame as a pixmap, with the reader's threshold applied when
+def _nexrad_frame_image(path, floor):
+    """A panel frame as an image, with the reader's threshold applied when
     there is one: a pixel swap against the frame's own layers
     (nexrad_tools.apply_floor), ~50 ms, no render. A frame without layers
-    shows as it is."""
+    shows as it is. Safe off the GUI thread (_NexradDecode): an image, not a
+    pixmap, and the decode lets go of the GIL."""
     if floor is not None:
         try:
             import nexrad_tools
@@ -15462,8 +16206,68 @@ def _nexrad_frame_pixmap(path, floor):
             h, w = arr.shape[:2]
             img = QImage(arr.tobytes(), w, h, 3 * w,
                          QImage.Format.Format_RGB888)
-            return QPixmap.fromImage(img.copy())
-    return QPixmap(path)
+            return img.copy()
+    return QImage(path)
+
+
+def _nexrad_frame_pixmap(path, floor):
+    """_nexrad_frame_image, as the pixmap the pane shows."""
+    return QPixmap.fromImage(_nexrad_frame_image(path, floor))
+
+
+class _NexradDecode:
+    """The frames a playing loop is about to show, decoded ahead on a few
+    worker threads (WORKERS: a third of the cores, two to four, AHEAD
+    frames each pane), so a step on the GUI thread only turns a finished image
+    into a pixmap (~6 ms) instead of decoding a 2400 x 1600 PNG (~25 ms,
+    ~50 with a threshold) -- per pane, every step of a loop deeper than the
+    decoded-frame cache (Evan, 2026-09-30: the FPS "doesn't change fps";
+    a 48-scan dual loop spent ~36 ms a step here). One per pane."""
+
+    _pool = None
+    AHEAD = 3
+    WORKERS = max(2, min(4, (os.cpu_count() or 2) // 3))
+
+    def __init__(self):
+        self._jobs = {}                   # (path, floor) -> Future
+
+    @classmethod
+    def _executor(cls):
+        if cls._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            cls._pool = ThreadPoolExecutor(max_workers=cls.WORKERS,
+                                           thread_name_prefix="nexrad-decode")
+        return cls._pool
+
+    def want(self, keys):
+        """Decode these (path, floor) keys ahead; forget any others."""
+        keys = [k for k in keys if k[0]]
+        for k in list(self._jobs):
+            if k not in keys:
+                self._jobs.pop(k).cancel()
+        for k in keys:
+            if k not in self._jobs:
+                self._jobs[k] = self._executor().submit(
+                    _nexrad_frame_image, *k)
+
+    def pixmap(self, path, floor):
+        """The frame as a pixmap: from its decode ahead when there is one
+        (waiting out the rest of it), else decoded here."""
+        job = self._jobs.pop((path, floor), None)
+        img = None
+        if job is not None:
+            try:
+                img = job.result()
+            except Exception:                            # noqa: BLE001
+                img = None
+        if img is None:
+            img = _nexrad_frame_image(path, floor)
+        return QPixmap.fromImage(img)
+
+    def clear(self):
+        for job in self._jobs.values():
+            job.cancel()
+        self._jobs.clear()
 
 
 def _nexrad_floor_of(owner, code):
@@ -15507,6 +16311,7 @@ class _NexradLinkedPane:
         self.sig = None               # what this pane holds (launcher's key)
         self.frames = []              # [(valid_iso, path)] oldest -> newest
         self.pix = {}
+        self.decode = _NexradDecode()
         self.depth = 0
         self.proc = None
         self.buf = ""
@@ -15656,7 +16461,7 @@ class _NexradLinkedPane:
             return
         pm = self.pix.get(path)
         if pm is None:
-            pm = _nexrad_frame_pixmap(path, self.floor)
+            pm = self.decode.pixmap(path, self.floor)
             if len(self.pix) >= self._PIX_CACHE_MAX:
                 self.pix.pop(next(iter(self.pix)))
             self.pix[path] = pm
@@ -15664,6 +16469,7 @@ class _NexradLinkedPane:
             return
         first = self.shown is None and self.img._pix is None
         self.shown = path
+        self.img.value_floor = self.floor
         self.img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
         self.img.set_glm(self.owner.glm_for(path, valid))
         self.img.set_places(self.owner.places_for(path, valid))
@@ -15739,6 +16545,11 @@ def _nexrad_motion_spec(owner):
     that reads, else 'bunkers'. Module-level: the lane argv is borrowed onto
     test stand-ins that have no rail."""
     text = str(getattr(owner, "_radar_nexrad_motion", "") or "").strip()
+    if text.lower() in _MOTION_CELL_WORDS:
+        # The picked cell's own NST motion (Bunkers until one is picked,
+        # or while the pick has no track).
+        got = _nexrad_picked_motion(owner)
+        return got or "bunkers"
     if text:
         try:
             import nexrad_l2_analysis
@@ -15748,6 +16559,50 @@ def _nexrad_motion_spec(owner):
         if m is not None:
             return f"{m.dir_from:g}/{m.kt:g}"
     return "bunkers"
+
+
+_MOTION_CELL_WORDS = ("cell", "pick", "picked", "storm")
+
+
+def _nexrad_reload_srv_panes(owner):
+    """Reload whichever of `owner`'s panes show SRV: their frames are keyed
+    by the motion, so a new one is not replayed from the old frames.
+    Module-level: the motion box's handler is borrowed onto test stand-ins
+    that have the pane methods and nothing else."""
+    prods = owner._nexrad_pane_prods()
+    srv = [i for i, c in enumerate(prods[:owner._nexrad_pane_count()])
+           if (_nexrad_l2(c) or ("",))[0] == "SRV"]
+    if 0 in srv:
+        # The main pane's signature has no motion in it (the catch-up
+        # unpacks it): the new motion is a forced load of the same one.
+        owner._nexrad_panel_reload(force=True)
+    elif srv:
+        owner._nexrad_panes_reload()
+
+
+def _nexrad_picked_motion(owner):
+    """'DIR/KT' of the cell picked in the storm table, or None."""
+    viewer = getattr(owner, "nexrad_viewer", None)
+    panel = viewer.storm_panel() if viewer is not None and hasattr(
+        viewer, "storm_panel") else None
+    if panel is None:
+        return None
+    sel = panel.selected()
+    body = panel.volume() or {}
+    if not sel:
+        return None
+    cell = next((c for c in body.get("cells") or () if c.get("id") == sel),
+                None)
+    if cell is None:
+        return None
+    try:
+        import nexrad_storms
+        mv = nexrad_storms.motion(cell)
+    except Exception:                                    # noqa: BLE001
+        mv = None
+    if mv is None:
+        return None
+    return f"{float(cell['dir_from']):g}/{float(cell['spd_kt']):g}"
 
 
 def _nexrad_xsect_moment(code):
@@ -15765,6 +16620,12 @@ def _nexrad_motion_key(owner, code):
     SRV pane's lane gets, None for every other product."""
     l2 = _nexrad_l2(code)
     return _nexrad_motion_spec(owner) if l2 and l2[0] == "SRV" else None
+
+
+def _nexrad_smooth_of(owner):
+    """The rail's Smooth switch, as the lanes are asked for it -- False on a
+    host without one (tests borrow _nexrad_panel_args onto stand-ins)."""
+    return bool(getattr(owner, "_radar_nexrad_smooth_on", False))
 
 
 def _nexrad_render_jobs(panes):
@@ -15810,7 +16671,13 @@ class NexradSiteViewer(QWidget):
     # clear-air VCPs are slower and simply come back with nothing new. The
     # clock runs only while the pane is on screen, and a pane that comes
     # back past the stale mark catches up once on its own.
-    _AUTO_REFRESH_S = 300.0
+    #
+    # Two minutes since 2026-09-30 (Evan: Level II velocity "only updates
+    # every 2 reflectivity updates"): SAILS brings the radar back to 0.5
+    # every ~2.5 minutes and each pass is a frame, and a tick that finds
+    # nothing newer listed costs one catalog GET (_nexrad_catch_up). The
+    # stale mark -- and the storms lane, which keys off it -- stay at five.
+    _AUTO_REFRESH_S = 120.0
     _STALE_S = 300.0
     # A GLM fetch, back from its thread: (generation, key, times, pool).
     _glm_landed = pyqtSignal(int, object, object, object)
@@ -15821,6 +16688,7 @@ class NexradSiteViewer(QWidget):
         self.on_tick = None            # launcher hook: newer scans onto the loop
         self._frames = []              # [(valid_iso, path)] oldest -> newest
         self._pix = {}                 # path -> QPixmap, capped
+        self._decode = _NexradDecode()  # the next frames, decoded ahead
         self._idx = -1
         self._fps = 8
         self._playing = False
@@ -15899,7 +16767,19 @@ class NexradSiteViewer(QWidget):
         self._storm_bodies = {}        # json path -> volume, capped
         self._storm_problem = ""
         self._storm_panel = StormPanel()
-        self._storm_panel.on_select = lambda _cid: self._apply_storms()
+        self.on_pick_changed = None    # launcher hook: the table's pick
+        self.on_follow_changed = None  # launcher hook: the Follow box
+        self.on_storm_volume = None    # launcher hook: the newest volume
+        self._storm_panel.on_select = lambda cid: (
+            self._apply_storms(),
+            self.on_pick_changed(cid) if self.on_pick_changed else None)
+        self._storm_panel.on_follow = lambda on: (
+            self._apply_storms(),
+            self.on_follow_changed(on) if self.on_follow_changed else None)
+        self.on_swaths_changed = None  # launcher hook: the Swaths box
+        self._storm_panel.on_swaths = lambda on: (
+            self._apply_storms(),
+            self.on_swaths_changed(on) if self.on_swaths_changed else None)
         self._storm_panel.hide()
         self._body_split = QSplitter(Qt.Orientation.Horizontal)
         self._body_split.setChildrenCollapsible(False)
@@ -15928,6 +16808,16 @@ class NexradSiteViewer(QWidget):
         self._tools = NexradToolStrip(self._img)
         self._tools.on_tool = lambda name, btn: (
             self.on_tool(name, btn) if self.on_tool is not None else None)
+        # The key to the storm symbols, beside the strip; the launcher
+        # shows it (🔑) and remembers whether it was up.
+        from fb_nexrad_storms_gui import StormKey
+        self.on_key_hidden = None      # launcher hook: its ✕ was clicked
+        self._key = StormKey(self._img, on_hide=lambda: (
+            self._tools.set_lit("key", False),
+            self.on_key_hidden() if self.on_key_hidden is not None else None))
+        # The ⌖ probe's readout, put where the reader clicked.
+        from fb_nexrad_tools_gui import ProbePanel
+        self._probe = ProbePanel(self._img)
         self._img.installEventFilter(self)
         self._place_tools()
 
@@ -16296,6 +17186,52 @@ class NexradSiteViewer(QWidget):
             x, y = max(10.0, ox + 10.0), max(10.0, oy + 10.0)
         self._tools.move(int(x), int(y))
         self._tools.raise_()
+        key = getattr(self, "_key", None)
+        if key is not None:
+            key.move(int(x) + self._tools.width() + 8, int(y))
+            key.raise_()
+
+    def probe_panel(self):
+        return getattr(self, "_probe", None)
+
+    def arm_probe(self, cb):
+        """The ⌖ tool on the main pane (ZoomPanImage.arm_probe); None
+        disarms and takes the readout down."""
+        self._img.arm_probe(cb)
+        self._tools.set_lit("probe", cb is not None)
+        if cb is None and getattr(self, "_probe", None) is not None:
+            self._probe.hide()
+
+    def probe_armed(self):
+        return self._img.on_probe is not None
+
+    def show_probe(self, pos, head, rows=None, moments=(), note=""):
+        """Put the readout up at pane point `pos` (clamped inside)."""
+        pn = getattr(self, "_probe", None)
+        if pn is None:
+            return
+        pn.set_result(head, rows, moments, note)
+        x = int(pos.x()) + 14
+        y = int(pos.y()) + 14
+        x = max(0, min(x, self._img.width() - pn.width()))
+        y = max(0, min(y, self._img.height() - pn.height()))
+        pn.move(x, y)
+        pn.show()
+        pn.raise_()
+
+    def set_key_visible(self, on):
+        """Show or hide the key to the storm symbols (StormKey)."""
+        key = getattr(self, "_key", None)
+        if key is None:
+            return
+        key.setVisible(bool(on))
+        self._tools.set_lit("key", bool(on))
+        if on:
+            self._place_tools()
+
+    def key_visible(self):
+        key = getattr(self, "_key", None)
+        return key is not None and not key.isHidden()
 
     def frame_paths(self):
         """The loaded scans' files, oldest first."""
@@ -16326,8 +17262,10 @@ class NexradSiteViewer(QWidget):
         # screen stays (the view holds its own reference), and the rest
         # decode again as the loop reaches them.
         self._pix.clear()
+        self._decode.clear()
         for p in self._panes:
             p.pix.clear()
+            p.decode.clear()
         super().hideEvent(ev)
 
     def _tick(self):
@@ -16624,6 +17562,7 @@ class NexradSiteViewer(QWidget):
                     # picked cell ringed (fb_nexrad_view.frame_image).
                     cell["storms"] = self.storm_volume_at(fvalid)
                     cell["storm_sel"] = self._storm_panel.selected()
+                    cell["storm_hist"] = self.storm_history_at(fvalid)
                 cells.append(cell)
             try:
                 stamp = datetime.fromisoformat(valid).strftime("%Y%m%d_%H%M")
@@ -16816,11 +17755,32 @@ class NexradSiteViewer(QWidget):
     def _pixmap(self, path):
         pm = self._pix.get(path)
         if pm is None:
-            pm = _nexrad_frame_pixmap(path, getattr(self, "_floor", None))
+            pm = self._decode.pixmap(path, getattr(self, "_floor", None))
             if len(self._pix) >= self._PIX_CACHE_MAX:
                 self._pix.pop(next(iter(self._pix)))
             self._pix[path] = pm
         return pm
+
+    def _decode_ahead(self):
+        """While the loop plays: the next frames of every pane, decoded on
+        the worker threads before their turn (_NexradDecode)."""
+        n = len(self._frames)
+        if not self._playing or n < 2:
+            return
+        nxt = [self._frames[(self._idx + k) % n]
+               for k in range(1, _NexradDecode.AHEAD + 1)]
+        floor = getattr(self, "_floor", None)
+        self._decode.want([(path, floor) for _v, path in nxt
+                           if path not in self._pix])
+        for p in self._panes[:self._pane_count - 1]:
+            if not p.shown and not p.frames:
+                continue
+            keys = []
+            for valid, _path in nxt:
+                got = p.frame_at(valid)
+                if got and got[1] not in p.pix:
+                    keys.append((got[1], p.floor))
+            p.decode.want(keys)
 
     def _show(self, idx):
         if not self._frames:
@@ -16843,6 +17803,7 @@ class NexradSiteViewer(QWidget):
             # pane here would throw away the detail the zoom exists to reach.
             # Its overlay -- names, chips, polygons, scale, bar -- rides at its
             # own size over whatever the zoom does to the map.
+            self._img.value_floor = getattr(self, "_floor", None)
             self._img.set_frame(pm, _nexrad_view().Overlay.for_frame(path))
             self._img.set_glm(self.glm_for(path, valid))
             self._img.set_places(self.places_for(path, valid))
@@ -16856,6 +17817,7 @@ class NexradSiteViewer(QWidget):
             _place_pane_tag(self._img, self._img_tag)
             self._sync_panes()
         self._apply_storms()
+        self._decode_ahead()
 
     # (No resizeEvent: the view places the frame itself on every paint and
     # re-clamps its own centre, so a resize no longer costs a rescale of the
@@ -16891,16 +17853,73 @@ class NexradSiteViewer(QWidget):
         self._apply_storms()
 
     def add_storm_volumes(self, vols):
-        """[(valid_iso, path)] the storms lane spoke."""
+        """[(valid_iso, path)] the storms lane spoke. A path spoken again
+        was rewritten -- its second pass added FrostByte's TVSs
+        (nexrad_storms.rotation_pass) -- and is read afresh."""
         have = {p for _v, p in self._storm_vols}
+        again = [p for _v, p in vols if p in have]
+        for p in again:
+            self._storm_bodies.pop(p, None)
         new = [(v or "", p) for v, p in vols if p not in have]
         if not new:
+            if again:
+                self._apply_storms()
             return
         self._storm_vols.extend(new)
         self._storm_vols.sort(key=lambda vp: vp[0])
         del self._storm_vols[:-self._STORM_KEEP]
         self._storm_problem = ""
         self._apply_storms()
+        self._tell_storm_volume(max(new + [(v, p) for v, p in vols
+                                            if p in again],
+                                    key=lambda vp: vp[0]))
+
+    def _tell_storm_volume(self, vp):
+        """The newest volume that just landed, to the launcher's hook (the
+        alerts) -- only when it IS the newest held."""
+        if self.on_storm_volume is None or not self._storm_vols:
+            return
+        if vp[0] < self._storm_vols[-1][0]:
+            return
+        body = self._storm_body(vp[1])
+        if body:
+            self.on_storm_volume(body)
+
+    def set_follow(self, on):
+        self._storm_panel.follow.setChecked(bool(on))
+
+    def _follow_pick(self):
+        """Follow the pick: the main pane (and the linked ones) centred on
+        the picked cell's circulation at the zoom they are at."""
+        panel = self._storm_panel
+        if not (self._storms_on and panel.follow.isChecked()):
+            return
+        sel = panel.selected()
+        cur = self.current_frame()
+        img = self._img
+        if not sel or cur is None or not img.is_zoomed() \
+                or img._pix is None or img._pix.isNull():
+            return
+        body = self.storm_volume_at(cur[0])
+        if not body:
+            return
+        cell = next((c for c in body.get("cells") or ()
+                     if c.get("id") == sel), None)
+        if cell is None:
+            return
+        import nexrad_storms
+        geo = nexrad_storms.frame_geo(cur[1], img._pix.width())
+        if geo is None:
+            return
+        circ = nexrad_storms.circulation(cell, body)
+        x, y = (circ[0], circ[1]) if circ else (float(cell["x"]),
+                                                float(cell["y"]))
+        kpp, x0, y0 = geo
+        fx = (x0 + x / kpp) / float(img._pix.width())
+        fy = (y0 - y / kpp) / float(img._pix.height())
+        z = img.zoom()
+        img.set_view(z, fx, fy)
+        self._follow_view(img)
 
     def show_storm_problem(self, text):
         """Why the storms lane brought nothing (STORMS_ERROR)."""
@@ -16939,31 +17958,74 @@ class NexradSiteViewer(QWidget):
             return None
         return self._storm_body(pick[1])
 
+    def storm_history_at(self, valid_iso):
+        """The volumes before the one that goes with a scan valid at
+        `valid_iso`, newest first, over the storm TVS trail's reach
+        (fb_nexrad_view.TRAIL_MIN)."""
+        body = self.storm_volume_at(valid_iso)
+        if body is None:
+            return []
+        try:
+            t0 = datetime.fromisoformat(body.get("valid"))
+        except (TypeError, ValueError):
+            return []
+        reach = _nexrad_view().TRAIL_MIN * 60.0
+        out = []
+        for v, p in reversed(self._storm_vols):
+            try:
+                age = (t0 - datetime.fromisoformat(v)).total_seconds()
+            except (TypeError, ValueError):
+                continue
+            if age <= 0:
+                continue
+            if age > reach:
+                break
+            b = self._storm_body(p)
+            if b:
+                out.append(b)
+        return out
+
     def _storm_layer(self, img, frame):
         if not self._storms_on or frame is None or img._pix is None \
                 or img._pix.isNull():
             return None
         return _nexrad_view().storm_layer(
             self.storm_volume_at(frame[0]), frame[1], img._pix.width(),
-            self._storm_panel.selected())
+            self._storm_panel.selected(),
+            history=self.storm_history_at(frame[0]),
+            swaths=self._storm_panel.swaths.isChecked())
+
+    def set_swaths(self, on):
+        self._storm_panel.swaths.setChecked(bool(on))
+
+    def _storm_pick(self, cell_id):
+        """A click on a cell (or its TVS) on any pane picks it in the
+        table -- its timing zone and arrivals come up."""
+        if self._storms_on:
+            self._storm_panel.select(cell_id)
 
     def _apply_storms(self):
         """Put each pane's volume over its scan, and the main pane's in the
         table."""
         cur = self.current_frame()
+        self._img.on_storm_pick = self._storm_pick
         self._img.set_storms(self._storm_layer(self._img, cur))
         for p in self._panes[:self._pane_count - 1]:
             got = p.frame_at(cur[0] if cur else "") if p.shown else None
+            p.img.on_storm_pick = self._storm_pick
             p.img.set_storms(self._storm_layer(p.img, got))
         if not self._storms_on:
             return
+        self._follow_pick()
         body = self.storm_volume_at(cur[0]) if cur else None
         note = self._storm_problem
         if body is None and not note and cur is not None and self._storm_vols:
             note = "no storm-tracking volume goes with this scan"
         elif body is None and not note:
             note = "loading the radar's storm attributes…"
-        self._storm_panel.set_volume(body, note if body is None else "")
+        self._storm_panel.set_volume(
+            body, note if body is None else "",
+            history=self.storm_history_at(cur[0]) if cur else ())
 
     # ---- the loop --------------------------------------------------------
     # Pausing, stepping and scrubbing all PARK the reader on a scan: from
@@ -17150,6 +18212,9 @@ class WeatherLauncherApp(QMainWindow):
         self._prefetch_stop = threading.Event()
         _boot_step("setup", "Reading your settings…",
                    "output folder, API keys, saved looks and the window frame")
+        # A first launch is one with no settings.json yet. Read before
+        # anything below writes one; the first-launch tour is what asks.
+        self._first_run = not os.path.exists(self._config_path())
         self._load_settings()
         # Resume warming if the user opted in on a previous run. Daemon thread,
         # no Qt calls, so it can start before the window is up without blocking
@@ -17194,7 +18259,56 @@ class WeatherLauncherApp(QMainWindow):
         self._search_bar.setObjectName("SearchBar")
         self._search_bar.setCursor(Qt.CursorShape.PointingHandCursor)
         self._search_bar.clicked.connect(self._open_palette)
-        search_row.addWidget(self._search_bar, 1)
+        # A launcher, not a field: it keeps its own width and the Recent chips
+        # beside it take the slack.
+        self._search_bar.setMinimumWidth(250)
+        self._search_bar.setMaximumWidth(430)
+        search_row.addWidget(self._search_bar)
+
+        # THE RIBBON, FOLDED IN (2026-09-28). It was a second band under
+        # this one -- Recent, Folders, Reference, Jobs -- and every tab below
+        # paid ~56 px of height for it; the Charts page's chart is fit by
+        # height, so that was map not drawn. Its contents live on this row
+        # now: the Recent chips beside the search, the two folders and the
+        # four references behind a button each, and the Jobs toggle at the
+        # end (the dock's own header at the bottom carries Clear finished).
+        #
+        # Jump-to chips: the user's recent products (padded with the curated
+        # QUICKSTART_PRODUCTS on a fresh install). Populated in _refresh_chips()
+        # once the product index exists — a click reveals the tab and arms the
+        # pickers but deliberately does NOT run, so a stray click can't fire a
+        # job (and the forecaster still gets to set the hour/model first).
+        # A FitRow, not a box: the chips show while they fit and the tail ones
+        # step out on a narrow window, instead of five chips' width becoming
+        # the whole launcher's minimum (see FitRow).
+        chip_host = QWidget()
+        chip_host.setToolTip("Recent products — a click opens its tab with the "
+                             "pickers set; nothing runs until you say so.")
+        self._chip_bar = FitRow(chip_host, spacing=PAD_S)
+        search_row.addWidget(chip_host, 1)
+        search_row.addWidget(_rule(vertical=True))
+
+        # One level up from the file, and the whole tree. "This product" is
+        # the product's own folder, holding every dated run of it -- it used
+        # to open the ROOT and be called "Open output folder", which is what
+        # people pressed when they wanted their map. The map itself is
+        # 📁 Folder on the product bar.
+        self._folders_btn = QPushButton("\U0001F4C1  Folders")
+        self._folders_btn.setObjectName("Outline")
+        self._folders_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._folders_btn.setProperty("fbMenu", True)
+        self._folders_btn.setToolTip("Open the output folders in the file manager.")
+        fmenu = QMenu(self._folders_btn)
+        a = fmenu.addAction("\U0001F4C1  This product's folder",
+                            self._open_parent_product_folder)
+        a.setToolTip("Every dated run of the product on screen (or of your "
+                     "most recent saved result). Ctrl+Shift+O")
+        a = fmenu.addAction("\U0001F5C2  The whole output tree",
+                            self._open_output_folder)
+        a.setToolTip("Every product, every date. Ctrl+O")
+        fmenu.setToolTipsVisible(True)
+        self._folders_btn.setMenu(fmenu)
+        search_row.addWidget(self._folders_btn)
         # Presets sit beside the search bar rather than in Settings: a preset is
         # something you reach for while setting up a product, and a control you
         # have to leave the product tab to find is a control nobody uses. The
@@ -17223,98 +18337,32 @@ class WeatherLauncherApp(QMainWindow):
         self.header_products_btn.clicked.connect(self._reopen_last_products)
         self.header_products_btn.setEnabled(False)
         search_row.addWidget(self.header_products_btn)
+        # The Jobs toggle lands here once the dock is built (see the Jobs
+        # dock section) -- before the Help button, which stays in the corner.
+        self._header_jobs_slot = QHBoxLayout()
+        self._header_jobs_slot.setContentsMargins(0, 0, 0, 0)
+        self._header_jobs_slot.setSpacing(PAD_S)
+        search_row.addLayout(self._header_jobs_slot)
         # The reference desk software keeps a Help affordance in the same
-        # corner; ours opens the shortcut sheet, which nothing else lists.
+        # corner. Ours was the shortcut sheet alone; with the ribbon folded in
+        # it is the Reference group too -- the sheet first, since that is what
+        # it always opened (F1 still does).
         self._shortcuts_btn = QPushButton("?")
         self._shortcuts_btn.setObjectName("Outline")
-        self._shortcuts_btn.setFixedWidth(34)
+        self._shortcuts_btn.setProperty("fbMenu", True)
         self._shortcuts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._shortcuts_btn.setToolTip("Keyboard shortcuts  (F1)")
-        self._shortcuts_btn.clicked.connect(self._show_shortcuts)
+        self._shortcuts_btn.setToolTip("Shortcuts, the course and the guides")
+        hmenu = QMenu(self._shortcuts_btn)
+        hmenu.addAction("\u2328  Keyboard shortcuts\tF1", self._show_shortcuts)
+        hmenu.addSeparator()
+        hmenu.addAction("\U0001F9ED  Take the tour", self._start_tour)
+        hmenu.addAction("\U0001F393  FrostByte School",
+                        lambda: self._open_weather_school())
+        hmenu.addAction("\U0001F4D5  User Guide\tF2", self._open_user_guide)
+        hmenu.addAction("\U0001F4D0  Theory & Math", self._open_theory)
+        self._shortcuts_btn.setMenu(hmenu)
         search_row.addWidget(self._shortcuts_btn)
         outer.addWidget(header)
-
-        # --- Ribbon ------------------------------------------------------
-        # The app-wide command strip, borrowed wholesale from the reference:
-        # controls in CLUSTERS, each cluster captioned in small caps and
-        # fenced off by a hairline rule. This is what stops a toolbar reading
-        # as a wall — the eye gets told where one group ends before it has to
-        # read a single button label.
-        #
-        # It also empties the bottom of the window. Recent used to be a loose
-        # row up here while the folder and documentation buttons were a
-        # second loose row down there, sharing a strip with the Jobs toggle
-        # and the helper text. Same buttons, four named groups, one band.
-        ribbon = QWidget()
-        ribbon.setObjectName("Ribbon")
-        ribbon.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        rib = QHBoxLayout(ribbon)
-        rib.setContentsMargins(PAD_S, PAD_XS, PAD_S, PAD_XS)
-        rib.setSpacing(0)
-
-        # Jump-to chips: the user's recent products (padded with the curated
-        # QUICKSTART_PRODUCTS on a fresh install). Populated in _refresh_chips()
-        # once the product index exists — a click reveals the tab and arms the
-        # pickers but deliberately does NOT run, so a stray click can't fire a
-        # job (and the forecaster still gets to set the hour/model first).
-        # A FitRow, not a box: the chips show while they fit and the tail ones
-        # step out on a narrow window, instead of five chips' width becoming
-        # the whole launcher's minimum (see FitRow).
-        chip_host = QWidget()
-        self._chip_bar = FitRow(chip_host, spacing=PAD_S)
-        rib.addWidget(_ribbon_group([chip_host], "Recent", stretch=True), 1)
-        rib.addWidget(_rule(vertical=True))
-
-        # One level up from the file: the product's own folder, holding every
-        # dated run of it. This used to open the ROOT of the output tree and be
-        # called "Open output folder", which is what people pressed when they
-        # wanted their map — and the root is a hundred product folders none of
-        # which is obviously theirs. The map itself is 📁 Folder on the product
-        # bar; this is the browse-around button, and says so.
-        parent_btn = _btn("\U0001F4C1 This product", self._open_parent_product_folder,
-                          width=None, kind="ghost")
-        parent_btn.setToolTip(
-            "Open the product folder for the result on screen — one level up "
-            "from the map, so you see every dated run of that product. Nothing "
-            "on screen: the product of your most recent saved result.\n"
-            "For the map itself, use 📁 Folder on the Preview tab's product "
-            "bar.")
-        # The whole tree. It was buried three clicks deep in Settings, which is
-        # a strange place to keep the folder all your work lands in.
-        tree_btn = _btn("\U0001F5C2 Output tree", self._open_output_folder,
-                        width=None, kind="ghost")
-        tree_btn.setToolTip("Open the root of the output tree — every product, "
-                            "every date.")
-        rib.addWidget(_ribbon_group([parent_btn, tree_btn], "Folders"))
-        rib.addWidget(_rule(vertical=True))
-
-        # (📍 Pick a point lived here as a group of its own. It is on the
-        # Mesoanalysis tab's sub-tab strip now — see setup_mesoanalysis_tab.)
-
-        # Bundled documentation — always one click away on every tab.
-        # The course leads the group: it's the one reference somebody reads
-        # end to end, and it belongs beside the two PDFs, not only on Guides.
-        school_btn = _btn("\U0001F393 FrostByte School",
-                          lambda _=False: self._open_weather_school(),
-                          width=None, kind="ghost")
-        school_btn.setToolTip(
-            "Open the Weather School course page (GUIDES/weather-school.html) "
-            "— the full course, in the app.")
-        guide_btn = _btn("\U0001F4D5 User Guide", self._open_user_guide,
-                         width=None, kind="ghost")
-        theory_btn = _btn("\U0001F4D0 Theory & Math", self._open_theory,
-                          width=None, kind="ghost")
-        keys_btn = _btn("\u2328 Shortcuts", self._show_shortcuts,
-                        width=None, kind="ghost")
-        rib.addWidget(_ribbon_group([school_btn, guide_btn, theory_btn, keys_btn],
-                                    "Reference"))
-        rib.addWidget(_rule(vertical=True))
-
-        # The Jobs group is assembled here but its widgets are made below,
-        # with the dock they control — see the Jobs dock section.
-        self._ribbon_jobs_slot = rib
-        outer.addWidget(ribbon)
-
         # The window keeps the native OS title bar (minimize / maximize /
         # close); no in-app title strip is drawn above the tabs.
         self.tabs = QTabWidget()
@@ -17402,12 +18450,13 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Jobs dock -------------------------------------------------------
         # The dock sits under the tabs, with its own header above it and a
-        # copy of its controls in the ribbon's last group. (The Interactive
-        # toggle lives in the Storm Tracker row, built later in
+        # copy of its toggle near the end of the window's header row. (The
+        # Interactive toggle lives in the Storm Tracker row, built later in
         # setup_specialty_plots_tab.)
         # The dock answers to two toggles that say the same thing: the one in
-        # the ribbon, and one on the dock's OWN header at the bottom of the
-        # window. The header went away when these controls moved up to the
+        # the header row (the ribbon's, until 2026-09-28 folded the ribbon
+        # into that row), and one on the dock's OWN header at the bottom of
+        # the window. The header went away when these controls moved up to the
         # ribbon, and Evan, 2026-09-20, looking at the bottom of the window
         # where the jobs are: "put the minimize button back for the jobs
         # section at the bottom." A panel you fold is folded from its own
@@ -17415,10 +18464,7 @@ class WeatherLauncherApp(QMainWindow):
         # are looking at is the long way round.
         self._jobs_toggles = []
         self._jobs_toggle = self._make_jobs_toggle()
-        clear_btn = _btn("Clear finished", self._clear_finished_jobs,
-                         width=None, kind="ghost")
-        self._ribbon_jobs_slot.addWidget(
-            _ribbon_group([self._jobs_toggle, clear_btn], "Jobs"))
+        self._header_jobs_slot.addWidget(self._jobs_toggle)
 
         # The dock's header. It stays on screen while the dock is folded --
         # it is the only way back -- and leaves with the last job card, so an
@@ -17484,6 +18530,23 @@ class WeatherLauncherApp(QMainWindow):
                                       QSizePolicy.Policy.Preferred)
         sbar.addWidget(self._pe_helper, 1)
         sbar.addWidget(_rule(vertical=True))
+        # What keeps going wrong, when something does: the error journal's
+        # repeating problems (fb_health), as a link that is only here while
+        # there are any. A rota that fails on a loop has no job card, and the
+        # journal only leaves the app in Export Diagnostics -- 938 analysis
+        # lanes died that way in a week before anyone saw one (2026-09-28).
+        self._health_link = QLabel("")
+        self._health_link.setObjectName("StatusHealth")
+        self._health_link.setTextFormat(Qt.TextFormat.RichText)
+        self._health_link.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self._health_link.linkActivated.connect(
+            lambda _href: self._on_health_link())
+        self._health_link.setVisible(False)
+        sbar.addWidget(self._health_link)
+        self._health_rule = _rule(vertical=True)
+        self._health_rule.setVisible(False)
+        sbar.addWidget(self._health_rule)
         # A new version, when there is one: a link that is only here while it
         # has something to say ("⬆ FrostByte 0.5.6 is available" -> "Updating…
         # 42%" -> "↻ Restart to finish updating"). A link rather than a button
@@ -17717,6 +18780,34 @@ class WeatherLauncherApp(QMainWindow):
         Save-a-copy button folds those in, for a copy that travels alone.)"""
         self._show_html(os.path.join(GUIDES_DIR, "weather-school.html"),
                         "FrostByte Weather School", key="weather-school")
+
+    def _start_tour(self):
+        """The spotlight tour of the window (fb_tour), from the ? menu, the
+        Guides tab, or a first launch."""
+        if fb_tour is None:
+            self._info("Tour unavailable",
+                       "The tour module (gui/fb_tour.py) could not be loaded. "
+                       "The User Guide (F2) covers the same ground.")
+            return
+        palette = {k: C(k) for k in ("surface_high", "border", "cyan", "text",
+                                     "text_muted", "text_faint")}
+        fb_tour.start(self, palette=palette, on_finish=self._on_tour_finished)
+
+    def _on_tour_finished(self, how):
+        try:
+            self._update_config(tour_seen=how)
+        except Exception:                                    # noqa: BLE001
+            pass
+
+    def _maybe_offer_tour(self):
+        """On a first launch only, once the window is up: the tour's first
+        card is the offer, and "Not now" on it is the whole cost of saying
+        no. Called from __main__, so a window a test builds never shows it."""
+        if not getattr(self, "_first_run", False) or fb_tour is None:
+            return
+        if not self.isVisible() or self.isMinimized():
+            return
+        self._start_tour()
 
     # -- a finished run's results: all into the product window --------------
     def _on_text_result(self, text, title=""):
@@ -18751,6 +19842,7 @@ class WeatherLauncherApp(QMainWindow):
             ("Wind Rose", "Specialty Plots", "windrose_icao", "on_run_windrose"),
             ("Meteogram (Observations)", "Specialty Plots", "meteogram_icao", "on_run_meteogram"),
             ("Meteogram (Forecast)", "Specialty Plots", "fcst_meteo_loc", "on_run_fcst_meteogram"),
+            ("MOS Guidance (MAV/MET/MEX/LAMP/NBM)", "Specialty Plots", "mos_icao", "on_run_mos"),
             ("Ensemble Plume (GEFS)", "Specialty Plots", "gefs_plume_loc", "on_run_gefs_plume"),
             ("AIRMET / SIGMET (Aviation)", "Specialty Plots", "airsig_region", "on_run_airsigmet"),
             ("Climate Indices (MJO/ENSO)", "Specialty Plots", "climate_product", "on_run_climate"),
@@ -18836,6 +19928,7 @@ class WeatherLauncherApp(QMainWindow):
         "Wind Rose": "windrose_icao",
         "Meteogram (Observations)": "meteogram_icao",
         "Meteogram (Forecast)": "fcst_meteo_loc",
+        "MOS Guidance (MAV/MET/MEX/LAMP/NBM)": "mos_icao",
         "Ensemble Plume (GEFS)": "gefs_plume_loc",
         "CFS ENSO / Point Outlook": "cfs_meteo_loc",
         "Astronomy (Sun & Moon)": "astro_loc",
@@ -18949,6 +20042,7 @@ class WeatherLauncherApp(QMainWindow):
         "on_run_windrose":      "Wind Rose",
         "on_run_meteogram":     "Meteogram (Observations)",
         "on_run_fcst_meteogram": "Meteogram (Forecast)",
+        "on_run_mos":           "MOS Guidance (MAV/MET/MEX/LAMP/NBM)",
         "on_run_gefs_plume":    "Ensemble Plume (GEFS)",
         "on_run_airsigmet":     "AIRMET / SIGMET (Aviation)",
         "on_run_climate":       "Climate Indices (MJO/ENSO)",
@@ -19089,7 +20183,10 @@ class WeatherLauncherApp(QMainWindow):
                 f"  background:{C('inset')}; color:{C('cyan')};"
                 f"  border:1px solid {C('border')}; border-radius:13px;"
                 # Stands ROW_H tall like every other control on the strip.
+                # Normal weight said here: the ribbon's own QSS used to, and
+                # on the header row a bold chip outshouts the buttons.
                 "   padding:5px 14px; min-height:15px; font-size:11px;"
+                "   font-weight:normal;"
                 "}"
                 f"QPushButton:hover {{ border:1px solid {C('cyan')};"
                 f"  background:{C('outline_btn_hover')}; }}")
@@ -19497,8 +20594,8 @@ class WeatherLauncherApp(QMainWindow):
 
     def _make_jobs_toggle(self):
         """One more button that folds the Jobs dock, registered so the text
-        and the flash reach every copy. The ribbon has one; the dock's own
-        header has the other."""
+        and the flash reach every copy. The window's header row has one; the
+        dock's own header has the other."""
         b = QPushButton()
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.setStyleSheet(self._jobs_toggle_style(C("cyan")))
@@ -19568,7 +20665,7 @@ class WeatherLauncherApp(QMainWindow):
         self._refresh_status()
 
     def _update_jobs_toggle_text(self):
-        """Put the live count on the ribbon's Jobs button.
+        """Put the live count on the header row's Jobs button.
 
         With the dock auto-hiding when it is empty, the button is the only
         thing on screen that says whether anything is running — so it says how
@@ -20146,9 +21243,13 @@ class WeatherLauncherApp(QMainWindow):
         except RuntimeError:
             pass
         # The engine's own account of what it wrote, last one standing (a
-        # chart with a companion file names the chart last).
+        # chart with a companion file names the chart last). Either case:
+        # every regional surface analysis logs "... surface analysis saved:
+        # <path>", and a save of one rendered the chart into the tree and
+        # then said it had not (Evan, 2026-09-27, US Overview MSLP).
         saved = [m.group(1) for ln in lines
-                 for m in [re.search(r"Saved:\s*(\S.*?\.png)\s*$", ln)] if m]
+                 for m in [re.search(r"saved:\s*(\S.*?\.png)\s*$", ln,
+                                     re.IGNORECASE)] if m]
         path = next((p for p in reversed(saved) if os.path.isfile(p)), None)
         why = ""
         if path is None:
@@ -20550,11 +21651,24 @@ class WeatherLauncherApp(QMainWindow):
                          color="white", fontsize=10.5, fontweight="bold",
                          ha="center", va="center")
                 n = len(keys)
-                for i, (lab, col) in enumerate(keys):
+                for i, key in enumerate(keys):
+                    lab, col = key[0], key[1]
+                    # a third entry is a RIM: the storm page's hollow
+                    # post-tropical chip (white, ringed) rides along as one
+                    rim = key[2] if len(key) > 2 else None
+                    # ...and a fourth, "half", is the subtropical chip:
+                    # its left half in the rim color
+                    half = len(key) > 3 and key[3] == "half"
                     cx = (i + 1.0) / (n + 1.0)
                     if swatch:
                         kax.add_patch(Rectangle((cx - 0.05, 0.14), 0.038,
-                                                0.26, color=col))
+                                                0.26, facecolor=col,
+                                                edgecolor=rim or col,
+                                                linewidth=1.6 if rim else 0))
+                        if half:
+                            kax.add_patch(Rectangle((cx - 0.05, 0.14), 0.019,
+                                                    0.26, facecolor=rim,
+                                                    linewidth=0))
                     else:
                         kax.add_line(Line2D([cx - 0.05, cx - 0.012],
                                             [0.27, 0.27], color=col, lw=3))
@@ -21070,7 +22184,7 @@ class WeatherLauncherApp(QMainWindow):
             self._remove_job_card(victim)
 
     def _spawn_job(self, command, output_image_name=None, want_anim=False,
-                   interactive=None, tag=None):
+                   interactive=None, tag=None, extra_env=None):
         """Create a fresh Job card and run `command` against ITS widgets. When
         Interactive mode is on (and this isn't an animation), route to the
         in-process live-figure renderer; otherwise run the static subprocess.
@@ -21092,11 +22206,11 @@ class WeatherLauncherApp(QMainWindow):
             return None
         card = self._make_job_card(self._job_title(command), closable=True)
         self._dispatch_to_card(card, command, output_image_name, want_anim,
-                               interactive, tag)
+                               interactive, tag, extra_env=extra_env)
         return card
 
     def _dispatch_to_card(self, card, command, output_image_name=None, want_anim=False,
-                          interactive=None, tag=None):
+                          interactive=None, tag=None, extra_env=None):
         """Route an already-created card to the interactive or static renderer.
         Split out of _spawn_job so a pre-flight step can create the card, report its
         own progress on it, and then hand the real run to the SAME card.
@@ -21127,7 +22241,8 @@ class WeatherLauncherApp(QMainWindow):
         if interactive and not want_anim:
             self._run_interactive(card, command, output_image_name, want_anim)
         else:
-            self._attach_runner(card, command, output_image_name, want_anim, tag)
+            self._attach_runner(card, command, output_image_name, want_anim, tag,
+                                extra_env=extra_env)
 
     def _preflight_then_spaghetti(self, storm_id, command):
         """Fast pre-flight before the ~60s spaghetti run: is ANYTHING posted for this
@@ -21216,12 +22331,15 @@ class WeatherLauncherApp(QMainWindow):
             QMessageBox.StandardButton.No)
         return resp == QMessageBox.StandardButton.Yes
 
-    def _attach_runner(self, card, command, output_image_name, want_anim, tag=None):
-        """Wire a static-render ScriptRunner (subprocess) to an existing card."""
-        look_env = self._saved_look_env(command)
+    def _attach_runner(self, card, command, output_image_name, want_anim, tag=None,
+                       extra_env=None):
+        """Wire a static-render ScriptRunner (subprocess) to an existing card.
+        `extra_env` rides into the child beside the saved look's switch."""
+        look_env = dict(self._saved_look_env(command) or {})
+        look_env.update(extra_env or {})
         runner = ScriptRunner(command, output_image_name, want_anim=want_anim,
                               out_root=self._job_out_root(),
-                              extra_env=look_env)
+                              extra_env=look_env or None)
         # A loop is filed in the fan index only when it drew the look the
         # index holds, and since 2026-09-19 no loop a person runs does. The
         # page's fans are the PANE look (fb_pane, FB_PANE=1 in _fan_build):
@@ -21456,8 +22574,24 @@ class WeatherLauncherApp(QMainWindow):
         corner = QWidget()
         corner.setObjectName("Row")
         ch = QHBoxLayout(corner)
-        ch.setContentsMargins(0, 0, PAD_XS, PAD_XS)
+        ch.setContentsMargins(0, 0, PAD_XS, 0)
+        ch.setSpacing(PAD_S)
+        # Everything on this strip stands 26 px tall, not the house 30, and
+        # the strip has no top or bottom margin: a corner widget is only ever
+        # as tall as the tab bar less its overlap -- about 29 px for these
+        # text-only sub-tabs on Evan's screen -- and once the Charts page's
+        # row joined Pick a point, its 30 px Saved-look combo (and then a
+        # 2 px margin each side) made the row taller than that and the
+        # buttons' tops were cut off (Evan, 2026-09-28, twice). A parent's
+        # sheet outranks the window's.
+        corner.setStyleSheet(
+            "QPushButton { min-height: 12px; max-height: 12px; }"
+            "QPushButton#Param { min-height: 14px; max-height: 14px; }"
+            "QComboBox { min-height: 12px; max-height: 12px; }")
         ch.addWidget(self.locator_btn)
+        # The Charts page's Analysis | Forecast row joins this corner when the
+        # page is built (_build_model_browser), in front of Pick a point.
+        self._meso_corner_lay = ch
         self.meso_subtabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
 
         # -- Browse: the panel wants every pixel, so no scroll wrap ----------
@@ -22038,7 +23172,8 @@ class WeatherLauncherApp(QMainWindow):
         return out
 
     def _fan_register(self, key, frames_dir, fps=8, command=None, hours=None,
-                      asked=None, run="", frames=None, tried=None):
+                      asked=None, run="", frames=None, tried=None,
+                      pending=None):
         """File a built piece of a fan, HOUR BY HOUR, under its product key.
         Returns "filed", "behind" (the piece is off an older cycle than the
         hours already filed, so nothing was), or None (nothing of THIS piece
@@ -22138,7 +23273,15 @@ class WeatherLauncherApp(QMainWindow):
         # with the declined ones, or an hour that can never render would be
         # the F213 stall all over again. (No `tried`: an engine that does not
         # say, judged the old way.)
+        #
+        # ...AND NOT POSTED YET IS NEITHER. `pending` is the engine's list of
+        # the hours its cycle had not posted when it looked (ANIM_PENDING: a
+        # rota lane took the newest cycle part-posted rather than wait on an
+        # older whole one, see forecast_maps._nomads_resolve_run). They are
+        # not skipped and not counted as lost; they stay missing, and the
+        # next piece asks for them as if for the first time.
         have = {int(x) for x in got}
+        not_yet = {int(h) for h in (pending or [])}
         skip = {h: at for h, at in self._fan_skips(rec, now_, stale_s).items()
                 if int(h) not in have}
         fails = {str(h): int(n) for h, n in (rec.get("fails") or {}).items()
@@ -22146,7 +23289,7 @@ class WeatherLauncherApp(QMainWindow):
         on_ladder = None if tried is None else {int(h) for h in tried}
         for h in (asked or []):
             h = int(h)
-            if h in have:
+            if h in have or h in not_yet:
                 continue
             if on_ladder is not None and h in on_ladder:
                 fails[str(h)] = fails.get(str(h), 0) + 1
@@ -22398,6 +23541,8 @@ class WeatherLauncherApp(QMainWindow):
           a lane in hand  — one fan at a time, ever
           the user's own  — a run in flight owns the engine; the background
                             never races the person who pressed a button
+          a loop loading  — the satellite or radar loop on screen has the
+                            link first (_imagery_in_flight)
           the budget      — fb_limits' cross-lane count, which every rota asks
           a settled recipe— pickers move in bursts; build what is still there
                             FAN_SETTLE_S later, not what flickered past
@@ -22487,6 +23632,7 @@ class WeatherLauncherApp(QMainWindow):
         if seen_at and now - seen_at < FAN_SETTLE_S:
             return
         _fan_note_recent(self, spec, _fan_card_model(self))
+        _fan_note_warm(self, spec, _fan_card_model(self))
         if spec["frames"] > FAN_MAX_FRAMES:
             pledged.discard(key)
             _fan_idle(self)              # this one will not build; others may
@@ -22502,6 +23648,9 @@ class WeatherLauncherApp(QMainWindow):
             # the lane; _fan_idle does nothing when pre-build is off.
             _fan_idle(self)
             return
+        if _imagery_in_flight(self) and not (asked
+                                             and _charts_page_visible(self)):
+            return                       # a loop the reader is watching load
         if _fan_unpark(self, key):
             return                       # this model was paused mid-piece
         if not asked and not _may_start_lane(who="fan"):
@@ -22616,6 +23765,7 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_hours = []             # what the engine says it rendered
         self._fan_run = ""               # ...and which model cycle (ANIM_RUN)
         self._fan_tried = None           # ...and the hours it tried (ANIM_HOURS)
+        self._fan_pending = None         # ...and the ones its cycle had not posted
         self._fan_run_at = time.time()
         self._fan_run_s = 0.0
         deadlines = getattr(self, "_fan_deadlines", None)
@@ -22740,6 +23890,12 @@ class WeatherLauncherApp(QMainWindow):
         m = re.search(r"^ANIM_HOURS ([\d,]+)\s*$", chunk, re.M)
         if m:
             self._fan_tried = [int(t) for t in m.group(1).split(",") if t]
+        # ...and the hours its cycle had NOT POSTED YET (ANIM_PENDING): a
+        # lane that took the newest cycle part-posted rather than an older
+        # whole one. Neither declined nor lost -- simply asked for again.
+        m = re.search(r"^ANIM_PENDING ([\d,]+)\s*$", chunk, re.M)
+        if m:
+            self._fan_pending = [int(t) for t in m.group(1).split(",") if t]
         run = getattr(self, "_fan_run", "")
         landed = False
         for m in re.finditer(r"^ANIM_FRAME (\d+) (\d+) (.+)$", chunk, re.M):
@@ -22909,12 +24065,14 @@ class WeatherLauncherApp(QMainWindow):
             (ln.split()[1] for ln in lines
              if re.match(r"ANIM_RUN \d{10}\s*$", ln)), "")
         tried = getattr(self, "_fan_tried", None)
+        pending = getattr(self, "_fan_pending", None)
         self._fan_proc = None
         self._fan_spec = None
         self._fan_out = []
         self._fan_hours = []
         self._fan_run = ""
         self._fan_tried = None
+        self._fan_pending = None
         self._fan_live = {}
         if proc is not None:
             try:
@@ -22957,6 +24115,21 @@ class WeatherLauncherApp(QMainWindow):
             self._fan_tick(asked=aimed_away)
             return
         if code != 0 or not fdir or not os.path.isdir(fdir):
+            # WHAT IT DID PLACE IS STILL FILED. The engine announces each
+            # frame as it lands (ANIM_FRAME), so a piece that failed after
+            # some of them left real charts -- and filing them is also what
+            # counts a lost hour's second loss. Without it a lone hour lost
+            # twice (padded with a built neighbour into a one-frame piece,
+            # which the engines call a failed animation) was never filed as
+            # declined, and the fan asked for it again after every cooldown
+            # and never got past it (a Total Precip fan's F000, 2026-09-27).
+            if announced:
+                self._fan_register(spec["key"],
+                                   os.path.dirname(next(iter(announced.values()))),
+                                   spec["fps"], command=spec["command"],
+                                   hours=made, asked=spec.get("hours"),
+                                   run=run, frames=announced, tried=tried,
+                                   pending=pending)
             # A ↻ Build pledge ends at a failure: it would otherwise walk the
             # cooldown ladder past the budget for good, with the switch off.
             (getattr(self, "_fan_pledged", None) or set()).discard(spec["key"])
@@ -22970,7 +24143,8 @@ class WeatherLauncherApp(QMainWindow):
         filed = self._fan_register(spec["key"], fdir, spec["fps"],
                                    command=spec["command"], hours=made,
                                    asked=spec.get("hours"), run=run,
-                                   frames=announced, tried=tried)
+                                   frames=announced, tried=tried,
+                                   pending=pending)
         if filed is None:
             # RENDERED, BUT NOTHING FILED: no frame of the piece could be put
             # on an hour. Announcing "Pre-built" and going straight back for
@@ -23173,8 +24347,15 @@ class WeatherLauncherApp(QMainWindow):
         names = []
         if group not in fb_ana_rota.NO_WALK_GROUPS:
             names += [tcb.itemText(i) for i in range(tcb.count())]
-        for g, items in (getattr(self, "_meso_row_groups", {})
-                         .get(region) or {}).items():
+        # The row's LIVE catalog, not the table of what it can hold. The
+        # United States row on Alaska, Hawaii, Puerto Rico or the overview is
+        # the GFS adapter, whose list is shorter; walking the CONUS table
+        # there asked us_weather_maps.py for 98 RAP-only charts it has no
+        # subcommand for, and 938 lanes died on "invalid choice" in a week.
+        live = getattr(self, "_analysis_row_groups", None)
+        row_groups = (live(region) if callable(live)
+                      else getattr(self, "_meso_row_groups", {}).get(region))
+        for g, items in (row_groups or {}).items():
             if g != group and g not in fb_ana_rota.NO_WALK_GROUPS:
                 names += list(items)
         seen = {first["label"]}
@@ -23222,6 +24403,12 @@ class WeatherLauncherApp(QMainWindow):
                 return "building", (f"Rendering {spec['label']}… "
                                     f"{secs // 60}:{secs % 60:02d}"
                                     + (f" — {said}" if said else ""))
+            if busy.get("label") == spec["label"]:
+                # The same product for another sector or row (the keys
+                # differ, the names do not): "Rendering Surface Analysis
+                # first; Surface Analysis is next" read as a stammer.
+                return "queued", (f"Rendering another {spec['label']} "
+                                  f"first; this one is next.")
             return "queued", (f"Rendering {busy['label']} first; "
                               f"{spec['label']} is next.")
         cool = (getattr(self, "_ana_fail", None) or {}).get(spec["key"])
@@ -23366,6 +24553,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         if not asked and _fan_click_in_flight(self):
             return                       # a forecast someone clicked goes first
+        if not asked and _imagery_in_flight(self):
+            return                       # ...and a loop the reader is watching
         self._ana_forced = None
         self._ana_build_asked = bool(asked)
         self._ana_build(spec)
@@ -23602,6 +24791,8 @@ class WeatherLauncherApp(QMainWindow):
             return                                   # one build at a time
         if _charts_click_in_flight(self):
             return            # a chart someone clicked has the link first
+        if _imagery_in_flight(self):
+            return            # ...and so does a loop the reader is watching
         try:
             import fb_meso_global as g
         except Exception:                            # noqa: BLE001
@@ -24018,6 +25209,7 @@ class WeatherLauncherApp(QMainWindow):
         proc.finished.connect(
             lambda code, _st, w=want, b=box: self._globe_overlay_done(
                 w, code, b))
+        _relay_stderr(proc, "globe overlays", quiet=True)
         self._globe_overlay_proc = proc
         _start_lane(proc, sys.executable, argv)
         logging.info("globe overlay: fetching %s (%s)%s", ",".join(want),
@@ -24418,6 +25610,8 @@ class WeatherLauncherApp(QMainWindow):
             return                                   # one build at a time
         if _charts_click_in_flight(self):
             return            # a chart someone clicked has the link first
+        if _imagery_in_flight(self):
+            return            # ...and so does a loop the reader is watching
         try:
             jobs = self._trop_auto_plan()
         except Exception as e:                       # noqa: BLE001
@@ -25920,8 +27114,24 @@ class WeatherLauncherApp(QMainWindow):
             "background — clicking it is instant.")
         row.addWidget(self._mb_ana_btn)
         row.addWidget(self._mb_fcst_btn)
-        row.addStretch(1)
-        host.layout().insertWidget(0, swap)
+        # ON THE SUB-TAB STRIP (2026-09-28). This row was a band of its own
+        # over the page, ~38 px the chart -- fit by height -- never got. The
+        # strip it moves to had nothing on it but two tabs and Pick a point,
+        # and it shows only while Products is the sub-tab in front, since
+        # every control on it is the Charts page's.
+        corner_lay = getattr(self, "_meso_corner_lay", None)
+        if corner_lay is not None:
+            swap.setObjectName("Row")
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addSpacing(PAD_L)
+            corner_lay.insertWidget(0, swap)
+            self._mb_mode_row = swap
+            self.meso_subtabs.currentChanged.connect(
+                lambda _i: self._sync_mb_mode_row())
+            self._sync_mb_mode_row()
+        else:
+            row.addStretch(1)
+            host.layout().insertWidget(0, swap)
         # ONE PLACE TO PICK A PRODUCT. The launcher column beside this held a
         # group + product combo per region — a second product picker, sitting
         # next to this one, offering the same catalogue. Evan, 2026-09-15:
@@ -27211,7 +28421,11 @@ class WeatherLauncherApp(QMainWindow):
                                      "Collision-free: density follows the "
                                      "zoom like the city labels. The obs are "
                                      "assimilated into the contours either "
-                                     "way; this only draws them.")
+                                     "way; this only draws them. With the "
+                                     "models up, the gridded wind barbs, the "
+                                     "lattice temperature stamps and the "
+                                     "county lines stand down: the stations "
+                                     "carry the wind and the temperature.")
         overlayrow.addWidget(self.metar_models)
         # Road overlay on every regional chart (CONUS, the SPC sub-sectors and
         # all 9 OCONUS adapters). ON by default -- that is the historical
@@ -27753,6 +28967,18 @@ class WeatherLauncherApp(QMainWindow):
         self.nexrad_viewer.on_show = self._nexrad_panel_reload
         self.nexrad_viewer.on_tick = self._nexrad_panel_refresh
         self.nexrad_viewer.on_tool = self._nexrad_tool
+        self.nexrad_viewer.on_key_hidden = lambda: self._nexrad_key_remember(
+            False)
+        self.nexrad_viewer.on_pick_changed = self._on_nexrad_pick
+        self.nexrad_viewer.on_follow_changed = self._on_nexrad_follow
+        self.nexrad_viewer.on_swaths_changed = self._on_nexrad_swaths
+        self.nexrad_viewer.set_swaths(
+            getattr(self, "_radar_nexrad_swaths", True))
+        self.nexrad_viewer.on_storm_volume = self._on_storm_volume
+        self.nexrad_viewer.set_follow(
+            getattr(self, "_radar_nexrad_follow", False))
+        self.nexrad_viewer.set_key_visible(
+            getattr(self, "_radar_nexrad_key_on", False))
         self.nexrad_viewer.on_pane_picked = self._on_nexrad_pane_picked
         self.nexrad_viewer.on_shape_changed = self._on_nexrad_shape
         self.nexrad_viewer.set_aspect(getattr(self, "_radar_nexrad_aspect", 1.0))
@@ -28192,7 +29418,19 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_timer = QTimer(self)
         self._fan_timer.timeout.connect(self._fan_tick)
         self._fan_timer.start(60_000)
+        # The local model server's idle watchdog (fb_llm.reap_idle): the
+        # model it parks is ~16 GB the OOM killer cannot see (2026-10-02).
+        self._llm_idle_timer = QTimer(self)
+        self._llm_idle_timer.setInterval(60_000)
+        self._llm_idle_timer.timeout.connect(self._llm_idle_tick)
+        self._llm_idle_timer.start(60_000)
         QTimer.singleShot(120_000, self._fan_tick)
+        # ...and a fan piece steps aside while a loop on screen loads (see
+        # _fan_yield_tick), which a minute is far too slow to notice.
+        self._fan_yield_timer = QTimer(self)
+        self._fan_yield_timer.timeout.connect(
+            lambda: _fan_yield_tick(self))
+        self._fan_yield_timer.start(FAN_YIELD_POLL_MS)
         # The analysis rota rides the same minute (see _ana_tick) but opens
         # AT LAUNCH, not minutes after it: "load as the app starts" was the
         # ask, and its catalog is a long walk that wants the head start. Two
@@ -28214,6 +29452,10 @@ class WeatherLauncherApp(QMainWindow):
         # module keeps its own ~90 s schedule and does nothing (no request)
         # while no watch is saved. See _watch_alerts_tick.
         self._fan_timer.timeout.connect(self._watch_alerts_tick)
+        # ...and the journal's repeating problems (the status bar link). The
+        # first look waits out the boot so the link is not the splash's news.
+        self._fan_timer.timeout.connect(self._health_tick)
+        QTimer.singleShot(60_000, self._health_tick)
 
         # The Tropical tab's equivalent, started from the same place and for
         # the same reason. Evan: the tropical tab should have every product it
@@ -29636,7 +30878,8 @@ class WeatherLauncherApp(QMainWindow):
         ("Precipitation",
          (("OHA", "1 hour"), ("DTA", "Storm Total"))),
         ("Other Products",
-         (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
+         (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"),
+          ("NOWC", "Nowcast"))),
     )
     NEXRAD_IMAGE_COUNTS = (6, 12, 24, 48, 96, 200)   # COD's image-count grid
     # Single / dual / quad, and what a linked pane opens on until the reader
@@ -29670,6 +30913,10 @@ class WeatherLauncherApp(QMainWindow):
 
     # What each product actually shows, for the tilt buttons' tooltips.
     _NEXRAD_PROD_TIPS = {
+        "NOWC": "FrostByte's nowcast: the newest reflectivity scan carried "
+                "forward five minutes a frame to an hour, on the motion the "
+                "last five scans show. Advection only -- no growth, no "
+                "decay. Where what is on the scope now will be.",
         "refl": "Base reflectivity (dBZ) at this tilt — precipitation "
                 "intensity, super-res out to 460 km.",
         "vel": "Base radial velocity (kt) at this tilt — green toward the "
@@ -29702,7 +30949,7 @@ class WeatherLauncherApp(QMainWindow):
     @staticmethod
     def _nexrad_tip_key(code):
         """Which _NEXRAD_PROD_TIPS entry a code reads from."""
-        if code in ("OHA", "DTA", "DVL", "EET", "NVW", "HHC"):
+        if code in ("OHA", "DTA", "DVL", "EET", "NVW", "HHC", "NOWC"):
             return code
         return {"B": "refl", "G": "vel", "U": "vel", "S": "srm",
                 "X": "zdr", "C": "cc", "K": "kdp"}[code[-1]]
@@ -29906,12 +31153,14 @@ class WeatherLauncherApp(QMainWindow):
         mrow.addWidget(mlab)
         self.radar_nexrad_motion_edit = QLineEdit()
         self.radar_nexrad_motion_edit.setPlaceholderText(
-            "Bunkers (auto) — or 240/35")
+            "Bunkers (auto) — 240/35 — or cell")
         self.radar_nexrad_motion_edit.setToolTip(
             "What SRV takes out, and what the SRV cross-section uses. Empty "
             "is the Bunkers right mover off the RAP (or GFS) column at the "
             "radar for the hour. Type DIR/KT to set one by hand, the "
-            "direction it comes FROM: 240/35 is from 240° at 35 kt.")
+            "direction it comes FROM: 240/35 is from 240° at 35 kt. Type "
+            "cell for the motion of the cell picked in the storm table "
+            "(Storms on): SRV follows the pick.")
         self.radar_nexrad_motion_edit.editingFinished.connect(
             self._on_nexrad_motion)
         mrow.addWidget(self.radar_nexrad_motion_edit, 1)
@@ -29965,13 +31214,35 @@ class WeatherLauncherApp(QMainWindow):
         # (Evan: "a product like College of DuPage has it on their site,
         # not something that makes a file"). FPS paces the pane's ▶ loop;
         # Warnings re-renders the scans with the polygons baked on.
-        orow = _hrow(nv, flow=True)
-        orow.addWidget(QLabel("FPS"))
+        # FPS is a slider, like the threshold's (Evan, 2026-09-30: the 46 px
+        # box beside Warnings had stopped taking a number). The line edit
+        # stays, hidden and out of every layout, as the value's memory:
+        # picker state saves it by name, so a speed saved before comes back
+        # (and moves the slider), and _nexrad_fps_value reads it.
         self.radar_nexrad_fps = _entry(width=46, text="8")
-        self.radar_nexrad_fps.setToolTip(
-            "How fast the pane's ▶ loop plays, frames per second.")
+        self.radar_nexrad_fps.setParent(nex)
+        self.radar_nexrad_fps.hide()
         self.radar_nexrad_fps.textChanged.connect(self._on_nexrad_fps)
-        orow.addWidget(self.radar_nexrad_fps)
+        frow = _hrow(nv)
+        frow.addWidget(QLabel("FPS"))
+        self.radar_nexrad_fps_slider = QSlider(Qt.Orientation.Horizontal)
+        self.radar_nexrad_fps_slider.setRange(1, 30)
+        self.radar_nexrad_fps_slider.setSingleStep(1)
+        self.radar_nexrad_fps_slider.setPageStep(5)
+        self.radar_nexrad_fps_slider.setValue(8)
+        self.radar_nexrad_fps_slider.setMinimumWidth(120)
+        self.radar_nexrad_fps_slider.setToolTip(
+            "How fast the pane's ▶ loop plays, 1 to 30 frames per second. "
+            "It changes a playing loop at once.")
+        self.radar_nexrad_fps_slider.valueChanged.connect(
+            self._on_nexrad_fps_slider)
+        frow.addWidget(self.radar_nexrad_fps_slider, 1)
+        self.radar_nexrad_fps_lbl = QLabel("8 fps")
+        self.radar_nexrad_fps_lbl.setFixedWidth(48)
+        self.radar_nexrad_fps_lbl.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        frow.addWidget(self.radar_nexrad_fps_lbl)
+        orow = _hrow(nv, flow=True)
         self.radar_nexrad_wwa = _switch("Warnings", width=90)
         self.radar_nexrad_wwa.setChecked(True)
         self.radar_nexrad_wwa.setToolTip(
@@ -29981,6 +31252,24 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_nexrad_wwa.toggled.connect(
             lambda _on: self._nexrad_panel_reload())
         orow.addWidget(self.radar_nexrad_wwa)
+        # GR2Analyst's smoothing: the gates blended between their centers
+        # onto the frame's pixels instead of drawn as blocks (radar_nexrad
+        # --smooth), Level II and Level III alike. A re-render, like
+        # Warnings; its own settings key, like Storms.
+        self.radar_nexrad_smooth = _switch("Smooth", width=84)
+        self.radar_nexrad_smooth.setChecked(
+            bool(getattr(self, "_radar_nexrad_smooth_on", False)))
+        self.radar_nexrad_smooth.setProperty(self._UI_STATE_SKIP, True)
+        self.radar_nexrad_smooth.setToolTip(
+            "Smooth the scans: each pixel blends the gates around it, the "
+            "way GR2Analyst's smoothing does, instead of every gate drawn "
+            "as a block. Values are blended, then colored, so the colors "
+            "stay the scale's, and the threshold and the value under the "
+            "cursor read the smoothed field. Level II and Level III, every "
+            "pane; hydrometeor type stays blocky (it is classes). Flipping "
+            "it re-renders the loaded product.")
+        self.radar_nexrad_smooth.toggled.connect(self._on_nexrad_smooth)
+        orow.addWidget(self.radar_nexrad_smooth)
         # GLM flashes over every pane, laid on live (fb_nexrad_glm): no
         # re-render, so unlike Warnings it flips at once.
         self.radar_nexrad_glm = _switch("Lightning", width=100)
@@ -30270,7 +31559,10 @@ class WeatherLauncherApp(QMainWindow):
         text = edit.text().strip()
         if text.lower() in ("bunkers", "auto"):
             text = ""
-        if text:
+        if text.lower() in _MOTION_CELL_WORDS:
+            text = "cell"
+            edit.setText(text)
+        elif text:
             try:
                 import nexrad_l2_analysis
                 m = nexrad_l2_analysis.parse_motion(text)
@@ -30291,15 +31583,40 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(radar_nexrad_motion=text)
         except Exception:                                # noqa: BLE001
             pass
-        prods = self._nexrad_pane_prods()
-        srv = [i for i, c in enumerate(prods[:self._nexrad_pane_count()])
-               if (_nexrad_l2(c) or ("",))[0] == "SRV"]
-        if 0 in srv:
-            # The main pane's signature has no motion in it (the catch-up
-            # unpacks it): the new motion is a forced load of the same one.
-            self._nexrad_panel_reload(force=True)
-        elif srv:
-            self._nexrad_panes_reload()
+        _nexrad_reload_srv_panes(self)
+
+    def _on_nexrad_pick(self, cell_id):
+        """The storm table's pick changed: SRV panes on "cell" motion
+        follow it (the picked cell's own NST motion)."""
+        if str(getattr(self, "_radar_nexrad_motion", "") or "").lower() \
+                in _MOTION_CELL_WORDS:
+            _nexrad_reload_srv_panes(self)
+
+    def _on_nexrad_swaths(self, on):
+        self._radar_nexrad_swaths = bool(on)
+        try:
+            self._update_config(radar_nexrad_swaths=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
+
+    def _on_nexrad_follow(self, on):
+        self._radar_nexrad_follow = bool(on)
+        try:
+            self._update_config(radar_nexrad_follow=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
+
+    def _on_storm_volume(self, body):
+        """A storm volume landed (the newest): FrostByte's threats to the
+        saved places become notifications (location_watch.storm_alerts)."""
+        try:
+            import location_watch
+            location_watch.storm_alerts(body.get("icao") or "",
+                                        body.get("valid") or "",
+                                        body.get("threats") or [],
+                                        notify=True)
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("storm alerts: %s", e)
 
     def _pick_nexrad_tilt(self, tilt, save=True):
         """The tilt picker: every Level II pane steps to `tilt` together,
@@ -30419,7 +31736,7 @@ class WeatherLauncherApp(QMainWindow):
         if code in ("NVW", "HHC"):
             return None
         return {"OHA": "precip", "DTA": "precip", "DVL": "vil",
-                "EET": "eet"}.get(code) or {
+                "EET": "eet", "NOWC": "refl"}.get(code) or {
             "B": "refl", "G": "vel", "U": "vel", "S": "vel", "X": "zdr",
             "C": "cc", "K": "kdp"}.get(code[-1:])
 
@@ -30576,11 +31893,26 @@ class WeatherLauncherApp(QMainWindow):
                     getattr(self, "_radar_nexrad_panes", 1)))]
         if not wwa:
             args.append("--no-wwa")
+        if _nexrad_smooth_of(self):
+            args.append("--smooth")
         l2 = _nexrad_l2(code)
         if l2 is not None and l2[0] == "SRV":
             args += ["--motion", _nexrad_motion_spec(self)]
         # No --threshold: the viewer applies it (see _nexrad_apply_floors).
         return args
+
+    def _on_nexrad_smooth(self, on):
+        """The Smooth switch: saved at once, and every pane re-rendered in
+        the other look (a frame's cache slot carries it, radar_nexrad's
+        _sm, so a flip back replays what was drawn before)."""
+        self._radar_nexrad_smooth_on = bool(on)
+        try:
+            self._update_config(radar_nexrad_smooth=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
+        # The main pane's sig is the catch-up's 4-tuple, so its reload is
+        # forced; the linked panes' sigs carry the flag and follow.
+        self._nexrad_panel_reload(force=True)
 
     def _on_nexrad_glm(self, on):
         """The Lightning switch: the pane lays GLM on (or takes it off)."""
@@ -30702,7 +32034,8 @@ class WeatherLauncherApp(QMainWindow):
             pane = viewer.pane(i)
             code = prods[i]
             sig = (icao, code, n, wwa, self._nexrad_aspect(),
-                   self._nexrad_pane_h(), _nexrad_motion_key(self, code))
+                   self._nexrad_pane_h(), _nexrad_motion_key(self, code),
+                   _nexrad_smooth_of(self))
             if refresh:
                 if pane.sig == sig and pane.proc is None and pane.frames:
                     pane.refresh()
@@ -32374,6 +33707,20 @@ class WeatherLauncherApp(QMainWindow):
                 and self.metar_models.isChecked()):
             cmd.append("--metar-plots")
 
+    def _maybe_temp_stamps(self, cmd, subcommand):
+        """Append --temp-stamps to a surface map's command (analysis in every
+        region, and the forecast): the fill's own value printed at spots over
+        it, each number in its temperature's color wrapped in black
+        (fb_temp_stamps). Always on for the surface map (Evan, 2026-09-30, at
+        the Charts page: "i want text that shows random spots temperatures,
+        itll be the color of the temperature fill wrapped in black ... do it
+        for the surface map too"). A flag in the argv rather than an engine
+        default, so it is in every frame's key and a stamped frame can never
+        answer for an unstamped one. The map window pinned the same ON when
+        its Temps switch came off the rail (fb_mapwin.TEMP_STAMP_PARAMS)."""
+        if subcommand == "mslp":
+            cmd.append("--temp-stamps")
+
     def _sync_hatch_enabled(self):
         """Enable the Hatching toggle only when an SPC/WPC outlook — the only
         products that draw hatched overlays — is the current CONUS selection;
@@ -32467,6 +33814,7 @@ class WeatherLauncherApp(QMainWindow):
             cmd = [sys.executable, script_name, subcommand]
             self._maybe_itcz(cmd, subcommand)
             self._maybe_boxology(cmd, subcommand)
+            self._maybe_temp_stamps(cmd, subcommand)
             self._maybe_roads(cmd)
             self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
         else:
@@ -32538,6 +33886,7 @@ class WeatherLauncherApp(QMainWindow):
             cmd += ["--radar"]
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS", tag="conus_meso")
 
@@ -32557,6 +33906,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS",
                         tag="conus_meso")
@@ -32615,6 +33965,7 @@ class WeatherLauncherApp(QMainWindow):
         fps = self._read_fps(self.conus_fps, 8)
         cmd += ["--past", f"{b}-{a}/{step}", "--animate", "--fps", fps]
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, want_anim=True, tag="conus_meso")
 
@@ -32661,6 +34012,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -32701,6 +34053,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -32716,6 +34069,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -32731,6 +34085,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -32746,6 +34101,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -32760,6 +34116,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -32775,6 +34132,7 @@ class WeatherLauncherApp(QMainWindow):
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
         self._maybe_boxology(cmd, subcommand)
+        self._maybe_temp_stamps(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -33797,6 +35155,10 @@ class WeatherLauncherApp(QMainWindow):
                     f"run — which starts with nothing behind it at F000. "
                     f"Drag the window out past F{floor:03d}.")
             a = max(a, floor)
+        # A run total starts one step in (NO_F000): at F000 nothing has
+        # accumulated, and asking for it cost the whole fan (see there).
+        if not by_min and subcommand in NO_F000 and a <= 0:
+            a = step
         # ...and the hours it is POSTED at: a model with no F000 file starts
         # at its first hour (FCST_FIRST_HOUR), and a window NCEP posts only
         # every third or sixth hour steps on that cadence (FAN_CADENCE) --
@@ -33804,6 +35166,12 @@ class WeatherLauncherApp(QMainWindow):
         if not by_min:
             a = max(a, FCST_FIRST_HOUR.get(self._fcst_model_for(region), 0))
             cad = FAN_CADENCE.get(subcommand)
+            # ...and the CONUS Blend's few products that keep the GFS's
+            # 3-hour steps (BLEND_3H)
+            if (not cad and subcommand in BLEND_3H and region == "CONUS"
+                    and self._fcst_model_for(region)
+                    == self._FCST_BLEND_LABEL):
+                cad = 3
             if cad:
                 a, step = -(-a // cad) * cad, -(-step // cad) * cad
             if b < a:
@@ -33826,6 +35194,7 @@ class WeatherLauncherApp(QMainWindow):
             args.append("--fronts")
         if not polar:       # the disc engines take neither flag
             self._maybe_boxology(args, subcommand)
+            self._maybe_temp_stamps(args, subcommand)
             self._maybe_roads(args)
         try:
             fps = (self._read_fps(self.fcst_fps, 8) if fps is None
@@ -33833,6 +35202,14 @@ class WeatherLauncherApp(QMainWindow):
                                 min(LOOP_FPS_MAX, int(float(fps))))))
         except (TypeError, ValueError):
             fps = self._read_fps(self.fcst_fps, 8)
+        # The label names WHERE the fan is: the sector when one is picked
+        # under CONUS (a Southeast fan read "CONUS F000-F060", 2026-10-02),
+        # the region otherwise.
+        where = region
+        if region == "CONUS" and hasattr(self, "fcst_sector"):
+            sector = self.fcst_sector.currentText()
+            if sector and sector != "CONUS":
+                where = sector
         return {"command": [sys.executable, script] + args
                            + ["--animate", "--fps", fps],
                 "key": fan_key([sys.executable, script] + args),
@@ -33842,9 +35219,17 @@ class WeatherLauncherApp(QMainWindow):
                 "lead": lead,
                 "fps": fps,
                 "unit": "min" if by_min else "h",
-                "label": f"{self.fcst_map_type.currentText()} — {region} "
+                "label": f"{self.fcst_map_type.currentText()} — {where} "
                          + (f"+{a // 60}:{a % 60:02d}–+{b // 60}:{b % 60:02d}"
                             if by_min else f"F{a:03d}–F{b:03d}")}, None
+
+    def _llm_idle_tick(self):
+        try:
+            import fb_llm
+            if fb_llm.reap_idle():
+                logging.info("local AI: idle model server stopped")
+        except Exception as e:                                # noqa: BLE001
+            logging.debug("llm idle tick: %s", e)
 
     def _fan_blend_twin(self):
         """The FrostByte Blend's fan of the product on screen, as a recipe:
@@ -33866,13 +35251,22 @@ class WeatherLauncherApp(QMainWindow):
         step is the Blend's own, which is what Step does then
         (_follow_fcst_step) -- so the recipe and its key are the ones the page
         will ask for then."""
-        blend = self._FCST_BLEND_LABEL
+        return self._fan_model_twin(self._FCST_BLEND_LABEL)
+
+    def _fan_model_twin(self, model):
+        """The product on screen as `model` draws it, as a recipe -- read off
+        the card the way _fan_blend_twin describes, with the model picker
+        lent to `model` and put back. None when `model` is on the card
+        already, is not offered here, would be drawn as the GFS instead
+        (_fcst_model_for), cannot draw this product (_fcst_anim_spec says
+        why), or while a run is pinned."""
         cb = getattr(self, "fcst_model", None)
         try:
-            if cb is None or cb.currentText() == blend or cb.findText(blend) < 0:
+            if cb is None or cb.currentText() == model or cb.findText(model) < 0:
                 return None
             region = self.fcst_region.currentText()
-            if not self._fcst_blend_region(region):
+            if (model == self._FCST_BLEND_LABEL
+                    and not self._fcst_blend_region(region)):
                 return None
             if self._fcst_script_cmd(region)[1] in SUBH_FAN_CMDS:
                 return None
@@ -33885,14 +35279,14 @@ class WeatherLauncherApp(QMainWindow):
         blocked = cb.blockSignals(True)
         spec = None
         try:
-            cb.setCurrentIndex(cb.findText(blend))
+            cb.setCurrentIndex(cb.findText(model))
             lo, hi = self.fcst_rng.get()
             b = min(int(hi), int(self._fcst_effective_max()))
             # a region that cannot honor the pick draws the GFS under it
-            # (_fcst_model_for); that is not the Blend's fan
-            # ...and at the Blend's cadence, which picking it puts on Step
+            # (_fcst_model_for); that is not this model's fan
+            # ...and at the model's cadence, which picking it puts on Step
             # (_follow_fcst_step)
-            if b > int(lo) and self._fcst_model_for(region) == blend:
+            if b > int(lo) and self._fcst_model_for(region) == model:
                 spec, _why = self._fcst_anim_spec(
                     b=b, step=self._fcst_native_step(region))
         except (AttributeError, RuntimeError, TypeError, ValueError):
@@ -33901,8 +35295,18 @@ class WeatherLauncherApp(QMainWindow):
             cb.setCurrentIndex(was)
             cb.blockSignals(blocked)
         if spec:
-            spec["model"] = blend
+            spec["model"] = model
         return spec
+
+    def _fan_warm_twins(self):
+        """{model: recipe} for the product on screen on each keep-warm model
+        the card is not on (_fan_note_warm, _fan_warm_models)."""
+        out = {}
+        for model in _fan_warm_models(self):
+            spec = self._fan_model_twin(model)
+            if spec:
+                out[model] = spec
+        return out
 
     def _fan_generate(self, spec):
         """Put the fan `spec` describes in front of the reader: the one the
@@ -33948,7 +35352,14 @@ class WeatherLauncherApp(QMainWindow):
                         for h in (spec.get("hours") or [])):
             self._fan_serve(warm, spec)
             return
-        self._spawn_job(spec["command"], want_anim=True)
+        # ...and THE WINDOW AFTER THIS ONE, named the way the rota names a
+        # piece's successor (FB_FAN_NEXT): the engine's parent fetches it
+        # into the on-disk caches while its pool renders, so dragging the
+        # window out next opens on data instead of on the wire.
+        nxt = _fan_next_window(self, spec)
+        self._spawn_job(spec["command"], want_anim=True,
+                        extra_env={"FB_FAN_NEXT": nxt} if nxt else None)
+
 
     def run_fan_loop(self, lo=None, hi=None, step=None, fps=None, look=None):
         """GENERATE THE LOOP + MP4, for the frames the reader picked.
@@ -34061,6 +35472,7 @@ class WeatherLauncherApp(QMainWindow):
             command.append("--fronts")
         if not polar:
             self._maybe_boxology(command, subcommand)
+            self._maybe_temp_stamps(command, subcommand)
             self._maybe_roads(command)
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -34071,7 +35483,8 @@ class WeatherLauncherApp(QMainWindow):
                             "covers the frame laid OVER a global one and "
                             "feathered at its edge, going no further than "
                             "the fine model goes. CONUS: RRFS 3 km over the "
-                            "GFS, 0–60 h; the HRRR alone, 0–18 h "
+                            "GFS, 0–60 h hourly (snow totals and the 24-h "
+                            "extremes 3-hourly); the HRRR alone, 0–18 h "
                             "(48 on a pinned synoptic run), for the parcel "
                             "and shear products the RRFS cannot build. "
                             "Europe: ICON-EU 6.5 km over the GFS, 0–120 h. "
@@ -34528,6 +35941,12 @@ class WeatherLauncherApp(QMainWindow):
         # switched off in Settings › General.
         self.frost_clicks = bool(data.get("frost_clicks", True))
         _UiPolish.enabled = self.frost_clicks
+        # When the repeating problems were last marked as seen (epoch s): the
+        # status bar's link counts only what came after it.
+        try:
+            self.health_ack_t = float(data.get("health_ack_t", 0) or 0)
+        except (TypeError, ValueError):
+            self.health_ack_t = 0.0
         # Which engine text features prefer: auto | local | claude.
         self.ai_backend = str(data.get("ai_backend", "") or "auto")
         # Which local model to serve when more than one is installed — a
@@ -34618,6 +36037,18 @@ class WeatherLauncherApp(QMainWindow):
         self._radar_nexrad_thr_on = bool(data.get("radar_nexrad_thr_on",
                                                   False))
         self._radar_nexrad_storms_on = bool(data.get("radar_nexrad_storms",
+                                                     False))
+        self._radar_nexrad_key_on = bool(data.get("radar_nexrad_key", False))
+        self._radar_nexrad_follow = bool(data.get("radar_nexrad_follow",
+                                                  False))
+        self._radar_nexrad_swaths = bool(data.get("radar_nexrad_swaths",
+                                                  True))
+        if getattr(self, "nexrad_viewer", None) is not None:
+            self.nexrad_viewer.set_follow(self._radar_nexrad_follow)
+            self.nexrad_viewer.set_swaths(self._radar_nexrad_swaths)
+        if getattr(self, "nexrad_viewer", None) is not None:
+            self.nexrad_viewer.set_key_visible(self._radar_nexrad_key_on)
+        self._radar_nexrad_smooth_on = bool(data.get("radar_nexrad_smooth",
                                                      False))
         vals = data.get("radar_nexrad_thr_vals")
         self._radar_nexrad_thr_vals = {}
@@ -35467,6 +36898,32 @@ class WeatherLauncherApp(QMainWindow):
         bar, per Evan's request.)"""
         page = self._tab_pages["Guides"]
         lay = page.layout()
+
+        # --- New here: the tour and the User Guide, first on the page -------
+        ncard = QFrame(); ncard.setObjectName("Card")
+        nv = QVBoxLayout(ncard)
+        nv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+        nv.addWidget(_section_header(
+            "New to FrostByte?",
+            "A two-minute tour of the window: where maps are made, where they "
+            "land, and the few controls worth knowing on day one. It points "
+            "at the real controls, one at a time. The User Guide covers "
+            "every product in depth."))
+        nrow = QHBoxLayout()
+        nrow.setContentsMargins(0, 0, 0, 0)
+        nrow.setSpacing(PAD_S)
+        tb = _btn("\U0001F9ED  Take the tour", lambda _=False: self._start_tour())
+        tb.setToolTip("A spotlight walk around the window. Esc leaves it at "
+                      "any time; the ? menu brings it back.")
+        tb.setMinimumHeight(38)
+        tb.setEnabled(fb_tour is not None)
+        nrow.addWidget(tb, 1)
+        gb = _btn("\U0001F4D5  Open the User Guide",
+                  lambda _=False: self._open_user_guide(), kind="outline")
+        gb.setMinimumHeight(38)
+        nrow.addWidget(gb, 1)
+        nv.addLayout(nrow)
+        lay.addWidget(ncard)
 
         # --- Weather School (interactive HTML course, opens in the browser) ---
         wcard = QFrame(); wcard.setObjectName("Card")
@@ -37151,6 +38608,124 @@ class WeatherLauncherApp(QMainWindow):
         elif st == "installer" and upd.get("found"):
             self._offer_installer(upd["found"], upd.get("reason", ""))
 
+    # --- the journal's repeating problems (the status bar link) -------------
+    # The 24-hour window slides even when nothing new is filed, so the
+    # journal is read again this often whether or not it changed.
+    HEALTH_REREAD_S = 600
+
+    def _health_families(self, now=None):
+        """fb_health.repeating() over the whole journal, counting only what
+        came after the last "Mark as seen"."""
+        if fb_health is None or fb_errlog is None:
+            return []
+        try:
+            rows = fb_errlog.entries()
+        except Exception:                                 # noqa: BLE001
+            return []
+        ack = float(getattr(self, "health_ack_t", 0.0) or 0.0)
+        since = datetime.fromtimestamp(ack) if ack > 0 else None
+        return fb_health.repeating(rows, now=now, since=since)
+
+    def _health_tick(self):
+        """Heartbeat step: show, update or hide the status bar's repeating-
+        problems link. Reads the journal when it changed, or every
+        HEALTH_REREAD_S regardless."""
+        if fb_health is None or fb_errlog is None:
+            return
+        try:
+            mtime = os.path.getmtime(fb_errlog.path())
+        except OSError:
+            mtime = 0.0
+        now = time.time()
+        seen_mtime, read_at = getattr(self, "_health_read", (None, 0.0))
+        if mtime == seen_mtime and now - read_at < self.HEALTH_REREAD_S:
+            return
+        self._health_read = (mtime, now)
+        self._set_health_link(self._health_families())
+
+    def _set_health_link(self, fams):
+        """Show `fams` as the status bar link, or hide it (none)."""
+        lbl = getattr(self, "_health_link", None)
+        if lbl is None:
+            return
+        rule = getattr(self, "_health_rule", None)
+        text = fb_health.link_text(fams) if fb_health is not None else ""
+        if not text:
+            lbl.setVisible(False)
+            if rule is not None:
+                rule.setVisible(False)
+            return
+        import html as _html
+        lbl.setText(f'<a href="health" style="color:{C("warning")}; '
+                    f'text-decoration:none;">'
+                    f'{_html.escape(text, quote=False)}</a>')
+        top = fams[0]
+        lbl.setToolTip(
+            f"The same failure keeps coming back. Click to see what.\n"
+            f"Most often: {fb_health.describe(top)['headline']} — "
+            f"{top['where']}: {top['pattern']}")
+        lbl.setVisible(True)
+        if rule is not None:
+            rule.setVisible(True)
+
+    def _health_dialog(self, fams):
+        """The repeating problems, most frequent first, with the newest line
+        of each and the way out: copy them, export the full diagnostics, or
+        mark them seen. Built here, shown by _on_health_link."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Repeating problems")
+        dlg.resize(900, 520)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(PAD_S)
+        where = fb_errlog.path() if fb_errlog is not None else "the journal"
+        intro = QLabel(
+            f"Each of these failed {fb_health.MIN_COUNT} or more times in the "
+            f"last 24 hours. They come from the error journal ({where}), "
+            f"grouped so the same failure over many charts or storms is one "
+            f"row; the newest line of each is shown.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        body = QPlainTextEdit(fb_health.as_text(fams))
+        body.setReadOnly(True)
+        body.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        body.setFont(QFont("monospace", 9))
+        lay.addWidget(body, 1)
+        row = QHBoxLayout()
+        row.setSpacing(PAD_S)
+        row.addWidget(_btn("Copy", lambda: QApplication.clipboard().setText(
+            body.toPlainText()), width=80, kind="outline"))
+        if fb_diag is not None:
+            row.addWidget(_btn("Export Diagnostics…", self._export_diagnostics,
+                               kind="outline"))
+        row.addStretch(1)
+
+        def _seen():
+            self._health_mark_seen()
+            dlg.accept()
+        seen = _btn("Mark as seen", _seen, kind="outline")
+        seen.setToolTip("Hide the link until one of these, or something new, "
+                        "repeats again")
+        row.addWidget(seen)
+        row.addWidget(_btn("Close", dlg.reject, width=80))
+        lay.addLayout(row)
+        return dlg
+
+    def _on_health_link(self):
+        fams = self._health_families()
+        self._set_health_link(fams)
+        if fams:
+            self._health_dialog(fams).exec()
+
+    def _health_mark_seen(self):
+        """Count only what comes after now, and remember that across a
+        relaunch."""
+        self.health_ack_t = time.time()
+        try:
+            self._update_config(health_ack_t=self.health_ack_t)
+        except Exception as e:                            # noqa: BLE001
+            logging.warning("repeating problems: could not save 'seen' (%s)", e)
+        self._set_health_link([])
+
     def _offer_app_update(self):
         upd = getattr(self, "_upd", None) or {}
         plan, found = upd.get("plan"), upd.get("found") or {}
@@ -37978,8 +39553,19 @@ class WeatherLauncherApp(QMainWindow):
         Asking either for the other's product comes back empty, so the dot
         carries which it is and the click sets the type to match.
 
-        Built once and kept: these are two static tables, and rebuilding
-        1,485 features on every hazard refresh would be a stutter for
+        THE AIRPORTS RIDE AS A THIRD TIER. Evan, 2026-10-02: "i'd also
+        like to show more ICAO stations." Two sounding networks are 1,485
+        places, and over one state the map showed a dozen of the fields
+        reporting there. The world airport catalog (sector_map's -- the
+        one the cross-section route map snaps to) comes in behind them,
+        dimmer and deeper (METAR_SITE_ZOOM), skipping any field a sounding
+        site already answers for. A plain field has no profile to ask
+        for, so its click is the quiet half only -- the Station Time
+        Series rows -- and its right-click is the same current obs every
+        site on this map answers with.
+
+        Built once and kept: these are static tables, and rebuilding nine
+        thousand features on every hazard refresh would be a stutter for
         nothing.
         """
         if mode_name != "Aviation" or fb_pickmap is None:
@@ -38018,6 +39604,8 @@ class WeatherLauncherApp(QMainWindow):
                     payload={"kind": "skewt", "code": code, "type": kind,
                              "icao": (row[3] if len(row) > 3 else "") or code,
                              "lat": lat, "lon": lon, "place": place}))
+        dots += _metar_site_dots(
+            {str(d.payload.get("icao") or "").upper() for d in dots})
         self._skewt_dots = dots
         return dots
 
@@ -38056,12 +39644,14 @@ class WeatherLauncherApp(QMainWindow):
                                    it is a station you could have typed, and
                                    the dot's own lat/lon when it is not.
           Meteogram / Windrose     read a station's archive by name. They
-                                   are filled ONLY for a code in the METAR
+          / MOS                    are filled ONLY for a code in the METAR
                                    catalog, and left alone otherwise —
                                    leaving a field as it was is honest;
                                    filling it with a code whose history does
                                    not exist is a run that fails later for a
-                                   reason the map caused.
+                                   reason the map caused. (MOS is issued for
+                                   airports by name, so it is in this group:
+                                   a BUFKIT point has no bulletin.)
 
         Nothing is launched and no row is flashed here: this is the quiet
         half of a click whose loud half is the Skew-T row lighting up. It
@@ -38083,12 +39673,12 @@ class WeatherLauncherApp(QMainWindow):
                 if entry is not None:
                     entry.setText(point)
         if known:
-            for name in ("meteogram_icao", "windrose_icao"):
+            for name in ("meteogram_icao", "windrose_icao", "mos_icao"):
                 entry = getattr(self, name, None)
                 if entry is not None:
                     entry.setText(icao)
         for name in ("meteogram_icao", "windrose_icao", "fcst_meteo_loc",
-                     "gefs_plume_loc"):
+                     "gefs_plume_loc", "mos_icao"):
             entry = getattr(self, name, None)
             if entry is not None:
                 self._unfold_sections(entry)
@@ -38357,7 +39947,7 @@ class WeatherLauncherApp(QMainWindow):
         payload = feature.payload if isinstance(feature.payload, dict) else {}
         detail = payload.get("detail")
         kind = payload.get("kind")
-        if kind == "skewt":
+        if kind in ("skewt", "metar"):
             # A site is a PLACE, not a record: everything needed to ask
             # about it is in the payload itself, so there is no carried
             # document to check for.
@@ -38387,7 +39977,8 @@ class WeatherLauncherApp(QMainWindow):
         lat, lon = d.get("lat"), d.get("lon")
         win = self._map_point_window()
         head = "%s — %s" % (d.get("code", code), place)
-        sub = "Current surface observation at the sounding site"
+        sub = "Current surface observation at the " + (
+            "field" if d.get("kind") == "metar" else "sounding site")
         win.show_sections(head, sub, [("ASKING…", ["the AWC"])])
         win.show()
         win.raise_()
@@ -38576,6 +40167,16 @@ class WeatherLauncherApp(QMainWindow):
         "npolar": (None, "arc_polar_product", "on_run_arctic_polar"),
         "spolar": (None, "polar_product", "on_run_antarctica_polar"),
     }
+
+    def _sync_mb_mode_row(self):
+        """The Analysis | Forecast row is on the sub-tab strip, which both
+        sub-tabs share; it is shown only while Products is in front."""
+        row = getattr(self, "_mb_mode_row", None)
+        sub = getattr(self, "meso_subtabs", None)
+        if row is None or sub is None:
+            return
+        row.setVisible(sub.currentWidget()
+                       is getattr(self, "_meso_products_page", None))
 
     def _meso_menu_spec(self, det):
         """What the right-click menu offers at this point, as data: the
@@ -39135,6 +40736,14 @@ class WeatherLauncherApp(QMainWindow):
             row = getattr(self, "_specialty_named_rows", {}).get("skewt")
             if row is not None:
                 self._flash_row(row)
+        elif kind == "metar":
+            # A plain field has no profile to ask for, so the Skew-T row is
+            # left alone: the click is the quiet half only, and the row
+            # that lights is one it filled.
+            self._aim_time_series(d)
+            row = getattr(self, "_specialty_named_rows", {}).get("fcst_meteo")
+            if row is not None:
+                self._flash_row(row)
         elif kind == "storm":
             # The same road the dropdown picker and the globe take, so no
             # matter which of the three you used, the rows end up the same.
@@ -39327,9 +40936,13 @@ class WeatherLauncherApp(QMainWindow):
             proc = QProcess(self)
             proc.finished.connect(self._satrad_warm_done)
             proc.readyReadStandardOutput.connect(self._satrad_warm_said)
+            # All of it, into the log: the splash waits on this lane, and a
+            # tile it could not make is logged only there (relay_stderr).
+            _relay_stderr(proc, "sat-globe warm")
             self._satrad_boot_warm = proc
             self._satrad_base_ready = False
             self._satrad_warm_line = ""
+            self._satrad_warm_t0 = time.monotonic()
             _start_lane(proc, sys.executable,
                         [script, os.path.join(gdir, "_prewarm.json"),
                          "--sat-mode", "imagery",
@@ -39337,6 +40950,13 @@ class WeatherLauncherApp(QMainWindow):
                          getattr(self, "_satrad_imgstyle", "sandwich"),
                          "--frame-cache", os.path.join(gdir, "satrad_frames"),
                          "--prewarm", str(SatRadGlobePanel.PREWARM_LEVEL),
+                         # a launch opens on a whole base already on disk
+                         # (fb_globe_overlays.PREWARM_BOOT_FRESH_S); this is
+                         # the only warm that says so -- the panel's own
+                         # keeps the rota's clock
+                         "--prewarm-boot-fresh",
+                         str(int(__import__("fb_globe_overlays")
+                                 .PREWARM_BOOT_FRESH_S)),
                          "--prewarm-first",
                          f"{self._satrad_first_lon():.1f}", "0.0"])
             logging.info("satrad globe: boot warm started (level %d, "
@@ -39374,12 +40994,42 @@ class WeatherLauncherApp(QMainWindow):
                     # ahead of it would run the bar to the end early.
                     if z == GO.WORLD_BASE_LEVEL and total > 0:
                         self._satrad_warm_frac = done / float(total)
+                        # ...and into the log, once a tile: how far the base
+                        # had got when the splash's leash ran out is the
+                        # first question about a slow launch.
+                        if done != getattr(self, "_satrad_base_said", None):
+                            self._satrad_base_said = done
+                            print("[sat-globe warm +%.0fs] world base %d of "
+                                  "%d tiles through, %d built"
+                                  % (time.monotonic()
+                                     - getattr(self, "_satrad_warm_t0",
+                                               time.monotonic()),
+                                     done, total, int(bits[4])),
+                                  flush=True)
                 else:
                     self._satrad_warm_line = (
                         "sharpening level %d — %d of %d" % (z, done, total))
+            elif bits[0] == "WARM_BASE_OK" and len(bits) >= 2:
+                # Said on the splash as what it is: the base on disk is
+                # whole and will do to open on, and it refreshes behind
+                # the window rather than under the splash.
+                self._satrad_warm_line = (
+                    "the world imagery on disk is whole (%s min old) — "
+                    "it refreshes behind the window" % bits[1])
+                self._satrad_warm_frac = 1.0
             elif bits[0] == "WARM_LEVEL" and len(bits) >= 2:
                 if int(bits[1]) >= GO.WORLD_BASE_LEVEL:
                     self._satrad_base_ready = True
+                    # ...and the panel, if it is up, refetches so the
+                    # base tiles just built reach the page before any
+                    # sharpening (SatRadGlobePanel.base_warmed).
+                    pane = getattr(self, "satrad_globe", None)
+                    if pane is not None:
+                        try:
+                            pane.base_warmed(int(bits[2])
+                                             if len(bits) >= 3 else 1)
+                        except Exception:                    # noqa: BLE001
+                            pass
             elif bits[0] == "WARM_DONE":
                 self._satrad_base_ready = True
         # Straight onto the splash while it is the thing being waited for.
@@ -40817,8 +42467,8 @@ class WeatherLauncherApp(QMainWindow):
         avn.addWidget(_section_header(
             "Station Time Series",
             "One place, along the clock — what a station has observed, what "
-            "the models say next, how much the ensemble disagrees, and the "
-            "wind climatology behind all of it."))
+            "the models and their MOS say next, how much the ensemble "
+            "disagrees, and the wind climatology behind all of it."))
         met = sub_pages["Aviation"]
         r = _hrow(met, flow=True)
         r.addWidget(_bold("Meteogram"))
@@ -40852,6 +42502,49 @@ class WeatherLauncherApp(QMainWindow):
         self._register_run_row("Aviation", r.parentWidget(), "Forecast meteogram",
                                self.on_run_fcst_meteogram)
         self._specialty_named_rows["fcst_meteo"] = r.parentWidget()
+
+        # MOS guidance — the station's text bulletin (products/mos_guidance.py)
+        # drawn against the raw model it corrects and the METARs since issue.
+        # It sits under the forecast meteogram because it answers the same
+        # question, "what next", with the statistics a forecaster reads the
+        # model through. Airports only: MOS is issued for stations by name.
+        r = _hrow(met, flow=True)
+        r.addWidget(_bold("MOS Guidance"))
+        self.mos_icao = _entry("ICAO", width=70)
+        r.addWidget(_caption("Station", self.mos_icao))
+        r.addWidget(self.mos_icao)
+        _LazyCompleter(self.mos_icao, _airport_items, self)
+        mos_map_b = _btn("🗺", self.on_mos_map, width=32, kind="outline")
+        mos_map_b.setToolTip("Pick the station on a map")
+        r.addWidget(mos_map_b)
+        self.mos_guidance = _code_combo(
+            [("GFS MOS (MAV)", "MAV"), ("NAM MOS (MET)", "MET"),
+             ("GFS extended (MEX)", "MEX"), ("LAMP (hourly)", "LAV"),
+             ("NBM short (NBS)", "NBS"), ("NBM extended (NBE)", "NBE")],
+            "MAV", width=160)
+        self.mos_guidance.setToolTip(
+            "MAV — GFS MOS, 3-hourly to 72 h\n"
+            "MET — NAM MOS, 3-hourly to 72 h\n"
+            "MEX — GFS extended MOS, 12-hourly to 8 days\n"
+            "LAMP — hourly to ~25 h, updated every hour\n"
+            "NBS / NBE — the National Blend's text guidance, "
+            "to 72 h and to 11 days")
+        r.addWidget(_caption("Guidance", self.mos_guidance))
+        r.addWidget(self.mos_guidance)
+        self.mos_raw = _code_combo(
+            [("Parent model", "parent"), ("GFS", "gfs"), ("NAM", "nam"),
+             ("HRRR", "hrrr"), ("RAP", "rap"), ("None", "none")],
+            "parent", width=120)
+        self.mos_raw.setToolTip(
+            "The raw model drawn dashed under the guidance, from its BUFKIT "
+            "surface series.\nParent model: GFS for MAV/MEX, NAM for MET, "
+            "HRRR for the LAMP, GFS for the NBM.")
+        r.addWidget(_caption("Raw", self.mos_raw))
+        r.addWidget(self.mos_raw)
+        r.addStretch(1)
+        self._register_run_row("Aviation", r.parentWidget(), "MOS guidance",
+                               self.on_run_mos)
+        self._specialty_named_rows["mos"] = r.parentWidget()
 
         # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
         # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
@@ -42321,6 +44014,14 @@ class WeatherLauncherApp(QMainWindow):
             self.windrose_icao.setText(dlg.picked_key)
             if dlg.generate_now:
                 self.on_run_windrose()
+
+    def on_mos_map(self):
+        dlg = NearestStationDialog(self, "Select MOS station",
+                                   gen_label="Generate immediately on pick")
+        if dlg.exec() and dlg.picked_key:
+            self.mos_icao.setText(dlg.picked_key)
+            if dlg.generate_now:
+                self.on_run_mos()
 
     def on_state_map_pick(self):
         """State maps card: clickable state polygons."""
@@ -43985,6 +45686,17 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             cmd.extend(["--hoursforward", hours])
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
+    def on_run_mos(self):
+        cmd = mos_command(self.mos_icao.text(),
+                          _combo_code(self.mos_guidance),
+                          _combo_code(self.mos_raw))
+        if cmd is None:
+            self._error("MOS needs an airport id (e.g., KDSM, or DSM for a "
+                        "K station). It is issued for stations by name, so "
+                        "a lat/lon has no bulletin.")
+            return
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
     def on_run_gefs_plume(self):
         loc = self.gefs_plume_loc.text().strip()
         hours = self.gefs_plume_hours.text().strip()
@@ -45094,7 +46806,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             except (TypeError, ValueError):
                 held = None
         if (listed is not None and held is not None and held.tzinfo is not None
-                and listed <= held):
+                and listed <= held
+                and not _l2_pass_may_be_due(sig[1], listed, held)):
             viewer.finish()              # nothing newer on the feed
             return
         self._nexrad_panes_reload(refresh=True)
@@ -45184,6 +46897,14 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if name == "xsect":
             self._nexrad_arm_xsect()
             return
+        if name == "key":
+            on = not viewer.key_visible()
+            viewer.set_key_visible(on)
+            self._nexrad_key_remember(on)
+            return
+        if name == "probe":
+            self._nexrad_arm_probe()
+            return
         if name == "map":
             from sector_map import NexradSiteMapDialog
             dlg = NexradSiteMapDialog(self, current=icao)
@@ -45243,6 +46964,85 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 viewer.set_status("COD link copied to the clipboard")
         elif name == "save":
             self._nexrad_save(icao, code, label)
+
+    def _nexrad_arm_probe(self):
+        """The ⌖ tool: the next click on the main pane reads every moment
+        at every tilt over that spot off the Level II volume nearest the
+        scan on screen (nexrad_l2_analysis.probe), from the cache only;
+        ⌖ again puts the tool away."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None:
+            return
+        if viewer.probe_armed():
+            viewer.arm_probe(None)
+            self._flash_status("Probe put away")
+            return
+        icao = self._nexrad_site_now()
+        import nexrad_sites
+        if icao not in NEXRAD_SITES or nexrad_sites.is_tdwr(icao):
+            self._flash_status("The probe reads Level II: a WSR-88D, not "
+                               "a TDWR")
+            return
+
+        def clicked(at, pos):
+            import fb_nexrad_tools_gui as ntg
+            import nexrad_storms
+            import nexrad_l2
+            import nexrad_l2_analysis as A
+            cur = viewer.current_frame()
+            img = viewer._img
+            ov = getattr(img, "_ov", None)
+            if cur is None or ov is None:
+                self._flash_status("Load a scan first")
+                return
+            geo = nexrad_storms.frame_geo(ov.frame, ov.W)
+            if geo is None:
+                self._flash_status("This scan does not say where the "
+                                   "ground is")
+                return
+            kpp, x0, y0 = geo
+            x_km = (at[0] * ov.W - x0) * kpp
+            y_km = (y0 - at[1] * ov.H) * kpp
+            az = math.degrees(math.atan2(x_km, y_km)) % 360.0
+            rng = math.hypot(x_km, y_km)
+            head = f"{icao} · {az:03.0f}° / {rng:.1f} km"
+            try:
+                when = datetime.fromisoformat(cur[0])
+            except (TypeError, ValueError):
+                when = None
+            vol = nexrad_l2.cached_volume_at(icao, when) if when else None
+            if vol is None:
+                viewer.show_probe(pos, head, note=(
+                    "no Level II volume cached within 8 min of this scan "
+                    "-- load a Level II product first"))
+                return
+            stamp = os.path.basename(vol.path)[-6:]
+            head += f" · volume {stamp[:2]}:{stamp[2:4]}:{stamp[4:]}Z"
+            viewer.show_probe(pos, head, note="reading the volume…")
+
+            def done(got):
+                if isinstance(got, Exception):
+                    viewer.show_probe(pos, head, note=f"could not read it: "
+                                      f"{type(got).__name__}: {got}")
+                    return
+                viewer.show_probe(pos, head, got["rows"], got["moments"],
+                                  "" if got["rows"] else
+                                  "nothing over this spot in the cuts on "
+                                  "disk")
+            viewer._probe_relay = ntg.run_off_thread(
+                viewer, lambda: A.probe(vol, x_km, y_km), done)
+
+        viewer.arm_probe(clicked)
+        self._flash_status("Click a spot on the scan for every moment at "
+                           "every tilt there (⌖ again puts it away)")
+
+    def _nexrad_key_remember(self, on):
+        """Whether the storm-symbol key is up survives a relaunch."""
+        self._radar_nexrad_key_on = bool(on)
+        try:
+            self._update_config(radar_nexrad_key=bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
 
     def _nexrad_save(self, icao, code, label):
         import nexrad_tools
@@ -45452,10 +47252,26 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         except (ValueError, TypeError):
             return 8
 
+    def _on_nexrad_fps_slider(self, n):
+        """The FPS slider moved: its memory takes the number, and that
+        change sets the loop (_on_nexrad_fps)."""
+        self.radar_nexrad_fps.setText(str(int(n)))
+
     def _on_nexrad_fps(self, _text):
+        """The speed changed -- the slider, or a saved value restored into
+        its memory: the slider and its readout follow, the loop takes it."""
+        n = self._nexrad_fps_value()
+        slider = getattr(self, "radar_nexrad_fps_slider", None)
+        if slider is not None and slider.value() != n:
+            slider.blockSignals(True)
+            slider.setValue(n)
+            slider.blockSignals(False)
+        lbl = getattr(self, "radar_nexrad_fps_lbl", None)
+        if lbl is not None:
+            lbl.setText(f"{n} fps")
         viewer = getattr(self, "nexrad_viewer", None)
         if viewer is not None:
-            viewer.set_fps(self._nexrad_fps_value())
+            viewer.set_fps(n)
 
     def _nexrad_stop_proc(self):
         proc = getattr(self, "_nexrad_proc", None)
@@ -46245,6 +48061,17 @@ def _queue_restart(cmd):
     _PENDING_RESTART = list(cmd) if cmd else None
 
 
+def _lastrun_mark(what):
+    """fb_lastrun.up() / .closed(): how far this launch got, for the next one
+    to read. Never allowed to matter to this one."""
+    mod = sys.modules.get("fb_lastrun")
+    if mod is not None:
+        try:
+            getattr(mod, what)()
+        except Exception:                                 # noqa: BLE001
+            pass
+
+
 def _run_queued_restart():
     """Start the queued relaunch, if the user asked for one. Called once, from
     the bottom of __main__, and deliberately last: anything that raises here
@@ -46349,8 +48176,10 @@ if __name__ == "__main__":
         win.hide()
         win.show()
         _BOOT.finish()
+        _lastrun_mark("up")
     else:
         win.show()
+        _lastrun_mark("up")
         # The cold start with no boot window never runs prewarm_imagery, which
         # is where the tropical auto-build and the Tropical tab's globe are
         # normally kicked off. Start both here too, so a broken fb_splash
@@ -46358,6 +48187,9 @@ if __name__ == "__main__":
         # idempotent — the splash path calling them as well is harmless.
         QTimer.singleShot(2_000, win._trop_auto_start)
         QTimer.singleShot(0, win._enable_tropical_globe)
+    # A first launch gets the tour's opening card once the window has had a
+    # moment on screen (the globe paints first).
+    QTimer.singleShot(1_500, win._maybe_offer_tour)
     # Fired after show() and off the GUI thread, so a slow or unreachable
     # GitHub can never delay the window appearing. Reports only when there is
     # actually a newer release; silent otherwise, including on failure.
@@ -46439,4 +48271,6 @@ if __name__ == "__main__":
     # killed by closeEvent — the one safe moment to hand the machine to the
     # next FrostByte. No-op unless the Restart button queued one.
     _run_queued_restart()
+    # Last: a crash anywhere in the teardown above still reads as one.
+    _lastrun_mark("closed")
     sys.exit(_rc)

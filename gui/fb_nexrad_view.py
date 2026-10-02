@@ -32,13 +32,16 @@ if _fb_root not in _sys.path:
 import fb_sources as _fb_sources
 _fb_sources.install()
 # --- end FrostByte paths ---
+import hashlib
 import html
+import json
 import math
 import os
 import threading
+from datetime import datetime
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage,
+from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPixmap,
                          QPainter, QPainterPath, QPen, QTransform)
 
 import nexrad_overlay
@@ -157,6 +160,15 @@ def _snap(v, dpr):
     return math.floor(v * dpr + 0.5) / dpr
 
 
+def _sig(entries):
+    """What a run of overlay items IS, as a digest (None for none)."""
+    if not entries:
+        return None
+    body = json.dumps([obj[1] if isinstance(obj, tuple) else obj
+                       for _z, _k, obj in entries], separators=(",", ":"))
+    return hashlib.sha1(body.encode()).hexdigest()
+
+
 class SpriteCache:
     """Labels drawn once and stamped: a loop shows the same city names and
     chips on every frame, and a label is the same picture wherever it
@@ -167,11 +179,33 @@ class SpriteCache:
 
     def __init__(self):
         self._d = {}
-        # The map layer as drawn for a view, and the towns placed for it:
-        # both are the same for every frame of a loop (same window, same
-        # ground), so a playing loop draws neither again.
+        # The ground layer as drawn for a view (the map's lines and the
+        # warnings under everything else, _paint_ground), and the towns
+        # placed for it: both are the same for every frame of a loop under
+        # the same warnings, so a playing loop draws neither again.
         self.layers = {}
+        self.warn_layers = {}
         self.towns = {}
+        # Each warning polygon drawn once per view and stamped (_stamp_poly):
+        # a TO.W lives through a dozen scans of a loop, and cased rims are
+        # the dear part of a paint (~25 ms for twenty at full view).
+        self.polys = {}
+        self.poly_bytes = 0
+        self._psig = {}
+
+    POLY_BYTES = 160 * 1024 * 1024
+
+    def poly_sig(self, it):
+        """A polygon item's digest, kept while the item lives."""
+        hit = self._psig.get(id(it))
+        if hit is not None and hit[0] is it:
+            return hit[1]
+        if len(self._psig) > 20000:
+            self._psig.clear()
+        sig = hashlib.sha1(json.dumps(it, separators=(",", ":"),
+                                      sort_keys=True).encode()).hexdigest()
+        self._psig[id(it)] = (it, sig)
+        return sig
 
     def get(self, item, dpr):
         key = (item.get("text"), item.get("pt"), tuple(item.get("color") or ()),
@@ -337,7 +371,9 @@ class Overlay:
             if path.isEmpty():
                 continue
             items.append((it.get("z", 12.0), "poly", (path, it)))
-            if it.get("info") and it.get("fill"):
+            # The rim answers too: the NEXRAD polygons are drawn without a
+            # fill since 2026-09-29, and hit() says each product once.
+            if it.get("info"):
                 self.hits.append((path, it["info"]))
         for it in spec.get("lines") or ():
             if "mark" in it:
@@ -367,6 +403,33 @@ class Overlay:
             items.append((TOWN_Z, "towns", None))
         items.sort(key=lambda e: e[0])            # stable: draw order holds
         self.items = items
+        # Everything under the towns -- range rings and their labels, the
+        # warning and statement polygons -- goes into the ground layer with
+        # the map (_paint_ground), keyed by what it IS, so every frame of a
+        # loop under the same warnings shares one picture. A coastal storm's
+        # zone warnings at KDIX were ~3000 polygons and ~22000 strokes: a
+        # quarter second a paint, with two panes looping at 8 fps.
+        n = 0
+        while n < len(items) and items[n][0] < TOWN_Z:
+            n += 1
+        self.vec_n = n
+        self.vec_sig = _sig(items[:n])
+        # THE WARNINGS ARE NOT THE MAP. Since 2026-09-29 every scan wears
+        # its own moment's warnings, so the ground of a loop changes a dozen
+        # times a lap (13 states in 24 KAMA frames), and a layer keyed by
+        # all of it missed on nearly every frame: the whole map stroked
+        # again each step, and the loop could not go faster than that (Evan:
+        # the FPS "doesn't change fps"). The ground layer is now what never
+        # changes -- the map, the range rings and their labels -- and the
+        # polygons (with anything drawn over them under the towns: the
+        # radar's mark) are the WARN layer: drawn straight onto the pane
+        # while they are few, and cached by their own signature when a zone
+        # product makes them many.
+        first_poly = next((i for i in range(n) if items[i][1] == "poly"), n)
+        self.vec_static = [e for e in items[:first_poly]]
+        self.vec_warn = [e for e in items[first_poly:n]]
+        self.static_sig = _sig(self.vec_static)
+        self.warn_sig = _sig(self.vec_warn)
         self.pins = list(spec.get("pins") or ())
         # Where the ground is (radar_nexrad._frame_geo): what the pane's
         # live GLM flashes are placed by. None on a frame drawn before it.
@@ -468,18 +531,23 @@ class Basemap:
     def for_frame(cls, frame, name):
         if not name:
             return None
+        # The name is a hash of the content (write_basemap), so one name is
+        # one map wherever its file sits. Each product's folder keeps its own
+        # copy, and asking which copy was read made two panes of one site
+        # build a new Basemap every frame -- a new id, so the ground layer
+        # (keyed by it) missed and the whole map was stroked again.
+        with cls._lock:
+            hit = cls._cache.get(name)
+        if hit is not None:
+            return hit
         body = nexrad_overlay.read_basemap(frame, name)
         if body is None:
             return None
-        with cls._lock:
-            hit = cls._cache.get(name)
-            if hit is not None and hit[0] is body:
-                return hit[1]
         bm = cls(body)
         with cls._lock:
             if len(cls._cache) > 16:
                 cls._cache.clear()
-            cls._cache[name] = (body, bm)
+            cls._cache[name] = bm
         return bm
 
 
@@ -502,9 +570,20 @@ def hit_text(infos):
 # --------------------------------------------------------------------------
 # Painting
 # --------------------------------------------------------------------------
+_PENS = {}
+
+
 def _pen(color, width_pt, dash_pt=None, cap=Qt.PenCapStyle.RoundCap):
+    """A pen, kept: a storm layer asks for ~200 a paint, and setPen copies
+    the pen it is given, so one per (color, width, dash) serves them all."""
+    c = color if isinstance(color, QColor) else QColor(color)
+    key = (c.rgba(), float(width_pt), tuple(dash_pt) if dash_pt else None,
+           cap)
+    pen = _PENS.get(key)
+    if pen is not None:
+        return pen
     w = max(0.1, float(width_pt) * PX_PER_PT)
-    pen = QPen(color, w)
+    pen = QPen(c, w)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     pen.setCapStyle(cap)
     if dash_pt:
@@ -512,6 +591,9 @@ def _pen(color, width_pt, dash_pt=None, cap=Qt.PenCapStyle.RoundCap):
         # drawn, the same length under a wide casing as on the line itself.
         pen.setDashPattern([max(0.05, float(d) / float(width_pt))
                             for d in dash_pt])
+    if len(_PENS) > 512:
+        _PENS.clear()
+    _PENS[key] = pen
     return pen
 
 
@@ -548,21 +630,40 @@ MAP_LW_GROW = 0.35
 MAP_LW_MAX = 1.6
 
 
-def _paint_map(p, bm, tr, w, h, cache, zoom=1.0, moving=False):
+def _stroke_map(q, bm, tr, w, h, zoom=1.0):
     """The window's line work -- counties, state lines, coasts, roads --
-    stroked at its own width (MAP_LW_GROW), drawn once per view into an
-    image the loop reuses."""
+    stroked at its own width (MAP_LW_GROW)."""
     grow = min(MAP_LW_MAX, max(1.0, float(zoom)) ** MAP_LW_GROW)
-    dpr = p.device().devicePixelRatioF() or 1.0
     s, ox, oy = tr.m11(), tr.dx(), tr.dy()
-    key = (id(bm), int(round(w)), int(round(h)), round(s, 7), round(ox, 2),
-           round(oy, 2), round(dpr, 3))
-    img = cache.layers.get(key)
+    view = QRectF((-ox - 6.0) / s, (-oy - 6.0) / s, (w + 12.0) / s,
+                  (h + 12.0) / s)
+    q.setBrush(Qt.BrushStyle.NoBrush)
+    for _z, color, lw, dash, cells in bm.layers:
+        q.setPen(_pen(color, lw * grow,
+                      [d * grow for d in dash] if dash else None,
+                      cap=Qt.PenCapStyle.FlatCap
+                      if dash else Qt.PenCapStyle.RoundCap))
+        for r, path in cells:
+            if r.intersects(view):
+                q.drawPath(tr.map(path))
+
+
+# More polygons than this and the warn layer is cached, not drawn each paint
+# (a coastal storm's zone warnings at KDIX were ~3000 polygons).
+WARN_DIRECT_MAX = 120
+LAYER_KEEP = 6
+
+
+def _layer(p, layers, key, w, h, dpr, draw, moving):
+    """One cached layer of the pane: `layers[key]` drawn by `draw(q)` into
+    an image the loop reuses, stamped onto `p`. Mid-glide or mid-drag, a
+    missing one is the last layer drawn for the same thing and pane moved
+    to where the map is now -- a frame or two of soft lines while the view
+    travels, drawn sharp when it stops."""
+    img = layers.get(key)
+    s, ox, oy = key[3], key[4], key[5]
     if img is None and moving:
-        # Mid-glide or mid-drag: the last layer drawn for this map and pane,
-        # moved to where the map is now. A frame or two of slightly soft
-        # lines while the view travels; stroked sharp when it stops.
-        last = next((k for k in reversed(list(cache.layers))
+        last = next((k for k in reversed(list(layers))
                      if k[0] == key[0] and k[1:3] == key[1:3]
                      and k[6] == key[6]), None)
         if last is not None:
@@ -571,7 +672,7 @@ def _paint_map(p, bm, tr, w, h, cache, zoom=1.0, moving=False):
             p.save()
             p.setTransform(QTransform(k, 0.0, 0.0, k, ox - k * lox,
                                       oy - k * loy), True)
-            p.drawImage(QRectF(0.0, 0.0, w, h), cache.layers[last])
+            p.drawImage(QRectF(0.0, 0.0, w, h), layers[last])
             p.restore()
             return
     if img is None:
@@ -581,22 +682,86 @@ def _paint_map(p, bm, tr, w, h, cache, zoom=1.0, moving=False):
         img.fill(Qt.GlobalColor.transparent)
         q = QPainter(img)
         q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        view = QRectF((-ox - 6.0) / s, (-oy - 6.0) / s, (w + 12.0) / s,
-                      (h + 12.0) / s)
-        q.setBrush(Qt.BrushStyle.NoBrush)
-        for _z, color, lw, dash, cells in bm.layers:
-            q.setPen(_pen(color, lw * grow,
-                          [d * grow for d in dash] if dash else None,
-                          cap=Qt.PenCapStyle.FlatCap
-                          if dash else Qt.PenCapStyle.RoundCap))
-            for r, path in cells:
-                if r.intersects(view):
-                    q.drawPath(tr.map(path))
+        draw(q)
         q.end()
-        if len(cache.layers) >= 6:
-            cache.layers.pop(next(iter(cache.layers)))
-        cache.layers[key] = img
+        if len(layers) >= LAYER_KEEP:
+            layers.pop(next(iter(layers)))
+        layers[key] = img
     p.drawImage(QRectF(0.0, 0.0, w, h), img)
+
+
+def _stamp_poly(p, obj, tr, view, w, h, dpr, cache):
+    """One warning polygon: drawn once for this view into an image just
+    its (visible) size, at whole pixels, and stamped every paint after."""
+    path, it = obj
+    key = (cache.poly_sig(it),) + view
+    hit = cache.polys.get(key)
+    if hit is None:
+        sp = tr.map(path)
+        widths = [float(it.get("lw") or 1.0)] + [
+            float(cw) for cw, _c in it.get("casing") or ()]
+        pad = max(widths) / 2.0 + 2.0
+        r = sp.controlPointRect().adjusted(-pad, -pad, pad, pad).intersected(
+            QRectF(-60.0, -60.0, w + 120.0, h + 120.0)).toAlignedRect()
+        img = None
+        if r.width() > 0 and r.height() > 0:
+            img = QImage(max(1, int(math.ceil(r.width() * dpr))),
+                         max(1, int(math.ceil(r.height() * dpr))),
+                         QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(Qt.GlobalColor.transparent)
+            q = QPainter(img)
+            q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            q.translate(-r.x(), -r.y())
+            _paint_poly(q, sp, it)
+            q.end()
+            cache.poly_bytes += img.sizeInBytes()
+            while cache.polys and cache.poly_bytes > cache.POLY_BYTES:
+                _at, old = cache.polys.pop(next(iter(cache.polys)))
+                if old is not None:
+                    cache.poly_bytes -= old.sizeInBytes()
+        hit = cache.polys[key] = (QPointF(r.x(), r.y()), img)
+    if hit[1] is not None:
+        p.drawImage(hit[0], hit[1])
+
+
+def _paint_ground(p, ov, tr, w, h, cache, zoom=1.0, moving=False):
+    """The map's line work and the overlay's items under the towns
+    (ov.vec_n of them). The map and the range rings -- the same on every
+    frame over one window -- are drawn once per view into an image the loop
+    reuses; the warnings over them (Overlay.vec_warn) are drawn onto the
+    pane each paint, or from a cache of their own when there are many.
+    Returns how many items it drew."""
+    bm, n = ov.basemap, ov.vec_n
+    if bm is None and not n:
+        return 0
+    dpr = p.device().devicePixelRatioF() or 1.0
+    s, ox, oy = tr.m11(), tr.dx(), tr.dy()
+    view = (int(round(w)), int(round(h)), round(s, 7), round(ox, 2),
+            round(oy, 2), round(dpr, 3))
+
+    def ground(q):
+        if bm is not None:
+            _stroke_map(q, bm, tr, w, h, zoom)
+        _paint_items(q, ov, tr, w, h, cache, zoom, items=ov.vec_static)
+    _layer(p, cache.layers, ((id(bm), ov.static_sig),) + view, w, h, dpr,
+           ground, moving)
+    warn = ov.vec_warn
+    if warn:
+        if sum(1 for _z, k, _o in warn if k == "poly") <= WARN_DIRECT_MAX:
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            for e in warn:
+                if e[1] == "poly" and not moving:
+                    _stamp_poly(p, e[2], tr, view, w, h, dpr, cache)
+                else:
+                    _paint_items(p, ov, tr, w, h, cache, zoom, items=[e])
+            p.restore()
+        else:
+            _layer(p, cache.warn_layers, (ov.warn_sig,) + view, w, h, dpr,
+                   lambda q: _paint_items(q, ov, tr, w, h, cache, zoom,
+                                          items=warn), moving)
+    return n
 
 
 def _town_style(ov, pop):
@@ -738,10 +903,13 @@ def _paint_towns(p, ov, tr, w, h, zoom, sprites, moving=False):
                y)
 
 
-def _paint_items(p, ov, tr, w, h, sprites, zoom=1.0, moving=False):
-    """The overlay's ground-tied pieces, through `tr` (frame px -> pane)."""
+def _paint_items(p, ov, tr, w, h, sprites, zoom=1.0, moving=False, start=0,
+                 stop=None, items=None):
+    """The overlay's ground-tied pieces, through `tr` (frame px -> pane):
+    items[start:stop] (the ones before `start` are in the ground layer), or
+    the run `items` given."""
     view = QRectF(-60.0, -60.0, w + 120.0, h + 120.0)
-    for _z, kind, obj in ov.items:
+    for _z, kind, obj in (ov.items[start:stop] if items is None else items):
         if kind == "towns":
             _paint_towns(p, ov, tr, w, h, zoom, sprites, moving)
             continue
@@ -944,24 +1112,202 @@ def _paint_bar(p, bar, w, h, sprites):
     _stamp(p, sprites, item, w / 2.0, top + (bh + rule) / 2.0)
 
 
+def key_rect(ov, w, h):
+    """Where the key sits on a w x h pane -- pinned to its corner at its own
+    size, whatever the zoom -- or None when the frame carries none."""
+    if ov is None or ov.key is None:
+        return None
+    img, key = ov.key
+    x0, y0, x1, y1 = key["box"]
+    kw, kh = img.width() * ov.k, img.height() * ov.k
+    y = h - (ov.H - y1) * ov.k - kh
+    if key.get("side") == "left":
+        x = x0 * ov.k
+    else:
+        x = w - (ov.W - x1) * ov.k - kw
+    return QRectF(x, y, kw, kh)
+
+
 def _paint_chrome(p, ov, w, h, sprites):
     """What stays put on the pane at every zoom: pinned text, the scale
     inside its edge, the bar across its foot."""
     for it in ov.pins:
         fx, fy = it.get("at") or (0.5, 0.5)
         _stamp(p, sprites, it, fx * w, fy * h)
-    if ov.key is not None:
-        img, key = ov.key
-        x0, y0, x1, y1 = key["box"]
-        kw, kh = img.width() * ov.k, img.height() * ov.k
-        y = h - (ov.H - y1) * ov.k - kh
-        if key.get("side") == "left":
-            x = x0 * ov.k
-        else:
-            x = w - (ov.W - x1) * ov.k - kw
-        p.drawImage(QRectF(x, y, kw, kh), img)
+    r = key_rect(ov, w, h)
+    if r is not None:
+        p.drawImage(r, ov.key[0])
     if ov.bar:
         _paint_bar(p, ov.bar, w, h, sprites)
+
+
+# --------------------------------------------------------------------------
+# The scale's hover marker: a white rule edged in black standing on the rung
+# of the value under the cursor, the number on a tag beside it (Evan,
+# 2026-09-28: "a bar that scrolls up and down the colorbar ... that shows you
+# the value of whatever the mouse cursor is on top of").
+#
+# NOT PART OF paint(). paint() is also Save's painter (compose / render_plan)
+# and a saved loop must not carry wherever the mouse happened to rest; the
+# pane calls paint_key_marker after it, on screen only.
+# --------------------------------------------------------------------------
+def key_scale(ov):
+    """The ladder inside the frame's key: {"body": (x0, y0, x1, y1) in KEY
+    IMAGE pixels, "bounds", "extend", "unit"}, or None (the HHC class key,
+    or nothing to go on). Worked out once per overlay.
+
+    A frame drawn since the scale rode in its overlay says exactly where the
+    colorbar's body is and what bins it spans (nexrad_overlay.Collector.key).
+    An older one is measured: the body is the key's one tall opaque column,
+    its extent the longest run of rows that column fills, and the bins come
+    off the product dir's table.json (the same numbers, written by every
+    render) -- or, from a table older than that, the index layer's own even
+    span, which is the scale itself for every product whose bins are even."""
+    memo = getattr(ov, "_scale_memo", False)
+    if memo is not False:
+        return memo
+    out = None
+    try:
+        out = _key_scale(ov)
+    except Exception:                                      # noqa: BLE001
+        out = None
+    ov._scale_memo = out
+    return out
+
+
+def _key_scale(ov):
+    if ov is None or ov.key is None:
+        return None
+    img, key = ov.key
+    sc = key.get("scale")
+    if sc and sc.get("body") and sc.get("bounds"):
+        bx0, by0 = key["box"][0], key["box"][1]
+        x0, y0, x1, y1 = sc["body"]
+        return {"body": (x0 - bx0, y0 - by0, x1 - bx0, y1 - by0),
+                "bounds": [float(b) for b in sc["bounds"]],
+                "extend": sc.get("extend") or "neither",
+                "unit": sc.get("unit") or ""}
+    import nexrad_tools
+    table = nexrad_tools.frame_table(ov.frame) if ov.frame else None
+    if table is None:
+        return None                     # the HHC legend, or no scale at all
+    body = _measure_body(img)
+    if body is None:
+        return None
+    bounds = table.get("bounds")
+    if not bounds:
+        lo, step = float(table["lo"]), float(table["step"])
+        bounds = [lo, lo + 253.0 * step]
+    return {"body": body, "bounds": [float(b) for b in bounds],
+            "extend": table.get("extend") or "both",
+            "unit": table.get("unit") or ""}
+
+
+def _measure_body(img):
+    """(x0, y0, x1, y1) of a colorbar's body in its key image, or None: the
+    columns at least 60% opaque down the image, and the longest run of rows
+    those columns fill (the pointed ends narrow, the ticks and title are
+    columns of their own)."""
+    import numpy as np
+    a = img.convertToFormat(QImage.Format.Format_RGBA8888)
+    w, h = a.width(), a.height()
+    if w < 4 or h < 16:
+        return None
+    ptr = a.constBits()
+    ptr.setsize(a.sizeInBytes())
+    px = np.frombuffer(ptr, np.uint8).reshape(h, a.bytesPerLine())[:, :4 * w]
+    opaque = px.reshape(h, w, 4)[..., 3] > 200
+    col = opaque.sum(axis=0)
+    if not col.max():
+        return None
+    tall = np.where(col >= 0.6 * col.max())[0]
+    c0, c1 = int(tall.min()), int(tall.max())
+    full = opaque[:, c0:c1 + 1].mean(axis=1) >= 0.97
+    best, start = (0, 0, 0), None
+    for i, on in enumerate(list(full) + [False]):
+        if on and start is None:
+            start = i
+        elif not on and start is not None:
+            if i - start > best[0]:
+                best = (i - start, start, i)
+            start = None
+    if best[0] < 16:
+        return None
+    return (float(c0), float(best[1]), float(c1 + 1), float(best[2]))
+
+
+def key_frac(scale, value):
+    """How far up the body `value` sits: 0 at its foot, 1 at its head,
+    outside [0, 1] past either end. Uniform in BIN, not in value -- a
+    colorbar drawn with boundaries gives every bin the same height."""
+    b = scale["bounds"]
+    if len(b) < 2:
+        return 0.0
+    n = len(b) - 1
+    if value < b[0]:
+        return -1.0
+    if value > b[-1]:
+        return 2.0
+    import bisect
+    i = min(n - 1, max(0, bisect.bisect_right(b, value) - 1))
+    width = b[i + 1] - b[i]
+    return (i + (0.0 if width <= 0 else (value - b[i]) / width)) / n
+
+
+def paint_key_marker(p, ov, w, h, value, text):
+    """The marker on the pane's key at `value`, its tag reading `text`.
+    Returns the rule's y on the pane, or None when there is no ladder."""
+    r = key_rect(ov, w, h)
+    sc = key_scale(ov) if r is not None else None
+    if sc is None:
+        return None
+    s = r.width() / max(1.0, float(ov.key[0].width()))
+    x0 = r.left() + sc["body"][0] * s
+    x1 = r.left() + sc["body"][2] * s
+    top = r.top() + sc["body"][1] * s
+    foot = r.top() + sc["body"][3] * s
+    f = key_frac(sc, value)
+    # past an end: into its point (a twentieth of the body long, the
+    # colorbar's own extendfrac), not off the end of the key
+    reach = 0.025 * (foot - top)
+    if f > 1.0:
+        y = top - (reach if sc["extend"] in ("both", "max") else 0.0)
+    elif f < 0.0:
+        y = foot + (reach if sc["extend"] in ("both", "min") else 0.0)
+    else:
+        y = foot - f * (foot - top)
+    y = float(round(y))
+    over = 4.0
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    for color, width in ((QColor(0, 0, 0), 6.0), (QColor(255, 255, 255), 2.0)):
+        pen = QPen(color)
+        pen.setWidthF(width)
+        pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(x0 - over, y), QPointF(x1 + over, y))
+    if text:
+        font = QFont("DejaVu Sans Mono")
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setBold(True)
+        font.setPointSizeF(8.5)
+        fm = QFontMetricsF(font)
+        tw, th = fm.horizontalAdvance(text) + 10.0, fm.height() + 4.0
+        # beside the ladder, on the side the pane has room: over the tick
+        # labels a right-hand key carries on its left
+        right = ov.key[1].get("side") == "left"
+        tx = x1 + over + 3.0 if right else x0 - over - 3.0 - tw
+        tx = min(max(tx, 2.0), w - tw - 2.0)
+        ty = min(max(y - th / 2.0, 2.0), h - th - 2.0)
+        tag = QRectF(tx, ty, tw, th)
+        p.setPen(QPen(QColor(255, 255, 255), 1.0))
+        p.setBrush(QColor(0, 0, 0, 235))
+        p.drawRoundedRect(tag, 3.0, 3.0)
+        p.setFont(font)
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(tag, int(Qt.AlignmentFlag.AlignCenter), text)
+    p.restore()
+    return y
 
 
 _SCREEN_SPRITES = SpriteCache()
@@ -1007,9 +1353,8 @@ def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    if ov.basemap is not None:
-        _paint_map(p, ov.basemap, tr, w, h, sprites, zoom, moving)
-    _paint_items(p, ov, tr, w, h, sprites, zoom, moving)
+    done = _paint_ground(p, ov, tr, w, h, sprites, zoom, moving)
+    _paint_items(p, ov, tr, w, h, sprites, zoom, moving, start=done)
     if places:
         import fb_placefile_paint
         fb_placefile_paint.paint(p, places, tr, w, h)
@@ -1030,6 +1375,14 @@ def paint(p, w, h, pix, ov, zoom=1.0, cx=0.5, cy=0.5, fill=True,
 # as a yellow circle (thick from strength rank 5, spiked when low-level,
 # dashed when elevated), a TVS as a red inverted triangle (hollow for an
 # ETVS) and hail as a green triangle, filled for probable SEVERE hail.
+#
+# On top of the radar's own: FrostByte's TVSs (nexrad_tvs, off Level II) as
+# the same red triangle rimmed white, each storm's TVS trail back through
+# the last hour's volumes, and the forecast TIMING ZONE -- the cone a
+# rotating cell's motion carries it through, cut every 15 minutes with the
+# clock time, the towns inside it named with theirs (Evan, 2026-09-29: "a
+# forecast timing zone and a TVS icon to track supercells"). Rims only, no
+# fill: nothing over the echoes shifts the colors they are read by.
 # --------------------------------------------------------------------------
 STORM_TRACK = "#e8eef2"
 STORM_FCST = "#7fd4ff"
@@ -1039,11 +1392,19 @@ STORM_HAIL = "#35d04a"
 STORM_PICK = "#ff4fd8"
 
 
-def storm_layer(body, frame, width_px, selected=None):
+TRAIL_MIN = 60.0          # how far back a storm's TVS trail reaches
+TRAIL_GAP_KM = 15.0       # one volume's TVS to the next along a trail
+SWATH_MIN = 60.0          # how far back the rotation and hail swaths reach
+
+
+def storm_layer(body, frame, width_px, selected=None, history=(),
+                swaths=False):
     """What paint_storms draws for one frame: the volume json `body`
     placed on `frame` (a panel frame `width_px` wide), or None when the
-    frame's window is unknown or there is no volume. Plain data -- Save
-    carries it to its worker thread."""
+    frame's window is unknown or there is no volume. `history` is the
+    volumes before this one, newest first -- each storm's TVS trail comes
+    from them, and with `swaths` the hour's rotation and hail swaths
+    (swath_points). Plain data -- Save carries it to its worker thread."""
     if not body or not width_px:
         return None
     import nexrad_storms
@@ -1052,7 +1413,202 @@ def storm_layer(body, frame, width_px, selected=None):
         return None
     return {"geo": geo, "cells": body.get("cells") or (),
             "mesos": body.get("mesos") or (), "tvs": body.get("tvs") or (),
-            "sel": selected}
+            "rot": body.get("rot") or (), "sel": selected,
+            "icao": body.get("icao"), "valid": body.get("valid"),
+            "zones": storm_zones(body, selected, history),
+            "trails": tvs_trails(body, history),
+            "swaths": swath_points(body, history) if swaths else None}
+
+
+def swath_points(body, history=(), reach_min=SWATH_MIN):
+    """{"shear": [[x, y, kt]], "hail": [[x, y, in]]} over this volume and
+    the ones before it within `reach_min` (nexrad_tvs.shear_points and
+    nexrad_storms.hail_points, kept on each volume): the rotation track
+    and the hail swath the loop has seen, oldest first so the newest
+    draws on top."""
+    try:
+        t0 = datetime.fromisoformat(body.get("valid"))
+    except (TypeError, ValueError):
+        return {"shear": [], "hail": []}
+    vols = []
+    for old in history or ():
+        try:
+            age = (t0 - datetime.fromisoformat(old.get("valid"))
+                   ).total_seconds() / 60.0
+        except (TypeError, ValueError):
+            continue
+        if 0 < age <= reach_min:
+            vols.append((age, old))
+    vols.sort(key=lambda av: -av[0])
+    shear, hail = [], []
+    for _age, b in vols + [(0.0, body)]:
+        shear.extend(b.get("shear") or ())
+        hail.extend(b.get("hail") or ())
+    return {"shear": shear, "hail": hail}
+
+
+# A frame's storm layer, drawn once per view and kept as a pixmap: a loop
+# replays the same 48 layers, and drawing one from its data (tracks, icons,
+# zones, ~50 haloed labels) was 10 ms a pane -- the loop's ceiling with
+# Storms on. Keyed by what the drawing depends on: the volume, the pick,
+# the frame's window, the view and the pane. Budgeted in bytes: past it the
+# oldest go, and a loop that does not fit just draws (the miss costs one
+# blit more than drawing straight to the pane).
+_SPRITES = {}
+_SPRITE_BYTES = [0]
+STORM_SPRITE_BUDGET = 128 << 20
+
+
+def _sprite_key(layer, pl, w, h, dpr):
+    return (layer.get("icao"), layer.get("valid"), layer.get("sel"),
+            layer.get("swaths") is not None, tuple(layer["geo"]),
+            tuple((d.get("storm_id"), d.get("dv_kt"))
+                  for d in layer.get("rot") or ()),
+            tuple((z.get("id"), z.get("kind"))
+                  for z in layer.get("zones") or ()),
+            round(pl[0], 5), round(pl[1], 2), round(pl[2], 2),
+            int(w), int(h), round(dpr, 3))
+
+
+def paint_storms_cached(p, layer, pl, w, h):
+    """paint_storms through the sprite cache: for the pane (Save draws each
+    frame once and uses paint_storms itself)."""
+    if not layer or pl is None or w <= 0 or h <= 0:
+        return
+    dpr = p.device().devicePixelRatioF() or 1.0
+    key = _sprite_key(layer, pl, w, h, dpr)
+    pm = _SPRITES.get(key)
+    if pm is None:
+        pm = QPixmap(max(1, int(math.ceil(w * dpr))),
+                     max(1, int(math.ceil(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        q = QPainter(pm)
+        paint_storms(q, layer, pl)
+        q.end()
+        size = pm.width() * pm.height() * 4
+        while _SPRITES and _SPRITE_BYTES[0] + size > STORM_SPRITE_BUDGET:
+            old = next(iter(_SPRITES))
+            gone = _SPRITES.pop(old)
+            _SPRITE_BYTES[0] -= gone.width() * gone.height() * 4
+        _SPRITES[key] = pm
+        _SPRITE_BYTES[0] += size
+    p.drawPixmap(0, 0, pm)
+
+
+def storm_sprites():
+    """(entries, bytes) held -- for tests and the diagnostics."""
+    return len(_SPRITES), _SPRITE_BYTES[0]
+
+
+_ZONES = {}
+
+
+def storm_zones(body, selected=None, history=()):
+    """The timing zones (nexrad_storms.timing_zone) of a volume's
+    corroborated cells -- a TVS, the radar's or FrostByte's, or a
+    mesocyclone / rotation carried since an earlier volume in `history`
+    (newest first; nexrad_storms.corroborated) -- and of the picked one,
+    each with its kind ("tvs", "meso", "pick"), what it starts from
+    ("origin": the cell's circulation, nexrad_storms.circulation, or
+    "cell") and the towns inside it (zone_towns). A one-volume
+    mesocyclone gets none: the pick's zone is blue, not yellow, until the
+    rotation holds. Kept per volume, pick and history: a loop asks every
+    frame."""
+    import nexrad_storms as ns
+    history = [b for b in (history or ()) if b]
+    key = (body.get("icao"), body.get("valid"), selected,
+           tuple((d.get("storm_id"), d.get("dv_kt"))
+                 for d in body.get("rot") or ()),
+           tuple((b.get("valid"),
+                  tuple(sorted(str(c.get("id")) for c in b.get("cells") or ()
+                               if ns.rotating(c))))
+                 for b in history[:3]))
+    got = _ZONES.get(key)
+    if got is not None:
+        return got
+    towns = None
+    try:
+        import nexrad_overlay
+        towns = nexrad_overlay.gazetteer()
+    except Exception:                                    # noqa: BLE001
+        pass
+    lat, lon, valid = body.get("lat"), body.get("lon"), body.get("valid")
+    out = []
+    for c in body.get("cells") or ():
+        pick = c.get("id") == selected
+        held = ns.corroborated(c, body, history)
+        if not (pick or held):
+            continue
+        circ = ns.circulation(c, body)
+        origin = circ[:2] if circ else None
+        z = ns.timing_zone(c, valid, origin=origin)
+        if z is None:
+            continue
+        kind = ("pick" if not held
+                else "tvs" if c.get("tvs") or ns.fb_tvs(c) else "meso")
+        z.update(id=c["id"], kind=kind, pick=pick,
+                 origin=circ[2] if circ else "cell",
+                 towns=ns.zone_towns(c, lat, lon, towns, valid=valid,
+                                     limit=8 if pick else 5,
+                                     origin=origin))
+        out.append(z)
+    if len(_ZONES) > 256:
+        _ZONES.clear()
+    _ZONES[key] = out
+    return out
+
+
+def _tvs_points(body):
+    """[(storm id, x, y, src)] every TVS in a volume -- FrostByte's ("fb"),
+    the MDA's flag ("mda"), NTV's ("ntv") -- and FrostByte's rotation
+    ("fbrot"), which keeps a supercell's trail going between its TVSs."""
+    out = [(d.get("storm_id") or "", d["x"], d["y"],
+            "fb" if d.get("kind", "tvs") == "tvs" else "fbrot")
+           for d in body.get("rot") or ()]
+    out += [(m.get("storm_id") or "", m["x"], m["y"], "mda")
+            for m in body.get("mesos") or () if m.get("tvs")]
+    out += [(t.get("storm_id") or "", t["x"], t["y"], "ntv")
+            for t in body.get("tvs") or ()]
+    return out
+
+
+def tvs_trails(body, history=()):
+    """{storm id: [(x, y), ...]} where each storm with a TVS now had one in
+    the volumes before (`history`, newest first) over the last TRAIL_MIN,
+    newest first: the same storm's TVS nearest the trail's last point,
+    within TRAIL_GAP_KM (a volume without one is stepped over)."""
+    now = {}
+    for sid, x, y, _src in _tvs_points(body):
+        if sid and sid not in now:
+            now[sid] = (x, y)
+    if not now or not history:
+        return {}
+    try:
+        t0 = datetime.fromisoformat(body.get("valid"))
+    except (TypeError, ValueError):
+        return {}
+    trails = {sid: [] for sid in now}
+    last = dict(now)
+    for old in history:
+        try:
+            age = (t0 - datetime.fromisoformat(old.get("valid"))
+                   ).total_seconds() / 60.0
+        except (TypeError, ValueError):
+            continue
+        if age <= 0 or age > TRAIL_MIN:
+            continue
+        pts = _tvs_points(old)
+        for sid in trails:
+            lx, ly = last[sid]
+            near = [(math.hypot(x - lx, y - ly), x, y)
+                    for s2, x, y, _src in pts if s2 == sid]
+            near = [n for n in near if n[0] <= TRAIL_GAP_KM]
+            if near:
+                _d, x, y = min(near)
+                trails[sid].append((x, y))
+                last[sid] = (x, y)
+    return {sid: t for sid, t in trails.items() if t}
 
 
 def _storm_xy(layer, pl, x, y):
@@ -1072,14 +1628,44 @@ def _tri(c, r, down=False):
     return path
 
 
+_GLYPHS = {}
+_GLYPH_PAD = 4.0
+
+
 def _halo_text(p, pt, text, color, size_pt=8.0, bold=True):
-    f = QFont()
-    f.setPixelSize(max(1, int(round(size_pt * PX_PER_PT))))
-    f.setBold(bold)
-    path = QPainterPath()
-    path.addText(pt, f, text)
-    p.strokePath(path, _pen(QColor(0, 0, 0, 220), 2.2))
-    p.fillPath(path, QBrush(QColor(color)))
+    """Text with a black halo, baseline starting at `pt`. Rendered once per
+    (text, color, size, device ratio) into a small image and blitted after
+    that: a 55-cell volume puts ~50 of these on every paint of every pane,
+    and stroking each as a path was a third of a loop step."""
+    if not text:
+        return
+    dpr = p.device().devicePixelRatioF() or 1.0
+    key = (text, str(color), float(size_pt), bool(bold), round(dpr, 3))
+    hit = _GLYPHS.get(key)
+    if hit is None:
+        f = QFont()
+        f.setPixelSize(max(1, int(round(size_pt * PX_PER_PT))))
+        f.setBold(bold)
+        fm = QFontMetricsF(f)
+        asc, w = fm.ascent(), fm.horizontalAdvance(text)
+        lw, lh = w + 2 * _GLYPH_PAD, asc + fm.descent() + 2 * _GLYPH_PAD
+        img = QImage(max(1, int(math.ceil(lw * dpr))),
+                     max(1, int(math.ceil(lh * dpr))),
+                     QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
+        q = QPainter(img)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        path = QPainterPath()
+        path.addText(QPointF(_GLYPH_PAD, _GLYPH_PAD + asc), f, text)
+        q.strokePath(path, _pen(QColor(0, 0, 0, 220), 2.2))
+        q.fillPath(path, QBrush(QColor(color)))
+        q.end()
+        if len(_GLYPHS) > 1024:
+            _GLYPHS.clear()
+        hit = _GLYPHS[key] = (img, asc)
+    img, asc = hit
+    p.drawImage(QPointF(pt.x() - _GLYPH_PAD, pt.y() - asc - _GLYPH_PAD), img)
 
 
 def _id_spot(c, here, size_pt=8.0):
@@ -1101,6 +1687,158 @@ def _id_spot(c, here, size_pt=8.0):
     return QPointF(cx - w / 2.0, cy + h / 2.0)
 
 
+TVS_ICON_R = 9.0
+
+
+def _tvs_icon(p, c, etvs=False, fb=False, r=TVS_ICON_R, tds=False):
+    """The TVS triangle, point down: filled red, hollow for an ETVS; the
+    radar's cased black, FrostByte's (nexrad_tvs) rimmed white. With
+    debris (`tds`, a tornado on the ground) a black ball sits in it."""
+    tri = _tri(c, r, down=True)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(QColor("#ffffff") if fb else QColor(0, 0, 0), 3.2))
+    p.drawPath(tri)
+    p.setPen(_pen(QColor(STORM_TVS), 1.6))
+    p.setBrush(Qt.BrushStyle.NoBrush if etvs else QBrush(QColor(STORM_TVS)))
+    p.drawPath(tri)
+    if tds:
+        p.setPen(_pen(QColor("#ffffff"), 0.8))
+        p.setBrush(QBrush(QColor(0, 0, 0)))
+        p.drawEllipse(QPointF(c.x(), c.y() - 0.1 * r), 0.36 * r, 0.36 * r)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+
+def _rot_icon(p, c, r=7.0):
+    """FrostByte's rotation tier: the MDA's yellow ring, rimmed white."""
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(QColor("#ffffff"), 3.4))
+    p.drawEllipse(c, r, r)
+    p.setPen(_pen(QColor(STORM_MESO), 1.8))
+    p.drawEllipse(c, r, r)
+
+
+# Orange, not the TVS red: a tornado warning's polygon is red, and a red
+# zone over it read as one more rim of the warning.
+STORM_ZONE_TVS = "#ff9a1f"
+ZONE_COLORS = {"tvs": STORM_ZONE_TVS, "meso": STORM_MESO, "pick": STORM_FCST}
+
+
+def _paint_zone(p, z, at):
+    """One timing zone: its rim, the slices with their times, its axis,
+    and the towns inside it with theirs. Cased black under every line so
+    it reads over any echo; no fill."""
+    color = QColor(ZONE_COLORS.get(z.get("kind"), STORM_FCST))
+    casing = QColor(0, 0, 0, 200)
+    rim = QPainterPath()
+    pts = [at(x, y) for x, y in z["outline"]]
+    rim.moveTo(pts[0])
+    for q in pts[1:]:
+        rim.lineTo(q)
+    rim.closeSubpath()
+    lw = 2.2 if z.get("pick") else 1.8
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(_pen(casing, lw + 1.8))
+    p.drawPath(rim)
+    p.setPen(_pen(color, lw))
+    p.drawPath(rim)
+    a, b = (at(x, y) for x, y in z["axis"])
+    p.setPen(_pen(color, 0.9, dash_pt=(2.0, 3.0)))
+    p.drawLine(a, b)
+    for t in z["ticks"]:
+        qa, qb = at(*t["a"]), at(*t["b"])
+        p.setPen(_pen(casing, 2.6, dash_pt=(4.0, 2.5)))
+        p.drawLine(qa, qb)
+        p.setPen(_pen(color, 1.0, dash_pt=(4.0, 2.5)))
+        p.drawLine(qa, qb)
+        when = _hhmmz(t.get("at")) or f"+{t['min']}m"
+        lq = at(*t["label"])
+        _halo_text(p, QPointF(lq.x() - 2, lq.y() + 4), when,
+                   color.name(), 8.0)
+    for e in z.get("towns") or ():
+        q = at(e["x"], e["y"])
+        p.setPen(_pen(QColor(0, 0, 0), 1.0))
+        p.setBrush(QBrush(QColor("#ffffff")))
+        p.drawEllipse(q, 2.6, 2.6)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        when = _hhmmz(e.get("at")) or f"{e['eta_min']:.0f}m"
+        _halo_text(p, QPointF(q.x() + 5, q.y() - 3),
+                   f"{e['name']} {when}", "#ffffff", 7.5)
+
+
+def _hhmmz(iso):
+    try:
+        return datetime.fromisoformat(iso).strftime("%H:%MZ")
+    except (TypeError, ValueError):
+        return ""
+
+
+# The swaths' colors, by strength: the rotation track (couplet kt) in
+# yellow, orange, red; the hail swath (MESH inches) in greens, darkest
+# largest. Squares a bin wide, translucent, under everything else.
+SHEAR_STEPS = ((80, "#ff2a2a"), (60, "#ff8a1f"), (40, "#ffd400"))
+HAIL_STEPS = ((2.0, "#00a040"), (1.0, "#35d04a"), (0.75, "#9dff9d"))
+
+
+def _paint_swaths(p, swaths, at, km_px):
+    """The hour's rotation track and hail swath, one drawPoints a color:
+    thousands of gates cost one call each."""
+    from PyQt6.QtCore import QPointF as _P
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    for pts, steps, w_km, alpha in ((swaths.get("hail") or (), HAIL_STEPS,
+                                     1.0, 120),
+                                    (swaths.get("shear") or (), SHEAR_STEPS,
+                                     0.5, 150)):
+        if not pts:
+            continue
+        w = max(2.5, w_km * km_px)
+        buckets = {c: [] for _s, c in steps}
+        for x, y, v in pts:
+            for s, c in steps:
+                if v >= s:
+                    buckets[c].append(at(x, y))
+                    break
+        for s, c in reversed(steps):
+            q = buckets[c]
+            if not q:
+                continue
+            col = QColor(c)
+            col.setAlpha(alpha)
+            pen = QPen(col, w)
+            pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+            p.setPen(pen)
+            p.drawPoints([_P(pt) for pt in q])
+    p.restore()
+
+
+def _paint_trail(p, layer, sid, trail, at):
+    """A storm's TVS trail: where its TVS (or FrostByte's rotation) was in
+    the last hour's volumes, red dots joined back from the one it has now."""
+    here = None
+    for s2, x, y, _src in _tvs_points({"rot": layer.get("rot"),
+                                       "mesos": layer.get("mesos"),
+                                       "tvs": layer.get("tvs")}):
+        if s2 == sid:
+            here = at(x, y)
+            break
+    pts = [at(x, y) for x, y in trail]
+    if here is not None:
+        pts = [here] + pts
+    if len(pts) >= 2:
+        path = QPainterPath(pts[0])
+        for q in pts[1:]:
+            path.lineTo(q)
+        p.setPen(_pen(QColor(0, 0, 0, 220), 3.6))
+        p.drawPath(path)
+        p.setPen(_pen(QColor(STORM_TVS), 1.8))
+        p.drawPath(path)
+    for q in pts[1 if here is not None else 0:]:
+        p.setPen(_pen(QColor(0, 0, 0), 1.0))
+        p.setBrush(QBrush(QColor(STORM_TVS)))
+        p.drawEllipse(q, 3.0, 3.0)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+
 def paint_storms(p, layer, pl):
     """Draw a storm_layer over a frame placed at `pl` (paint()'s return)."""
     if not layer or pl is None:
@@ -1111,6 +1849,12 @@ def paint_storms(p, layer, pl):
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setBrush(Qt.BrushStyle.NoBrush)
+    if layer.get("swaths"):
+        _paint_swaths(p, layer["swaths"], at, km_px)
+    for z in layer.get("zones") or ():
+        _paint_zone(p, z, at)
+    for sid, trail in (layer.get("trails") or {}).items():
+        _paint_trail(p, layer, sid, trail, at)
     for c in layer["cells"]:
         here = at(c["x"], c["y"])
         past = [at(x, y) for x, y in c.get("past") or ()]
@@ -1152,18 +1896,18 @@ def paint_storms(p, layer, pl):
                            QPointF(c.x() + (r + 5) * math.cos(a),
                                    c.y() + (r + 5) * math.sin(a)))
         if m.get("tvs"):
-            # The MDA's own TVS flag: a TVS goes with this circulation.
-            p.setPen(_pen(QColor(0, 0, 0), 0.8))
-            p.setBrush(QBrush(QColor(STORM_TVS)))
-            p.drawPath(_tri(QPointF(c.x(), c.y()), 7.0, down=True))
-            p.setBrush(Qt.BrushStyle.NoBrush)
+            # The MDA's own TVS flag: a TVS goes with this circulation --
+            # inside its ring, which stays in sight round it.
+            _tvs_icon(p, QPointF(c.x(), c.y()),
+                      r=max(5.0, min(TVS_ICON_R, r - 2.5)))
     for t in layer["tvs"]:
-        c = at(t["x"], t["y"])
-        p.setPen(_pen(QColor(STORM_TVS), 1.4))
-        p.setBrush(Qt.BrushStyle.NoBrush if t.get("etvs")
-                   else QBrush(QColor(STORM_TVS)))
-        p.drawPath(_tri(c, 7.0, down=True))
-        p.setBrush(Qt.BrushStyle.NoBrush)
+        _tvs_icon(p, at(t["x"], t["y"]), etvs=t.get("etvs"))
+    for d in layer.get("rot") or ():
+        if d.get("kind", "tvs") == "tvs" or d.get("tds"):
+            _tvs_icon(p, at(d["x"], d["y"]), etvs=d.get("etvs"), fb=True,
+                      tds=bool(d.get("tds")))
+        else:
+            _rot_icon(p, at(d["x"], d["y"]))
     for c in layer["cells"]:
         here = at(c["x"], c["y"])
         posh, poh = c.get("posh") or 0, c.get("poh") or 0
@@ -1192,8 +1936,15 @@ def storm_at(layer, pl, pos, slop=14.0):
     if not layer or pl is None:
         return None
     best, gap = None, slop
-    for c in layer["cells"]:
-        q = _storm_xy(layer, pl, c["x"], c["y"])
+    by_id = {c["id"]: c for c in layer["cells"]}
+    marks = [(c["x"], c["y"], c) for c in layer["cells"]]
+    # A TVS icon answers for its storm too: it can sit a few km off the
+    # cell's centroid, and it is what the reader points at.
+    marks += [(x, y, by_id[sid]) for sid, x, y, _src in _tvs_points(
+        {"rot": layer.get("rot"), "mesos": layer.get("mesos"),
+         "tvs": layer.get("tvs")}) if sid in by_id]
+    for x, y, c in marks:
+        q = _storm_xy(layer, pl, x, y)
         d = math.hypot(q.x() - pos.x(), q.y() - pos.y())
         if d <= gap:
             best, gap = c, d
@@ -1206,7 +1957,23 @@ def storm_tip(c):
     row = dict(zip(ns.TABLE_COLUMNS, (t for t, _k in ns.cell_row(c))))
     bits = [f"<b>Cell {html.escape(c['id'])}</b>"]
     if c.get("tvs"):
-        bits[0] += " · <span style='color:#ff5a5a'>TVS</span>"
+        bits[0] += " · <span style='color:#ff5a5a'>TVS</span> (radar)"
+    rot = c.get("rot")
+    if rot:
+        import nexrad_storms as ns
+        kind = ("TDS" if rot.get("tds")
+                else ("ETVS" if rot.get("etvs") else "TVS") if ns.fb_tvs(c)
+                else "rotation")
+        bits[0] += f" · <span style='color:#ff5a5a'>{kind}</span> (FrostByte)"
+        bits.append(f"FrostByte {kind}: ΔV {rot.get('dv_kt')} kt, "
+                    f"{rot.get('low_dv_kt')} kt at its base · "
+                    f"{rot.get('tilts')} tilts, "
+                    f"{rot.get('base_kft')}–{rot.get('top_kft')} kft ARL")
+        if rot.get("tds"):
+            bits.append("debris lofted in the couplet"
+                        + (f" (CC {rot['tds_cc']:.2f})"
+                           if rot.get("tds_cc") is not None else "")
+                        + ": a tornado on the ground")
     bits.append(f"max {row['dBZ max']} dBZ at {row['Hgt kft']} kft · "
                 f"top {row['Top kft']} kft")
     if row["Meso"] != "—":
@@ -1292,7 +2059,8 @@ def frame_image(frame, size, k=1.0, sprites=None):
                       bool(c.get("fill", True)), c.get("glm"),
                       c.get("places"),
                       storm_layer(c.get("storms"), c["path"], base.width(),
-                                  c.get("storm_sel"))))
+                                  c.get("storm_sel"),
+                                  history=c.get("storm_hist") or ())))
     if not cells:
         return None
     return compose(cells, size, k, sprites)

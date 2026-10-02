@@ -335,7 +335,8 @@ def test_lite_mode_still_titles_the_chart():
                               0.0, 1.0, stamp="RAP RUN 12Z")
         texts = [t.get_text() for t in fig.texts]
         assert any("500-hPa Vorticity" in t for t in texts)
-        assert any("RAP RUN 12Z" in t for t in texts)
+        # the minimal row says a run short: "RAP 12Z" (fb_banner.compact_stamp)
+        assert any(fb_banner.compact_stamp("RAP RUN 12Z") in t for t in texts)
         # ...and none of the print furniture came with it.
         assert not any("created by" in t for t in texts)
         assert len(fig.texts) <= 3, f"lite header drew extra furniture: {texts}"
@@ -736,7 +737,8 @@ def test_the_lite_header_carries_the_brand_on_its_own_row_when_asked():
             stamp="GFS RUN 00Z", brand="FROSTBYTE")
         fig.canvas.draw()
         brand = [t for t in fig.texts if t.get_text() == fb_banner.LITE_BRAND]
-        when = [t for t in fig.texts if "GFS RUN 00Z" in t.get_text()]
+        when = [t for t in fig.texts
+                if fb_banner.compact_stamp("GFS RUN 00Z") in t.get_text()]
         assert len(brand) == 1 and len(when) == 1
         brand, when = brand[0], when[0]
         assert brand.get_fontsize() == pytest.approx(when.get_fontsize()), "same size"

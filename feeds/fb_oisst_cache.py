@@ -60,14 +60,15 @@ def paths(variant, extent):
     return base + ".nc", base + ".json"
 
 
-def read(variant, extent):
-    """The cached slice as (DataArray, analysis_date), or None."""
+def read(variant, extent, max_age_s=TTL_S):
+    """The cached slice as (DataArray, analysis_date), or None. `max_age_s`
+    is longer only when the server has already failed (fb_oisst.STALE_OK_S)."""
     try:
         import xarray as xr
         nc, side = paths(variant, extent)
         if not (os.path.exists(nc) and os.path.exists(side)):
             return None
-        if time.time() - os.path.getmtime(nc) > TTL_S:
+        if time.time() - os.path.getmtime(nc) > max_age_s:
             return None
         with open(side, encoding="utf-8") as fh:
             when = json.load(fh).get("analysis_date")

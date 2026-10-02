@@ -54,6 +54,11 @@ logger = logging.getLogger(__name__)
 LANE_ENV = {"FB_LITE": "1"}   # every pre-built frame wears the in-app look
 SETTLE_S = 20              # pickers move in bursts; build what is still there
 BUILD_DEADLINE_S = 15 * 60
+# meso_wpac.EXIT_NOTHING: NOMADS answered, and no run of this model is posted
+# for this storm (HAFS-B never ran on invest EP91). Not a failure: the rota
+# still waits out its cooldown before asking again, but says so at INFO and
+# the page says it plainly. Pinned against the script by test_tropmodels_host.
+NO_RUN_EXIT = 10
 
 
 class TropicalModelBrowser(ModelBrowser):
@@ -75,6 +80,7 @@ class TropicalModelBrowser(ModelBrowser):
         self._job = None
         self._buf = ""
         self._fails = {}
+        self._no_run = set()       # keys whose last ask found no run posted
         self._pledged = set()            # keys a ↻ Build press promised whole
         self._seen = (None, 0.0)
         self.stage.setText("Pick a storm, a model and a product.")
@@ -250,6 +256,11 @@ class TropicalModelBrowser(ModelBrowser):
         cool = self._fails.get((spec or {}).get("key"))
         if cool and cool[1] > time.time():
             mins = int((cool[1] - time.time()) // 60) + 1
+            if spec["key"] in self._no_run:
+                return "cooldown", (f"NOMADS has no {spec.get('model_label') or 'run'} "
+                                    f"run for {spec.get('storm') or 'this storm'} "
+                                    f"— the model is not run on every system. The "
+                                    f"rota asks again in {mins} min. ↻ Build tries now.")
             return "cooldown", (f"The last attempt made nothing (NOMADS may not "
                                 f"carry this storm for this model); the rota "
                                 f"asks again in {mins} min. ↻ Build tries now.")
@@ -660,9 +671,17 @@ class TropicalModelBrowser(ModelBrowser):
                                       [h for h in job["hours"] if h not in job["got"]])
             if job["got"]:
                 self._fails.pop(job["key"], None)
+                self._no_run.discard(job["key"])
                 logger.info("tropical models rota: %s — %d hour(s) landed",
                             job["label"], len(job["got"]))
+            elif code == NO_RUN_EXIT and not job["run_said"]:
+                self._pledged.discard(job["key"])
+                self._no_run.add(job["key"])
+                wait = fb_tm_rota.cooldown(self._fails, job["key"])
+                logger.info("tropical models rota: %s — no run posted on NOMADS; "
+                            "asking again in %d min", job["label"], wait // 60)
             elif code != 0 or not job["run_said"]:
+                self._no_run.discard(job["key"])
                 self._pledged.discard(job["key"])    # a press ends at a failure
                 wait = fb_tm_rota.cooldown(self._fails, job["key"])
                 logger.warning("tropical models rota: %s made nothing (exit %s%s) — "

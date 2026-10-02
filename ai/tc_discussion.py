@@ -714,7 +714,9 @@ def official_forecast(adeck_rows, cycle):
             continue
         seen.add(r['tau'])
         out.append({'tau_h': r['tau'], 'lat': r['lat'], 'lon': r['lon'],
-                    'vmax_kt': r['vmax'], 'category': category(r['vmax'])})
+                    'vmax_kt': r['vmax'], 'category': category(r['vmax']),
+                    # the office's storm type at this tau (TS, HU, PT, EX, LO...)
+                    'type': (r.get('type') or '').strip().upper()})
     return out
 
 
@@ -2446,17 +2448,25 @@ def parse_jtwc_forecast(warning_text, basin='WP'):
         vmax = _num(mw.group(1)) if mw else None
         out.append({'tau_h': 0, 'lat': lat, 'lon': lon, 'vmax_kt': vmax,
                     'category': category(vmax, basin)})
-    for m in re.finditer(
+    blocks = list(re.finditer(
             r"(\d+)\s*HRS?, VALID AT:\s*\r?\n\s*(\d{6})Z\s*---\s*"
             r"(\d+\.?\d*)([NS])\s+(\d+\.?\d*)([EW])\s*\r?\n\s*"
-            r"MAX SUSTAINED WINDS\s*-\s*(\d+)\s*KT", t):
+            r"MAX SUSTAINED WINDS\s*-\s*(\d+)\s*KT", t))
+    for bi, m in enumerate(blocks):
         tau = _num(m.group(1))
         if tau is None or tau > max(TAUS):
             continue
         lat, lon = _ll(*m.group(3, 4, 5, 6))
         vmax = _num(m.group(7))
+        # JTWC's status line for this tau sits under its wind line, before the next
+        # block: 'EXTRATROPICAL' (done) or 'DISSIPATED AS A SIGNIFICANT...'. BECOMING
+        # EXTRATROPICAL is still tropical -- same rule as tropical_core.jtwc_block_type.
+        rest = t[m.end():(blocks[bi + 1].start() if bi + 1 < len(blocks) else len(t))]
+        ms = re.search(r"^\s*(EXTRATROPICAL|DISSIPATED\s+AS\s+A\s+SIGNIFICANT)\b",
+                       rest, re.M)
+        ty = ('EX' if ms.group(1).startswith('EXTRA') else 'DS') if ms else ''
         out.append({'tau_h': tau, 'lat': lat, 'lon': lon, 'vmax_kt': vmax,
-                    'category': category(vmax, basin)})
+                    'category': category(vmax, basin), 'type': ty})
     return base, out
 
 

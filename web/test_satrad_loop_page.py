@@ -1466,3 +1466,48 @@ def test_a_spin_stands_the_clock_down_and_the_settle_starts_it_again(satpage):
         "the drag moved the playhead: %r" % got["down"]
     assert got["up"]["playing"] is True, \
         "the clock never came back after the spin: %r" % got["up"]
+
+
+def test_a_bundle_that_names_its_buckets_drops_the_frames_outside_them(
+        satpage):
+    """ONE CLOCK PER LOOP. The builder steps on the clock of the birds in
+    view -- thirty minutes once Meteosat-9's share is on screen -- and
+    steps past a bucket a painting bird has no scan of its own in, and it
+    says which buckets the loop is (`sat.loop.buckets`). The page used to
+    keep every frame it held that the new bundle did not replace, so a
+    view turned from America to the Indian Ocean played a thirty-minute
+    loop with ten-minute frames still threaded through it. A bundle that
+    names no list merges exactly as before."""
+    ten = _gate_bundle(frames=(("202609061130", 73), ("202609061140", 74),
+                               ("202609061150", 75)))
+    thirty = _gate_bundle(frames=(("202609061100", 70),
+                                  ("202609061130", 73)))
+    thirty["sat"]["loop"] = {"buckets": ["202609061100", "202609061130"],
+                             "clock": 30}
+    unnamed = _gate_bundle(frames=(("202609061100", 70),
+                                   ("202609061130", 73)))
+    script = """
+      r.window.FB_LAYER('sat', true);
+      r.window.FB_LAYER('loop', true);
+      r.window.FB_LOOP_EXPECT(4, SIG);
+      r.window.FB_OVERLAY(%s);
+      const before = r.window.FB_LOOP_STATE().have;
+      r.window.FB_OVERLAY(%s);
+      r.window.FB_LOOP_EXPECT(r.window.FB_LOOP_STATE().have, SIG);
+      build();
+      const seen = {};
+      for (var k = 0; k < 8; k++) seen[step()] = 1;
+      console.log(JSON.stringify({before: before,
+                                  after: r.window.FB_LOOP_STATE().have,
+                                  seen: Object.keys(seen).map(Number)
+                                        .sort(function (a, b) {
+                                          return a - b; })}));
+    """
+    got = _run(satpage, script % (json.dumps(ten), json.dumps(thirty)))
+    assert got["before"] == 4
+    assert got["seen"] == [70, 73, 85], \
+        "a frame outside the named loop kept playing: %r" % got
+    assert got["after"] == 3
+    old = _run(satpage, script % (json.dumps(ten), json.dumps(unnamed)))
+    assert 74 in old["seen"] and 75 in old["seen"], \
+        "a bundle naming no buckets stopped merging: %r" % old

@@ -73,6 +73,10 @@ import fb_softfail            # records a layer this file draws but loses
 # fetch_ocean_currents is the shared one: every basin writes and reads the same
 # cache/rtofs_today.nc, so one writer has to be the careful one for all of them.
 from tropical_core import cone_office_credit, fetch_ocean_currents, invest_label, invest_parts
+# The hollow post-tropical markers: one rule for all three basins' cone charts.
+from tropical_core import (forecast_marker_style, jtwc_block_type, plot_stamp,
+                           post_tropical_fhrs, subtropical_fhrs,
+                           POST_TROPICAL_FACE, POST_TROPICAL_INK)
 
 # --- SSL Patch for DoD Servers & Tropycal ---
 def create_unverified_context():
@@ -605,6 +609,10 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
         return
     spanx, spany = (x1 - x0) or 1.0, (y1 - y0) or 1.0
     thin = [pe.withStroke(linewidth=1.6, foreground='black'), pe.Normal()]
+    # City names wear the house city style (weather_maps.CITY_STYLE: ice
+    # #AEE6FF, normal weight, 1.8 px black, 2026-10-01); islands and regions
+    # stay cyan and thin.
+    cased = [pe.withStroke(linewidth=1.8, foreground='black'), pe.Normal()]
     placed = []
     # --- collision fences from the data text already on the map ---------------------------
     # fence=False lets a very busy chart (e.g. the meso storm-core view, where isobar
@@ -714,12 +722,12 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
             # marker off with it, instead of leaving a naked dot on the map.
             if not _keep(ax.text(lo + 0.006 * spanx, la + 0.004 * spany, name,
                     transform=ccrs.PlateCarree(),
-                    color=GLASS_ACCENT,
+                    color=('#AEE6FF' if _city else GLASS_ACCENT),
                     fontsize=(9.0 if _city else 8.2),
-                    fontweight='bold',
+                    fontweight=('normal' if _city else 'bold'),
                     style=('normal' if _city else 'italic'),
                     ha='left', va='bottom', zorder=zorder,
-                    path_effects=thin, clip_on=True)):
+                    path_effects=(cased if _city else thin), clip_on=True)):
                 continue
             ax.scatter([lo], [la], s=(11 if _city else 8),
                        facecolors=('#FFD966' if _city else GLASS_ACCENT),
@@ -819,191 +827,10 @@ def label_track_intervals(ax, fhrs, lons, lats, label_fn, color_fn,
                         zorder=6.3, clip_on=True, path_effects=stroke)
 
 
-def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
-    """Place value callouts so none overlaps another label already on the axes, each tethered
-    to its data point by a thin leader. For every request we try, in order: the preferred
-    vertical side at growing lengths, the opposite vertical side, then diagonals both ways --
-    keeping the first placement whose text box clears every box already down. Requests are
-    processed in order, so earlier ones get first pick of the free space. Leaders start vertical
-    and only go diagonal when a point is genuinely boxed in, which is what keeps them legible.
-
-    request keys: xy=(lon,lat), text, color, fontsize; optional sign(+1 up/-1 down preferred),
-                  base(starting leader length in pts), leader(bool), zorder."""
-    if not requests:
-        return
-    from matplotlib.transforms import Bbox
-    def _pad(bb, px=pad_px):
-        return Bbox.from_extents(bb.x0 - px, bb.y0 - px, bb.x1 + px, bb.y1 + px)
-    try:
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-    except Exception as e:
-        renderer = None
-        print(f"[DEBUG] declutter: renderer unavailable ({e}); placing at preferred offsets.")
-    occupied = []
-    if renderer is not None:
-        for t in ax.texts:
-            try:
-                bb = t.get_window_extent(renderer)
-                # A framed label (the consensus note) fences off its FRAME, not just its
-                # glyphs: Text.get_window_extent stops at the text, so a callout was free
-                # to tuck under the note's rim and padding.
-                _fp = t.get_bbox_patch()
-                if _fp is not None:
-                    try:
-                        bb = Bbox.union([bb, _fp.get_window_extent(renderer)])
-                    except Exception:
-                        pass
-                if bb.width > 1 and bb.height > 1:
-                    occupied.append(_pad(bb))
-            except Exception:
-                pass
-    tr = ccrs.PlateCarree()._as_mpl_transform(ax)
-
-    # KEEP EVERY LABEL ON THE MAP.
-    #
-    # The candidate ladder below reaches 250 pt -- three and a half inches -- and a
-    # placement past the frame was never rejected: the axes CLIPS the text, but
-    # get_window_extent still reports the full, unclipped box. So the placer booked
-    # space the reader never sees, the visible half of the label was free to sit on
-    # top of the next callout, and the ones that ran off the top edge were sliced in
-    # two. Bounding the search to the frame's inside is what makes the overlap test
-    # mean what it says.
-    try:
-        _ax_bb = ax.get_window_extent(renderer) if renderer is not None else None
-    except Exception:
-        _ax_bb = None
-    if _ax_bb is not None:
-        _in = 3.0                       # hold the label off the frame's own rim
-        _ax_bb = Bbox.from_extents(_ax_bb.x0 + _in, _ax_bb.y0 + _in,
-                                   _ax_bb.x1 - _in, _ax_bb.y1 - _in)
-
-    def _inside(bb):
-        return _ax_bb is None or (bb.x0 >= _ax_bb.x0 and bb.x1 <= _ax_bb.x1
-                                  and bb.y0 >= _ax_bb.y0 and bb.y1 <= _ax_bb.y1)
-
-    def _overlap_area(bb):
-        """Total area `bb` shares with what is already down -- the tie-break when no
-        placement is completely clear, so the least-bad one wins instead of the
-        first one tried."""
-        _tot = 0.0
-        for o in occupied:
-            _w = min(bb.x1, o.x1) - max(bb.x0, o.x0)
-            _h = min(bb.y1, o.y1) - max(bb.y0, o.y0)
-            if _w > 0 and _h > 0:
-                _tot += _w * _h
-        return _tot
-
-    def _lengths(base):
-        """Leader lengths to try, nearest-the-preferred first: the requested length,
-        then alternately longer and SHORTER.
-
-        The old ladder only ever grew -- `range(b, b + 250)`. `base` reaches 150 pt so
-        the long-range points fan out, and on a map barely twice that tall EVERY
-        candidate for a mid-track point was a throw clean past the frame. It had
-        nowhere legal to go, so it went off the top edge and the axes sliced it in
-        half. Being allowed to pull IN is what gives it somewhere to land."""
-        b = int(base)
-        out = [b]
-        for d in range(20, 252, 20):
-            out.append(b + d)
-            if b - d >= 12:                 # never let the label sit on its own marker
-                out.append(b - d)
-        return out
-
-    def _cands(sign, base):
-        c = []
-        # vertical, preferred side then the other
-        for L in _lengths(base):
-            c.append((0, sign * L, 'center'))
-            c.append((0, -sign * L, 'center'))
-        # diagonals at widening horizontal offsets
-        for dx in (28, -28, 52, -52, 84, -84, 120, -120):
-            ha = 'left' if dx > 0 else 'right'
-            for L in _lengths(base):
-                c.append((dx, sign * L, ha))
-                c.append((dx, -sign * L, ha))
-        return c
-
-    for r in requests:
-        lon, lat = r['xy']
-        sign = 1 if r.get('sign', 1) >= 0 else -1
-        base = float(r.get('base', 30))
-        leader = r.get('leader', True)
-        zo = r.get('zorder', 6.3)
-        # Text ONLY (no arrow): an annotation's window extent otherwise swallows the whole leader
-        # line, inflating every box and causing false overlaps. We add the leader separately once
-        # the text has found a clear spot.
-        ann = ax.annotate(
-            r['text'], xy=(lon, lat), xycoords=tr,
-            xytext=(0, sign * base), textcoords='offset points',
-            fontsize=r['fontsize'], color=r['color'], fontweight='bold',
-            ha='center', va=('bottom' if sign > 0 else 'top'), multialignment='center',
-            zorder=zo, clip_on=True, path_effects=text_pe, annotation_clip=True)
-        final = (0, sign * base)
-        if renderer is not None:
-            placed = False
-            best = None      # (overlap_area, (dx, dy, ha), bb) -- least-bad on-map spot
-            for (dx, dy, ha) in _cands(sign, base):
-                ann.set_position((dx, dy))
-                ann.set_ha(ha)
-                ann.set_va('bottom' if dy > 0 else 'top')
-                try:
-                    bb = _pad(ann.get_window_extent(renderer))
-                except Exception:
-                    placed = True
-                    final = (dx, dy)
-                    break
-                if not _inside(bb):
-                    continue          # off the map: it would only be clipped
-                _ov = _overlap_area(bb)
-                if _ov <= 0.0:
-                    occupied.append(bb)
-                    placed = True
-                    final = (dx, dy)
-                    break
-                if best is None or _ov < best[0]:
-                    best = (_ov, (dx, dy, ha), bb)
-            if not placed:
-                # Nothing was completely clear. Take the least-overlapping spot that is
-                # still ON the map. The old fallback shoved the label a flat 250 pt to the
-                # preferred side, which on a crowded map put it through the frame -- a
-                # collision AND a truncation, which is what the top-edge callouts were.
-                if best is not None:
-                    _ov, (dx, dy, ha), bb = best
-                    final = (dx, dy)
-                    ann.set_position(final)
-                    ann.set_ha(ha)
-                    ann.set_va('bottom' if dy > 0 else 'top')
-                    occupied.append(bb)
-                else:
-                    final = (0, sign * base)      # label taller than the frame: leave it home
-                    ann.set_position(final)
-                    ann.set_ha('center')
-                    ann.set_va('bottom' if final[1] > 0 else 'top')
-                    try:
-                        occupied.append(_pad(ann.get_window_extent(renderer)))
-                    except Exception:
-                        pass
-        # draw the leader from the data point to wherever the label ended up
-        if leader:
-            if r.get('leader_dashed_blue'):
-                # Cone-callout style: dashed blue leader wrapped in a thin black outline.
-                # Made deliberately BOLD (1.9-px blue in a 3.2-px black stroke) -- at map
-                # scale a 1.1-px line was swamped by its own outline and read as a faint
-                # gray hair, which is why the dashes weren't visible.
-                _lkw = dict(arrowstyle='-', color='#33B5FF', lw=1.9, alpha=1.0,
-                            linestyle=(0, (5, 3)), shrinkA=1.0, shrinkB=3.0,
-                            path_effects=[pe.withStroke(linewidth=3.2, foreground='black'),
-                                          pe.Normal()])
-            else:
-                _lkw = dict(arrowstyle='-', color=r['color'], lw=0.9,
-                            alpha=0.75, shrinkA=1.0, shrinkB=3.0)
-            ax.annotate('', xy=(lon, lat), xycoords=tr,
-                        xytext=final, textcoords='offset points',
-                        arrowprops=_lkw,
-                        zorder=zo - 0.05, annotation_clip=True)
-
+# The collision-aware callout placer (text, markers, leaders, land) is shared with the
+# other two basins: this file carried a byte-identical copy, which is how the
+# basins' cone callouts would have drifted apart again.
+from tropical_core import declutter_leader_labels, register_label_fence  # noqa: E402
 
 
 def _icon_looks_valid(arr):
@@ -1913,6 +1740,7 @@ def parse_jtwc_warning_text(text):
     quad_re    = re.compile(r'(\d{1,3})\s*NM\s+(NORTHEAST|SOUTHEAST|SOUTHWEST|NORTHWEST)', re.I)
     _QI = {'NORTHEAST': 0, 'SOUTHEAST': 1, 'SOUTHWEST': 2, 'NORTHWEST': 3}   # ATCF quad order
     pts, radii, cur, cur_thr, init_dtg = {}, {}, None, None, None
+    types = {}     # tau -> ATCF type for the blocks JTWC calls EXTRATROPICAL / DISSIPATED
     for line in text.splitlines():
         if warn_re.search(line):
             cur, cur_thr = 0, None
@@ -1929,6 +1757,10 @@ def parse_jtwc_warning_text(text):
                 init_dtg = ml.group(1)                 # hour-0 analysis DTG = synoptic init
             pts.setdefault(cur, [None, None, None, None])
             pts[cur][0], pts[cur][1] = la, lo
+            continue
+        _ty = jtwc_block_type(line)
+        if _ty and cur is not None:
+            types[cur] = _ty
             continue
         mw = wind_re.search(line)
         if mw and cur is not None:
@@ -1974,6 +1806,7 @@ def parse_jtwc_warning_text(text):
     return {'lat': lat, 'lon': lon, 'fhr': fhr, 'vmax': vmax, 'gust': gust,
             'mslp': np.full(len(fhr), np.nan), 'init': _init, 'disseminated': _diss,
             'radii': radii_out, 'wave_ft': (int(_wv.group(1)) if _wv else None),
+            'types': types, 'post_trop': post_tropical_fhrs(types),
             'warn_nr': (int(_wn.group(1)) if (_wn := re.search(r'WARNING\s+NR\s+(\d+)', text, re.I)) else None)}
 
 
@@ -3238,7 +3071,10 @@ async def fetch_jtwc_atcf(storm_id, session, aids=True):
             official_forecast = {
                 'lat': ofcl['lat'].values, 'lon': ofcl['lon'].values, 
                 'fhr': ofcl['fhr'].values, 'vmax': ofcl['vmax'].values, 
-                'mslp': ofcl['mslp'].values, 'init': init_dt
+                'mslp': ofcl['mslp'].values, 'init': init_dt,
+                # the office's own storm type per tau (TY, EX, LO...) -> the hollow markers
+                'post_trop': post_tropical_fhrs(dict(zip(ofcl['fhr'], ofcl['type']))),
+                'subtrop': subtropical_fhrs(dict(zip(ofcl['fhr'], ofcl['type'])))
             }
             print(f"[DEBUG] Successfully extracted Official JTWC Forecast Cone from A-Deck.")
         else:
@@ -3604,6 +3440,14 @@ def build_consensus_forecast(member_tracks, lat, lon, initial_vmax, initial_mslp
     # global-ensemble members still track the system, which produced a sparse, unmarked
     # cone lobe. Every retained hour here is also a key in the cone-radii marker table.
     std_hours = np.array([0, 12, 24, 36, 48, 60, 72, 96, 120], dtype=float)
+    # Every member is re-clocked to the fix time and shifted onto the fix (align_member_to_fix),
+    # so tau 0 IS the fix and a 00Z run averages with a 06Z one at the same VALID time. The
+    # anchor is the caller's init, else the freshest member cycle -- the one the interpolated
+    # aids were relocated to the fix at.
+    from tropical_core import align_member_to_fix, _atcf_cycle_dt, synoptic_floor
+    _inits = [d for d in (_atcf_cycle_dt(t.get('init')) for t in member_tracks.values())
+              if d is not None]
+    anchor_dt = _atcf_cycle_dt(init_dt) or (max(_inits) if _inits else None)
 
     def _interp_masked(hours, fh_full, y_full):
         mm = np.isfinite(fh_full) & np.isfinite(y_full)
@@ -3651,6 +3495,10 @@ def build_consensus_forecast(member_tracks, lat, lon, initial_vmax, initial_mslp
         # physical TC bounds to NaN so only genuine estimates enter the mean.
         vm = np.where((vm > 0.0) & (vm < 250.0), vm, np.nan)
         mp = np.where((mp >= 870.0) & (mp <= 1030.0), mp, np.nan)
+        _al = align_member_to_fix(fh, la, lo, tr.get('init'), anchor_dt, lat, lon)
+        if _al is None:
+            continue
+        fh, la, lo = _al
         if int((np.isfinite(fh) & np.isfinite(la) & np.isfinite(lo)).sum()) < 2:
             continue
         lat_stack.append(_interp_masked(std_hours, fh, la))
@@ -3709,13 +3557,11 @@ def build_consensus_forecast(member_tracks, lat, lon, initial_vmax, initial_mslp
     _wind_mslp = pmin_from_vmax_ah(mean_vmax)
     mean_mslp = np.where(np.isfinite(mean_mslp), mean_mslp, _wind_mslp)
     mean_mslp = np.where(np.isfinite(mean_mslp), mean_mslp, fallback_mslp)
-    # Time-stamp the consensus at a real synoptic hour (00Z/12Z), NOT wall-clock "now", so
-    # the forecast points land on 00Z/12Z like JTWC's 12-hourly track (e.g. 01/12Z, 02/00Z,
-    # ...). The global-ensemble members that feed the consensus are themselves initialized at
-    # these synoptic cycles, so this is also the physically correct valid time.
-    if init_dt is None:
-        _now = datetime.now(timezone.utc)
-        init_dt = _now.replace(hour=(12 if _now.hour >= 12 else 0), minute=0, second=0, microsecond=0)
+    # Stamp the consensus with the anchor its fhr now count from (the fix time), so tau 0 reads
+    # as the fix's own hour and the points land 12-hourly after it, as on an advisory issued
+    # from that synoptic time. (It used to snap wall-clock to 00Z/12Z, which labeled the 06Z
+    # fix '26/00Z'.) Wall-clock only when no member carries an init.
+    init_dt = anchor_dt or synoptic_floor(datetime.now(timezone.utc))
     return {'lat': mean_lat, 'lon': mean_lon, 'fhr': fhr, 'vmax': mean_vmax,
             'mslp': mean_mslp, 'init': init_dt}
 
@@ -3727,7 +3573,7 @@ def build_consensus_forecast(member_tracks, lat, lon, initial_vmax, initial_mslp
 RADII_DONOR_TECH_IDS = ('HFSA', 'HFAI', 'HFSB', 'HFBI', 'HWRF', 'HWFI',
                         'HMON', 'HMNI', 'CTCX', 'CTCI', 'COTC', 'COTI')
 
-def build_consensus_radii(df_a, std_hours):
+def build_consensus_radii(df_a, std_hours, anchor_dt=None):
     """Multi-model quadrant wind-radii consensus (nm; NE, SE, SW, NW) at the cone's std taus.
 
     Averages the real rad1..rad4 the vortex-resolving hurricane models publish in the a-deck
@@ -3740,6 +3586,11 @@ def build_consensus_radii(df_a, std_hours):
 
     Only each donor's freshest cycle is used, and a quadrant a model reports as 0 (no wind that
     far in that direction) is treated as missing rather than averaged in as a hard zero."""
+    # With anchor_dt (the consensus cone's init = the fix time) each row's tau is re-counted
+    # from it, so a donor from an older cycle lands on the same VALID time as the cone
+    # point it is drawn at (see align_member_to_fix).
+    from tropical_core import _atcf_cycle_dt
+    _anchor = _atcf_cycle_dt(anchor_dt)
     need = ('model', 'fhr', 'rad', 'rad1', 'rad2', 'rad3', 'rad4', 'date')
     if df_a is None or len(df_a) == 0 or any(c not in getattr(df_a, 'columns', []) for c in need):
         return {}
@@ -3756,6 +3607,10 @@ def build_consensus_radii(df_a, std_hours):
         thr, tau = r['rad'], r['fhr']
         if thr not in (34.0, 50.0, 64.0) or not np.isfinite(tau):
             continue
+        if _anchor is not None:
+            _cyc = _atcf_cycle_dt(r['date'])
+            if _cyc is not None:
+                tau = float(tau) + (_cyc - _anchor).total_seconds() / 3600.0
         tau = int(round(float(tau)))
         if tau not in std:
             continue
@@ -4492,6 +4347,10 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         gl.xlocator = graticule_lon_locator(_elon0, _elon1)
     gl.xlabel_style = {'size': 10, 'color': 'white', 'path_effects': text_outline}
     gl.ylabel_style = {'size': 10, 'color': 'white', 'path_effects': text_outline}
+    # Whole-degree parallels: the default locator picks 2.5 deg on a mid-size window, and
+    # '27.5°N' is wide enough to run off the page's left edge.
+    import matplotlib.ticker as _mticker
+    gl.ylocator = _mticker.MaxNLocator(nbins=7, steps=[1, 2, 5, 10], integer=True)
 
     # Initial-point radii: JTWC's warning gives the current wind field (tau 0), so radii_34[0]/
     # radii_64[0] are normally already JTWC's real values. Only synthesize if JTWC gave none AND
@@ -4537,6 +4396,19 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     # may be called -- and what colour the line is drawn in.
     _invest = invest_label(storm_id, storm_name)
 
+    _drew_post_trop = False   # any hollow (post-tropical) point -> its legend key
+    # The advisory itself names the system post-tropical ("POST-TROPICAL CYCLONE ...",
+    # "REMNANTS OF ...") -> the current fix goes hollow too.
+    _fix_post_trop = str((official_forecast or {}).get('cls') or '').upper() in (
+        'POST-TROPICAL CYCLONE', 'REMNANTS OF')
+    # JTWC has no such header; its warning says EXTRATROPICAL under the warning position.
+    _fix_post_trop = _fix_post_trop or 0 in set((official_forecast or {}).get('post_trop') or ())
+    _drew_post_trop = _fix_post_trop
+    # ...and a SUBTROPICAL advisory (or a subtropical hour 0) makes it half-filled.
+    _fix_subtrop = (not _fix_post_trop) and (
+        str((official_forecast or {}).get('cls') or '').upper().startswith('SUBTROPICAL')
+        or 0 in set((official_forecast or {}).get('subtrop') or ()))
+    _drew_subtrop = _fix_subtrop
     if show_cone_and_forecast:
         cone_is_consensus = False
         # A track sitting in the OFFICIAL slot for a system no office advises
@@ -4826,7 +4698,10 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     if _bx.size >= 8:
                         for _j in range(len(cone_fhrs)):
                             _cl = max(0.2, np.cos(np.deg2rad(cone_lats[_j])))
-                            _dnm = 60.0 * np.hypot((_bx - cone_lons[_j]) * _cl, _by - cone_lats[_j])
+                            # the short way round: a cone written 0-360 past the dateline
+                            # (CPHC) otherwise sits 360 deg from a -180..180 centerline
+                            _dx = (_bx - cone_lons[_j] + 180.0) % 360.0 - 180.0
+                            _dnm = 60.0 * np.hypot(_dx * _cl, _by - cone_lats[_j])
                             _cone_err_by_j[_j] = float(np.min(_dnm))
                         print(f"[DEBUG] Danger swath calibrated to KMZ cone: local radius "
                               f"{min(_cone_err_by_j.values()):.0f}-{max(_cone_err_by_j.values()):.0f} nm "
@@ -4898,6 +4773,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 return None
 
             _last_fc_i = len(fc_fhrs) - 1
+            _pt_fhrs = set(cone_fc.get('post_trop') or ()) if isinstance(cone_fc, dict) else set()
+            _st_fhrs = set(cone_fc.get('subtrop') or ()) if isinstance(cone_fc, dict) else set()
             _mk = 0   # counts only the points that actually get a marker+callout
             cone_label_reqs = []   # callouts, placed after the loop with collision avoidance
             for i, (f_lat, f_lon, f_vmax, f_fhr) in enumerate(zip(fc_lats, fc_lons, fc_vmaxs, fc_fhrs)):
@@ -4922,22 +4799,30 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     plot_wind_field(ax, f_lon, f_lat, q50, 'orange', alpha=0.50, transform=ccrs.PlateCarree(), zorder=4.85)
                     plot_wind_field(ax, f_lon, f_lat, q64, 'red',    alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.9)
                     
-                    color, marker = get_category_color(f_vmax)
+                    # Post-tropical taus (EX/PT/LO) wear the hollow look NHC's own cone
+                    # map gives them: white face, the category color on the rim and letter.
+                    # ...and subtropical taus (SD/SS) go half-filled.
+                    _ptc = int(round(f_fhr)) in _pt_fhrs
+                    _stc = (not _ptc) and int(round(f_fhr)) in _st_fhrs
+                    _drew_post_trop = _drew_post_trop or _ptc
+                    _drew_subtrop = _drew_subtrop or _stc
+                    _, marker = get_category_color(f_vmax)
+                    color, _edge, _ink, _alt = forecast_marker_style(f_vmax, _ptc, _stc)
                     cat_label = get_category_label(f_vmax)
-                    ax.scatter(f_lon, f_lat, color=color, marker=marker, s=140, edgecolors='black', linewidths=1, transform=ccrs.PlateCarree(), zorder=6.0, clip_on=True)
-                    ax.text(f_lon, f_lat, cat_label, color=get_category_text_color(f_vmax), fontsize=7, fontweight='bold', ha='center', va='center', transform=ccrs.PlateCarree(), zorder=6.1, clip_on=True)
+                    plot_stamp(ax, f_lon, f_lat, marker, color, _edge, _alt, s=140, lw=1, zorder=6.0, transform=ccrs.PlateCarree())
+                    ax.text(f_lon, f_lat, cat_label, color=_ink, fontsize=7, fontweight='bold', ha='center', va='center', transform=ccrs.PlateCarree(), zorder=6.1, clip_on=True)
                     
                     # Per-point callout, stacked as a column in the requested order:
                     #   DD/HHZ
-                    #   LL.LL°N  LLL.LL°E   (position to 0.01 deg)
+                    #   LL.L°N  LLL.L°E     (position to 0.1 deg, the advisory's own precision)
                     #   NNN kt, G NNN kt    (sustained + JTWC over-water gusts = 1.2x -> 5 kt)
                     if 'init' in cone_fc:
                         valid_time = cone_fc['init'] + timedelta(hours=int(f_fhr))
                         _l1 = valid_time.strftime('%d/%HZ')
                     else:
                         _l1 = f'{int(f_fhr)}h'
-                    _l2 = (f"{abs(f_lat):.2f}\u00b0{'N' if f_lat >= 0 else 'S'}  "
-                           f"{abs(f_lon):.2f}\u00b0{'E' if f_lon >= 0 else 'W'}")
+                    _l2 = (f"{abs(f_lat):.1f}\u00b0{'N' if f_lat >= 0 else 'S'}  "
+                           f"{abs(f_lon):.1f}\u00b0{'E' if f_lon >= 0 else 'W'}")
                     _lines = [_l1, _l2]
                     if np.isfinite(f_vmax):
                         _g, _ = _advisory_gust(cone_fc, f_fhr, f_vmax)
@@ -4957,15 +4842,17 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     label_str = "\n".join(_lines)
                     # Same data flattened to one fixed-width line for the bottom-legend
                     # point list (rendered monospace there so the columns line up).
-                    cone_legend_points.append((color, marker,
-                        f"{_l1}  {abs(f_lat):5.2f}\u00b0{'N' if f_lat >= 0 else 'S'} "
-                        f"{abs(f_lon):6.2f}\u00b0{'E' if f_lon >= 0 else 'W'}{_leg_winds}"))
+                    cone_legend_points.append((color, marker, _edge, _alt,
+                        f"{_l1}  {abs(f_lat):4.1f}\u00b0{'N' if f_lat >= 0 else 'S'} "
+                        f"{abs(f_lon):5.1f}\u00b0{'E' if f_lon >= 0 else 'W'}{_leg_winds}"))
                     # Collect the callout; it's placed after the loop by the collision-aware
                     # leader placer (vertical first, longer / diagonal only if boxed in). Side
                     # alternates and the base length grows with lead time, so the placer starts
                     # from a good guess and mostly only has to nudge.
                     _side = 1 if (_mk % 2 == 0) else -1
-                    _base = min(30 + _mk * 17, 150)
+                    # Short start: the placer now dodges markers, leaders and land itself,
+                    # so the old lead-time fan-out (30 -> 150 pt) only made the leaders long.
+                    _base = 22
                     _mk += 1
                     cone_label_reqs.append({'xy': (f_lon, f_lat), 'text': label_str,
                                             'color': 'white', 'fontsize': 8.0,
@@ -4981,8 +4868,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     _il1 = cone_fc['init'].strftime('%d/%HZ')
                 else:
                     _il1 = '0h'
-                _il2 = (f"{abs(lat):.2f}\u00b0{'N' if lat >= 0 else 'S'}  "
-                        f"{abs(lon):.2f}\u00b0{'E' if lon >= 0 else 'W'}")
+                _il2 = (f"{abs(lat):.1f}\u00b0{'N' if lat >= 0 else 'S'}  "
+                        f"{abs(lon):.1f}\u00b0{'E' if lon >= 0 else 'W'}")
                 _ilines = [_il1, _il2]
                 if np.isfinite(initial_vmax):
                     _ig, _ = _advisory_gust(cone_fc, 0, initial_vmax)
@@ -5000,12 +4887,15 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 _init_lbl = "\n".join(_ilines)
                 # Current fix leads the bottom-legend point list, exactly like the first
                 # line of JTWC's warning-graphic point table.
-                _ic, _im = get_category_color(initial_vmax)
-                cone_legend_points.insert(0, (_ic, _im,
-                    f"{_il1}  {abs(lat):5.2f}\u00b0{'N' if lat >= 0 else 'S'} "
-                    f"{abs(lon):6.2f}\u00b0{'E' if lon >= 0 else 'W'}{_ileg_winds}"))
+                _, _im = get_category_color(initial_vmax)
+                _ic, _ie, _, _ia = forecast_marker_style(initial_vmax, _fix_post_trop, _fix_subtrop)
+                if _ic == '#000000':
+                    _ie = 'white'   # black Cat-5 swatch needs a light edge on the dark panel
+                cone_legend_points.insert(0, (_ic, _im, _ie, _ia,
+                    f"{_il1}  {abs(lat):4.1f}\u00b0{'N' if lat >= 0 else 'S'} "
+                    f"{abs(lon):5.1f}\u00b0{'E' if lon >= 0 else 'W'}{_ileg_winds}"))
                 cone_label_reqs.append({'xy': (lon, lat), 'text': _init_lbl, 'color': 'white',
-                                        'fontsize': 8.0, 'sign': -1, 'base': 30,
+                                        'fontsize': 8.0, 'sign': -1, 'base': 22,
                                         'leader': True, 'leader_dashed_blue': True,
                                         'zorder': 7.0})
 
@@ -5031,7 +4921,11 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         # sparse long-range points fan outward around them.
         if cone_label_reqs:
             cone_label_reqs.sort(key=lambda r: -r['xy'][0])
-            declutter_leader_labels(ax, fig, cone_label_reqs, text_pe=text_outline)
+            # avoid_land: callouts keep off islands and watch/warning coasts where there
+            # is water to use (the words sat on Hawaii); over land they take the nearest
+            # clear spot, since a landfalling track has no water to offer.
+            declutter_leader_labels(ax, fig, cone_label_reqs, text_pe=text_outline,
+                                    avoid_land=True)
 
     if 0 in radii_64: plot_wind_field(ax, lon, lat, radii_64[0], 'red', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.9)
     if 0 in radii_34: plot_wind_field(ax, lon, lat, radii_34[0], 'yellow', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.8)
@@ -5052,10 +4946,11 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     flush_wind_fields(ax)
 
     if not np.isnan(lat) and not np.isnan(lon):
-        color, marker = get_category_color(initial_vmax)
+        _, marker = get_category_color(initial_vmax)
+        color, _edge, _ink, _alt = forecast_marker_style(initial_vmax, _fix_post_trop, _fix_subtrop)
         cat_label = get_category_label(initial_vmax)
-        ax.scatter(lon, lat, color=color, marker=marker, s=200, edgecolors='black', linewidths=1.5, transform=ccrs.PlateCarree(), zorder=10.0, clip_on=True)
-        ax.text(lon, lat, cat_label, color=get_category_text_color(initial_vmax), fontsize=9, fontweight='heavy', ha='center', va='center', transform=ccrs.PlateCarree(), zorder=10.1, clip_on=True)
+        plot_stamp(ax, lon, lat, marker, color, _edge, _alt, s=200, lw=1.5, zorder=10.0, transform=ccrs.PlateCarree())
+        ax.text(lon, lat, cat_label, color=_ink, fontsize=9, fontweight='heavy', ha='center', va='center', transform=ccrs.PlateCarree(), zorder=10.1, clip_on=True)
 
     colors = plt.cm.tab20(np.linspace(0, 1, len(tracks)))
     det_name_requests = []  # (model, color, end_lon, end_lat) placed last with collision avoidance
@@ -5239,13 +5134,16 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     # it's laid over); on the model products it's the model INIT hour, snapped to the 6-hourly
     # synoptic cycle (00/06/12/18Z) the guidance actually initialized from.
     if (show_cone_and_forecast or product_kind == 'ocean') and sat_dt is not None:
-        time_str_box = sat_dt.strftime("%H%M UTC %d %b %Y")
+        time_str_box = sat_dt.strftime("Imagery %H%M UTC %d %b %Y")
     else:
         # Model plots: stamp the freshest MODEL cycle actually plotted (which lags the warning),
         # not the JTWC warning init -- otherwise 00z/06z guidance gets stamped with the 12z warning.
         _mc = max(_init_cyc_dts) if _init_cyc_dts else None
         _init_src = _mc if _mc is not None else (official_forecast['init'] if (official_forecast and 'init' in official_forecast) else None)
-        time_str_box = synoptic_floor(_init_src).strftime("%H00 UTC %d %b %Y")
+        # On the cone it is the forecast's SYNOPTIC hour, which reads as a contradiction
+        # beside the advisory's later valid time unless it says what it is.
+        time_str_box = synoptic_floor(_init_src).strftime(
+            ("Synoptic " if show_cone_and_forecast else "") + "%H00 UTC %d %b %Y")
     
     ax.text(0.02, 0.98, time_str_box, transform=ax.transAxes, fontsize=11, fontweight='bold', color='white', va='top', ha='left', path_effects=text_outline, bbox=dict(facecolor=AX_COLOR, alpha=0.8, edgecolor='black', pad=5), zorder=12)
 
@@ -5446,7 +5344,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                                      linestyle=(0, (5, 3)),
                                      path_effects=[pe.withStroke(linewidth=3.2, foreground='black'),
                                                    pe.Normal()]))
-        custom_labels.append('Point callout:  DD/HHZ\nLL.LL\u00b0N LLL.LL\u00b0E\nwind kt, G gusts kt')
+        custom_labels.append('Point callout:  DD/HHZ\nLL.L\u00b0N LLL.L\u00b0E\nwind kt, G gusts kt')
         # --- JTWC-warning-style forecast-point table, folded into the legend ---
         # Every marked track point (current fix first, then each forecast tau) gets its own
         # legend row: valid time, position, sustained wind + gusts, fronted by the SAME
@@ -5455,11 +5353,12 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         if cone_legend_points:
             custom_handles.append(Patch(facecolor='none', edgecolor='none'))
             custom_labels.append('Forecast points (time / position / winds / mslp):')
-            for _pc, _pm, _pl in cone_legend_points:
-                # Black-filled Cat-5 points need a light edge to read on the dark legend panel.
-                _pe_edge = 'white' if str(_pc).lower() in ('#000000', '#000', 'black', 'k') else 'black'
+            for _pc, _pm, _pe_edge, _palt, _pl in cone_legend_points:
+                # Edge rides with the point: white on black Cat-5, category color on a hollow one.
                 custom_handles.append(Line2D([0], [0], marker=_pm, color='w',
                                              markerfacecolor=_pc, markeredgecolor=_pe_edge,
+                                             fillstyle=('left' if _palt else 'full'),
+                                             markerfacecoloralt=(_palt or _pc),
                                              markersize=8, linestyle='None'))
                 custom_labels.append(_pl)
                 _cone_point_lbls.add(_pl)
@@ -5497,6 +5396,17 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _edge = 'white' if str(color).lower() in ('#000000', '#000', 'black', 'k') else 'black'
         custom_handles.append(Line2D([0], [0], marker=marker, color='w', markerfacecolor=color, markeredgecolor=_edge, markersize=8, linestyle='None'))
         custom_labels.append(label)
+    if _drew_post_trop:
+        custom_handles.append(Line2D([0], [0], marker='^', color='w', markerfacecolor=POST_TROPICAL_FACE,
+                                     markeredgecolor=POST_TROPICAL_INK, markeredgewidth=1.2,
+                                     markersize=8, linestyle='None'))
+        custom_labels.append('Post-Tropical (hollow)')
+    if _drew_subtrop:
+        custom_handles.append(Line2D([0], [0], marker='o', color='w', markerfacecolor=POST_TROPICAL_INK,
+                                     markerfacecoloralt=POST_TROPICAL_FACE, fillstyle='left',
+                                     markeredgecolor=POST_TROPICAL_INK, markeredgewidth=1.2,
+                                     markersize=8, linestyle='None'))
+        custom_labels.append('Subtropical (half)')
 
     if custom_handles:
         # Every map product drops its legend OUT of the map into the reserved bottom strip
@@ -5691,8 +5601,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 _pi = int(np.nanargmax(np.where(_okp, _pv, -np.inf)))
                 _pkv = int(round(_pv[_pi]))
                 _pkg, _ = _advisory_gust(official_forecast, _pf[_pi], _pkv)
-                _pos = (f"{abs(_pla[_pi]):.2f}\u00b0{'N' if _pla[_pi] >= 0 else 'S'} "
-                        f"{abs(_plo[_pi]):.2f}\u00b0{'E' if _plo[_pi] >= 0 else 'W'}")
+                _pos = (f"{abs(_pla[_pi]):.1f}\u00b0{'N' if _pla[_pi] >= 0 else 'S'} "
+                        f"{abs(_plo[_pi]):.1f}\u00b0{'E' if _plo[_pi] >= 0 else 'W'}")
                 _when = f"{int(round(_pf[_pi]))}h"
                 _idt = synoptic_floor(official_forecast.get('init')) if official_forecast else None
                 if _idt is not None:
@@ -6381,6 +6291,7 @@ async def spaghetti_WPAC(storm_id: str):
                                     else (storm_type, storm_name))
             
             deterministic_tracks, gefs_tracks, geps_tracks, eps_tracks, neps_tracks, fgn_tracks, gencast_tracks, fbyt_ens_tracks, intensity_tracks = {}, {}, {}, {}, {}, {}, {}, {}, {}
+            radii_rows = None   # every wind-threshold row of the kept aids (see below)
             
             if not df.empty and 'date' in df.columns:
                 print("[DEBUG] Filtering ATCF data for models...")
@@ -6609,6 +6520,11 @@ async def spaghetti_WPAC(storm_id: str):
                         except Exception:
                             pass
 
+                    # The track frame keeps ONE row per (model, fhr) -- the last threshold row --
+                    # so a tau carrying 34/50/64-kt rows keeps only its 64. The wind-radii
+                    # consensus reads the frame from BEFORE this collapse, or its 34-kt ring
+                    # survives only while the donor is too weak to have a 50-kt row.
+                    radii_rows = df
                     df = df.sort_values(['model', 'fhr']).drop_duplicates(subset=['model', 'fhr'], keep='last')
                     # Guidance horizon: keep everything out to 240 h (10 days). NOTE there was
                     # never a 168-h code cap -- tracks always drew to whatever the deck held --
@@ -6806,7 +6722,10 @@ async def spaghetti_WPAC(storm_id: str):
                     # consensus. Taus/thresholds no donor covers fall through to the
                     # climatological estimator at draw time (estimate_wind_radii_climo).
                     try:
-                        _cr = build_consensus_radii(df, np.asarray(consensus_forecast['fhr'], dtype=float))
+                        _rsrc = df if radii_rows is None else \
+                                radii_rows[radii_rows['model'].isin(df['model'].unique())]
+                        _cr = build_consensus_radii(_rsrc, np.asarray(consensus_forecast['fhr'], dtype=float),
+                                                   anchor_dt=consensus_forecast.get('init'))
                         if _cr:
                             consensus_forecast['radii'] = _cr
                             print(f"[DEBUG] Multi-model wind-radii consensus attached: "

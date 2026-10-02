@@ -1300,8 +1300,8 @@ def run_mslp():
         wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
                                   mcolors.Normalize(vmin=-40.0, vmax=120.0), interval=5)
 
-    if g_u is not None and g_v is not None:
-        skip = 12
+    if g_u is not None and g_v is not None and not wm.stations_carry('barbs'):
+        skip = wm.surface_barb_skip(grid_x, ME_EXTENT)   # twice the thickness chart's count
         wm.barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
                                g_u[::skip, ::skip], g_v[::skip, ::skip],
                                transform=ccrs.PlateCarree(), length=wm.BARB_LEN, linewidth=wm.BARB_LW, color='black', zorder=2.5), 'black')
@@ -1326,9 +1326,12 @@ def run_mslp():
         except Exception as _me:
             logging.error(f"METAR station models skipped: {_me}")
     # --- Legend (isobars; no US fronts) ---
-    isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
-                                path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
-    surf_handles = [isobar_line]
+    # The house isobar swatch at this chart's interval, then every other
+    # layer the map carries (wm.surface_layer_keys).
+    isobar_line = wm.isobar_key(4)
+    surf_handles = [isobar_line] + wm.surface_layer_keys(
+        cf_temp, centers=g_p is not None, isotherms=g_temp is not None,
+        barbs=g_u is not None and g_v is not None)
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
 
@@ -1336,7 +1339,7 @@ def run_mslp():
     # GUI's Temps switch). LAST of the in-map furniture, and that is the whole
     # contract: a stamp drops itself where a label, a dot or an H/L already is,
     # so everything it has to miss has to be on the axes before it runs.
-    if wm.DRAW_TEMP_STAMPS and g_temp is not None:
+    if wm.DRAW_TEMP_STAMPS and g_temp is not None and not wm.stations_carry('stamps'):
         # MEASURED first, model second. The METAR numbers claim their slots,
         # then the lattice fills whatever is left -- which over land is the
         # gaps between stations and over water is everything. Guarded to F000
@@ -1573,8 +1576,8 @@ def run_dust():
 
     draw_mideast_cities(ax)
 
-    isobar_line = mlines.Line2D([], [], color='white', linewidth=1.8, label='MSLP (mb)',
-                                path_effects=[pe.Stroke(linewidth=3.0, foreground='black'), pe.Normal()])
+    isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
+                                path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
     mod_patch = mpatches.Patch(facecolor='none', hatch='///', edgecolor='#FFD700',
                                label=f'Blowing dust (gust ≥ {DUST_GUST_MOD_KT:.0f} kt, dry)')
     high_patch = mpatches.Patch(facecolor='none', hatch='xxx', edgecolor='#FF2020',

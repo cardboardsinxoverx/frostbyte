@@ -408,7 +408,8 @@ def test_the_strip_is_cods_six_buttons_in_cods_order():
     names = [n for n, _b in fired]
     assert names[:6] == ["map", "warnings", "info", "status", "share",
                          "save"]
-    assert names[6:] == ["xsect"]
+    # ... then FrostByte's ⌖ probe and 🔑 key (2026-09-30), ⟋ still last.
+    assert names[6:] == ["probe", "key", "xsect"]
     assert all(b is strip.buttons[n] for n, b in fired)
 
 

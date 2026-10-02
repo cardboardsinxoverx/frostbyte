@@ -713,9 +713,10 @@ def render_htsgw(region, fhr=0, output=None):
                        levels=bounds, cmap=cmap, norm=norm, extend='max', zorder=1)
     cl = ax.contour(wd.swh.longitude, wd.swh.latitude, wd.swh, levels=bounds[1::2],
                     colors='black', linewidths=0.4, alpha=0.5, zorder=2.5)
-    lbl = ax.clabel(cl, inline=True, fontsize=7, fmt='%1.0f')
+    lbl = ax.clabel(cl, inline=True, fontsize=10, fmt='%1.0f')  # weather_maps.CONTOUR_LABEL_FS
     for t in lbl:
         t.set_color('white')
+        t.set_fontweight('bold')
         t.set_path_effects(_TEXT_OUTLINE)
     _draw_land(ax)
     # 10-m wind barbs (kt) where GFS-Wave carried the wind fields.

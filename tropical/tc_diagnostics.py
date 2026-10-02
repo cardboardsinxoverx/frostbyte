@@ -187,6 +187,45 @@ def _finalize_plot(label_axes, line_axes, legends):
             leg.set_zorder(1000)
 
 
+def _legend_under_axis(fig, ax, handles, ncol, style=None, gap_in=0.08, foot_in=0.18,
+                       **kw):
+    """A full-width legend strip under the date axis, where it cannot cover data.
+
+    Hung a fixed distance in INCHES below the axes' bottom edge rather than at
+    an axes or figure fraction, so it rides along when the header grows the
+    figure (broadcast) or grows the plot up into the reclaimed band (minimal)
+    -- neither of those moves a legend. Its FRAME sits `gap_in` under the tick
+    labels and axis title, and the axes' bottom is raised until the frame
+    clears the foot of the figure by `foot_in`; the top of the plot stays put.
+    `style` is applied before measuring: a styled rim is wider than the box.
+    No handles, no strip (returns None)."""
+    from matplotlib.transforms import ScaledTranslation
+    if not handles:
+        return None
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    base = ax.get_window_extent(r).y0
+    furniture_in = (base - ax.get_tightbbox(r).y0) / fig.dpi
+    leg = fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0, 0, 1, 0),
+                     bbox_transform=ax.transAxes, mode="expand", borderaxespad=0.0,
+                     ncol=ncol, **kw)
+    if style:
+        style(leg)
+    fig.canvas.draw()
+    # Hung at the axes' bottom, full axes width, for now: the rim pokes out
+    # past both. Pull it back in so the frame lines up with the plot's own.
+    frame = leg.get_frame().get_window_extent(r)
+    box = ax.get_window_extent(r)
+    rim_x = (box.x0 - frame.x0) / box.width
+    drop_in = furniture_in + gap_in + (frame.y1 - base) / fig.dpi
+    leg.set_bbox_to_anchor((rim_x, 0, 1 - 2 * rim_x, 0), transform=ax.transAxes
+                           + ScaledTranslation(0, -drop_in, fig.dpi_scale_trans))
+    pos = ax.get_position()
+    y0 = (foot_in + frame.height / fig.dpi + furniture_in + gap_in) / fig.get_figheight()
+    ax.set_position([pos.x0, y0, pos.width, pos.y1 - y0])
+    return leg
+
+
 def _zulu_date_axis(ax, maxticks=12):
     """UTC date x-axis labeled with the Zulu hour (e.g. 'Jul-20 12Z'), shared by
     the consensus / shear / Dvorak charts so their axes match. A bare '%b-%d'
@@ -306,6 +345,36 @@ def _fetch_tcw_bdeck(atcf_id, timeout=15):
 # GFS-shear cache lookups all key off it.
 _THIN_BDECK = 3   # RAL served <=this many fixes -> also try the .tcw history feed
 
+# Invest numbers (90-99) are handed out again and again through a season, so one
+# id names several systems: EP902026 was a disturbance near 140W on Aug 18-20 and
+# another off Mexico from Sep 25. Unioned, the two made one "track" -- the trend
+# chart spanned five weeks with the intensity line ruled straight across the
+# gap. One system's fixes sit 6 h apart (a lone-line source polled by an app
+# closed overnight leaves 12-18 h), and a number only comes back after the
+# other nine have been used, so a gap longer than this starts a new system and
+# only the newest is kept. Numbered storms are never reissued.
+_NEW_SYSTEM_GAP_H = 48
+
+
+def _is_invest(atcf_id):
+    """True for a 90-99 number, the ones handed out again through a season."""
+    m = re.match(r"[A-Za-z]{2}(\d{2})\d{4}$", atcf_id or "")
+    return bool(m) and int(m.group(1)) >= 90
+
+
+def _newest_system(atcf_id, rows):
+    """{time: fix} of the newest system that has held this invest number: the
+    fixes after the last gap over _NEW_SYSTEM_GAP_H. Numbered storms pass
+    through untouched."""
+    if not _is_invest(atcf_id):
+        return rows
+    times = sorted(rows)
+    start = 0
+    for i in range(1, len(times)):
+        if (times[i] - times[i - 1]).total_seconds() > _NEW_SYSTEM_GAP_H * 3600:
+            start = i
+    return {t: rows[t] for t in times[start:]}
+
 
 def _rows_to_bd(rows, name):
     times = sorted(rows)
@@ -410,24 +479,35 @@ def _merge_persist_bdeck(atcf_id, live):
     values win per fix; older fields are kept where the fresh source lacks them."""
     hist_rows, hist_name = _load_bdeck_cache(atcf_id)
     live_rows = _bd_to_rows(live) if live else {}
-    merged = _union_rows(hist_rows, live_rows)
+    union = _union_rows(hist_rows, live_rows)
+    merged = _newest_system(atcf_id, union)
     if not merged:
         _dbg(f"no b-deck for {atcf_id}")
         return None
-    name = (live or {}).get("name") or hist_name
+    if len(merged) < len(union):
+        _dbg(f"b-deck: dropped {len(union) - len(merged)} fix(es) before "
+             f"{min(merged):%Y-%m-%d %HZ} -- an earlier system that held {atcf_id}")
+    # A name speaks for this system only if some of the fixes it came with
+    # survived the cut (a lagging mirror can still serve the previous holder).
+    live_name = (live or {}).get("name") if any(t in live_rows for t in merged) else None
+    if not any(t in hist_rows for t in merged):
+        hist_name = None
+    name = live_name or hist_name
     _save_bdeck_cache(atcf_id, merged, name)
-    if len(merged) > len(live_rows):
-        _dbg(f"b-deck: {len(live_rows)} live fix(es) + {len(merged) - len(live_rows)} "
+    from_hist = sum(1 for t in merged if t not in live_rows)
+    if from_hist:
+        _dbg(f"b-deck: {len(merged) - from_hist} live fix(es) + {from_hist} "
              f"from history = {len(merged)} total")
     return _rows_to_bd(merged, name)
 
 
-def fetch_bdeck(atcf_id, timeout=15):
+def fetch_bdeck(atcf_id, timeout=15, now=None):
     """Observed JTWC BEST track. Prefers RAL's open b-deck, falls back to JTWC's
     public .tcw feed when RAL is missing/thin, then merges with the persisted
     history cache so a truncated source still yields the full track. Returns
     dict(time[list datetime], lat, lon, vmax, mslp, name) sorted by time, or None.
     No staleness gate (we want full history even for a just-ended storm)."""
+    now = now or datetime.now(UTC)
     import urllib3
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     m = re.match(r"([A-Za-z]{2})(\d{2})(\d{4})", atcf_id or "")
@@ -458,8 +538,19 @@ def fetch_bdeck(atcf_id, timeout=15):
     # Fetch it when RAL is thin and UNION the two -- .tcw supplies the history, RAL's
     # lone line supplies the newest TCVitals fix. Mirrors
     # tropical_wpac._fetch_jtwc_products_bdeck.
+    # Thin is judged on the newest holder of the number: RAL's WP files keep
+    # every earlier holder above it (bwp912026.dat carries four 91Ws).
+    # So is an invest whose newest holder ENDED days ago: RAL can lag a
+    # reissued number by a day or more, and until it catches up its file is
+    # all the previous holder (bwp932026.dat on 2026-09-28 was August's 93W,
+    # last fix Aug 16, while the live 93W sat at 15N 156E). Asking .tcw costs
+    # one request, and it has nothing for a finished storm, so a just-ended
+    # storm keeps its full history.
     live_rows = _bd_to_rows(ral) if ral else {}
-    if ral is None or len(ral["time"]) < _THIN_BDECK:
+    newest = _newest_system(atcf_id, live_rows)
+    stale = (_is_invest(atcf_id) and newest
+             and now - max(newest) > timedelta(hours=_NEW_SYSTEM_GAP_H))
+    if len(newest) < _THIN_BDECK or stale:
         tcw = _fetch_tcw_bdeck(atcf_id, timeout=timeout)
         if tcw is not None:
             _dbg(f"b-deck via JTWC .tcw: {len(tcw['time'])} fixes for {atcf_id}"
@@ -699,8 +790,11 @@ def plot_consensus(ids, out_path, metric="vmax"):
     _zulu_date_axis(ax)
     for sp in ax.spines.values():
         sp.set_color(GLASS_ACCENT); sp.set_linewidth(2.0)
-    leg = ax.legend(loc="upper left", framealpha=0.9)
-    style_legend(leg)
+    # One row under the date axis, clear of the estimates (inside the frame it
+    # sat on whatever the storm did first).
+    handles, _ = ax.get_legend_handles_labels()
+    leg = _legend_under_axis(fig, ax, handles, ncol=max(1, len(handles)),
+                             style=style_legend, framealpha=0.9)
     _finalize_plot([ax], [ax], [leg])
 
     kind = "MSLP Consensus" if is_mslp else "Intensity Consensus"
@@ -802,6 +896,18 @@ def _shear_at(box, la, lo):
     return dm, dd, mm, md
 
 
+# NOMADS keeps about ten days of GFS cycles; a fix older than that has no
+# field left to read shear from.
+_NOMADS_DAYS = 10
+
+
+def _outside_nomads(t, now):
+    """Is fix time `t`'s synoptic cycle older than NOMADS still holds?"""
+    cyc = t.replace(minute=0, second=0, microsecond=0)
+    cyc = cyc.replace(hour=(cyc.hour // 6) * 6)
+    return cyc < now - timedelta(days=_NOMADS_DAYS)
+
+
 def compute_shear_series(bd, ids):
     """Deep + mid shear at each b-deck fix. Caches per cycle in data/tcdiag_shear_<id>.json,
     so reruns only fetch new cycles. Fixes older than NOMADS' ~10-day window are left NaN."""
@@ -812,7 +918,7 @@ def compute_shear_series(bd, ids):
             cache = json.load(fh)
     except Exception:
         pass
-    horizon = datetime.now(UTC) - timedelta(days=10)
+    now = datetime.now(UTC)
     N = len(bd["time"])
     dmag = np.full(N, np.nan); ddir = np.full(N, np.nan)
     mmag = np.full(N, np.nan); mdir = np.full(N, np.nan)
@@ -825,7 +931,7 @@ def compute_shear_series(bd, ids):
             c = cache[key]
             dmag[i], ddir[i], mmag[i], mdir[i] = c["dm"], c["dd"], c["mm"], c["md"]
             continue
-        if cyc < horizon:
+        if _outside_nomads(t, now):
             skipped += 1
             continue
         box = _gfs_uv_box(bd["lat"][i], bd["lon"][i], cyc)
@@ -869,12 +975,45 @@ def _shear_color(mag):
     return "#FF3030"
 
 
+# A run that worked and found nothing to draw: an invest whose best track
+# nobody has posted yet. RAL lags a reissued number (its file is still the
+# previous holder's) and JTWC has no .tcw before a TCFA, so a new West Pacific
+# invest can go a day with no track anywhere. Same code and marker line as
+# tc_recon.EXIT_NO_FLIGHTS: the tropical auto-build books it on its own clock
+# instead of the 45-minute fail leash (fb_trop_auto.NOTHING_SAID["diag"] says
+# it in these words), and a job card does not call it a failure. A NAMED storm
+# with no track is still a failure: that is an outage, not a quiet basin.
+EXIT_NOTHING = 10
+NOTHING_SAID = "no best track posted for it yet"
+NOTHING = "nothing"          # plot_* return value for the outcome above
+
+
+def _nothing(said, sentence):
+    print(sentence)
+    print(f"NOTHING_TO_MAKE {said}", flush=True)
+    return NOTHING
+
+
 def plot_shear(ids, out_path, hoursfwd=0):
     _dbg(f"shear: {ids['atcf']} ({ids['short']})")
     bd = fetch_bdeck(ids["atcf"])
+    invest = _is_invest(ids["atcf"])
     if not bd:
+        if invest:
+            return _nothing(NOTHING_SAID,
+                            f"No best track has been posted for {ids['atcf']} "
+                            f"yet, so there is no shear trend to draw.")
         print(f"SCRIPT FAILED: no best-track for {ids['atcf']}.")
         return False
+    if invest and all(_outside_nomads(t, datetime.now(UTC))
+                      for t in bd["time"]):
+        # Every fix is past NOMADS' window: the file is an earlier holder of
+        # the number (or a long-dead invest), not the system that is live.
+        return _nothing(NOTHING_SAID,
+                        f"The only best track for {ids['atcf']} ends "
+                        f"{max(bd['time']):%b %d} -- an earlier system that "
+                        f"held the number. None has been posted for this one "
+                        f"yet, so there is no shear trend to draw.")
     dmag, ddir, mmag, mdir, nf = compute_shear_series(bd, ids)
     if not np.isfinite(dmag).any():
         print(f"SCRIPT FAILED: no GFS shear could be computed for {ids['atcf']} "
@@ -955,20 +1094,25 @@ def plot_shear(ids, out_path, hoursfwd=0):
             sp.set_color(GLASS_ACCENT); sp.set_linewidth(2.0)
     ax2.tick_params(colors="white")
 
+    # Two rows under the date axis (inside the frame the legend sat on the
+    # first fixes): the deep-layer line beside the favorability key it is
+    # colored by, then everything else. Legends fill column by column, so the
+    # rows are interleaved, and blanks keep the grid a full 2 x 6.
     fav = [Patch(facecolor=c, edgecolor="none", label=lab) for _, _, c, lab in _SHEAR_BINS]
-    handles = ([Line2D([0], [0], color="#888", lw=3.6, label="Deep-Layer Shear (200–850)")]
-               + fav
-               + [Line2D([0], [0], color="#1E90FF", lw=2.2, label="Mid-Layer Shear (500–850)"),
-                  Line2D([0], [0], color="white", lw=2.0, ls="--", label="Best-Track Intensity"),
-                  Line2D([0], [0], color="white", lw=0, marker=r"$\rightarrow$",
-                         markersize=16, label="Shear Direction"),
-                  Line2D([0], [0], color=GLASS_ACCENT, lw=0, marker=r"$\rightarrow$",
-                         markersize=16, label="Storm Motion")])
+    deep = [Line2D([0], [0], color="#888", lw=3.6, label="Deep-Layer Shear (200–850)")] + fav
+    rest = [Line2D([0], [0], color="#1E90FF", lw=2.2, label="Mid-Layer Shear (500–850)"),
+            Line2D([0], [0], color="white", lw=2.0, ls="--", label="Best-Track Intensity"),
+            Line2D([0], [0], color="white", lw=0, marker=r"$\rightarrow$",
+                   markersize=16, label="Shear Direction"),
+            Line2D([0], [0], color=GLASS_ACCENT, lw=0, marker=r"$\rightarrow$",
+                   markersize=16, label="Storm Motion")]
     if snap:
-        handles.append(Line2D([0], [0], marker="*", color="none", markerfacecolor="#FF3DFF",
-                              markeredgecolor="white", ms=13, label="CIMSS shear (now)"))
-    leg = ax2.legend(handles=handles, loc="upper left", ncol=2, framealpha=0.9, fontsize=8.5)
-    style_legend(leg)
+        rest.append(Line2D([0], [0], marker="*", color="none", markerfacecolor="#FF3DFF",
+                           markeredgecolor="white", ms=13, label="CIMSS shear (now)"))
+    rest += [Line2D([], [], lw=0, label="") for _ in range(len(deep) - len(rest))]
+    handles = [h for pair in zip(deep, rest) for h in pair]
+    leg = _legend_under_axis(fig, ax, handles, ncol=len(deep), style=style_legend,
+                             framealpha=0.9, fontsize=8.5)
     _finalize_plot([ax, ax2], [ax, ax2], [leg])
 
     title = f"Vertical Wind Shear & Intensity Trend  —  {name} ({ids['short']}, {ids['year']})"
@@ -1160,21 +1304,24 @@ def plot_dvorak(ids, out_path):
         for sp in a.spines.values():
             sp.set_color(GLASS_ACCENT); sp.set_linewidth(2.0)
 
-    # --- COMBINED LEGEND: one box, top-left. Both groups -- the intensity
-    # curves, then the ADT scene-type color key -- stacked in a single frame,
-    # separated by bold, handle-less header rows (was two separate legends).
+    # --- COMBINED LEGEND: one strip under the date axis (it was a column
+    # inside the plot, over the CI curve). A row per group -- the intensity
+    # curves, then the ADT scene-type color key -- each led by its bold,
+    # handle-less header. Legends fill column by column, so the rows are
+    # interleaved, and blanks keep the grid a full 2 x 6.
     scene_h = [Line2D([0], [0], color=c, lw=3.2, label=lab) for lab, c in _SCENE_LEGEND]
     scene_h.append(Line2D([0], [0], color="#9AA0A6", lw=2.4, ls=(0, (4, 3)), label="Land"))
     other_h = [Line2D([0], [0], color="#00E5FF", lw=1.4, label="ADT T# Adj"),
                Line2D([0], [0], color="#B24BF3", lw=2.0, label="AiDT"),
                Line2D([0], [0], color="white", lw=2.4, label="Best Track")]
     _HDRS = ("Other Intensities", "ADT Scene Types")
-    def _hdr(text):                        # blank-handle row used as a group header
+    def _hdr(text):                        # blank-handle entry used as a group header
         return Line2D([], [], linestyle="none", marker="none", label=text)
-    handles = [_hdr(_HDRS[0]), *other_h, _hdr(_HDRS[1]), *scene_h]
-    leg = ax2.legend(handles=handles, loc="upper left", framealpha=0.9,
-                     fontsize=8.5, labelspacing=0.4, borderpad=0.8)
-    style_legend(leg)
+    top, bottom = [_hdr(_HDRS[0]), *other_h], [_hdr(_HDRS[1]), *scene_h]
+    top += [Line2D([], [], lw=0, label="") for _ in range(len(bottom) - len(top))]
+    handles = [h for pair in zip(top, bottom) for h in pair]
+    leg = _legend_under_axis(fig, ax, handles, ncol=len(bottom), style=style_legend,
+                             framealpha=0.9, fontsize=8.5)
     for t in leg.get_texts():              # bold the two group headers
         if t.get_text() in _HDRS:
             t.set_fontweight("bold")
@@ -1230,6 +1377,8 @@ def _main(argv=None):
         ok = tc_shear_fcst.plot_shear_forecast(ids, out)
     else:
         ok = plot_shear(ids, out, hoursfwd=args.hoursfwd)
+    if ok == NOTHING:
+        return EXIT_NOTHING
     if ok:
         # Emit the path in the form the GUI's DYNAMIC_CONUS preview picker matches.
         print(f"Saved: {os.path.abspath(out)}")

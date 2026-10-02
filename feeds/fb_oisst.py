@@ -64,11 +64,20 @@ LTM_PERIOD = "1991-2020"
 GLOBAL_BELT = (-60.0, 60.0)
 FETCH_PAD = 5.0          # degrees past the map window, so a fill meets the frame
 
+# How old a cached slice may be when PSL's THREDDS server will not answer.
+# It fails for an hour at a time with "DAP server error" (2026-09-28 10:51 took
+# all three Atlantic anomaly charts, which the 11:40 retry then drew from
+# cache), and a slice past the cache's six-hour TTL is still the analysis it
+# says it is: OISST posts once a day and every chart stamps the date it drew.
+# Past three days an outage is a failure again, not a chart of last week.
+STALE_OK_S = 3 * 86400
 
-def _cache_read(variant, extent, want_date=None):
+
+def _cache_read(variant, extent, want_date=None, stale=False):
     try:
         import fb_oisst_cache
-        hit = fb_oisst_cache.read(variant, extent)
+        hit = (fb_oisst_cache.read(variant, extent, max_age_s=STALE_OK_S)
+               if stale else fb_oisst_cache.read(variant, extent))
     except Exception:                                          # noqa: BLE001
         return None
     if hit is None:
@@ -78,6 +87,9 @@ def _cache_read(variant, extent, want_date=None):
         log.info("OISST cache for %s holds %s, wanted %s; refetching.",
                  variant, when, want_date)
         return None
+    if stale:
+        log.warning("OISST unreachable; drawing the cached %s analysis (%s).",
+                    when, variant)
     return da, when
 
 
@@ -161,7 +173,7 @@ def latest_analysis(extent, variant, pad=FETCH_PAD):
             continue
         _cache_store(variant, list(extent), out, when)
         return out, when
-    return None, None
+    return _cache_read(variant, list(extent), stale=True) or (None, None)
 
 
 def analysis_on(extent, when, variant, pad=FETCH_PAD):
@@ -179,7 +191,8 @@ def analysis_on(extent, when, variant, pad=FETCH_PAD):
             out = cut(da, extent, pad).load()
     except Exception as e:                                     # noqa: BLE001
         log.warning("OISST analysis for %s unavailable (%s).", want, e)
-        return None, None
+        return (_cache_read(variant, list(extent), want_date=want, stale=True)
+                or (None, None))
     _cache_store(variant, list(extent), out, want)
     return out, want
 
@@ -211,7 +224,8 @@ def normals(extent, when, variant, pad=FETCH_PAD):
             out = cut(da, extent, pad).load()
     except Exception as e:                                     # noqa: BLE001
         log.warning("OISST normals unavailable (%s).", e)
-        return None
+        hit = _cache_read(variant, list(extent), want_date=want, stale=True)
+        return hit[0] if hit is not None else None
     out = out.drop_vars([v for v in ("time",) if v in out.coords], errors="ignore")
     _cache_store(variant, list(extent), out, want)
     return out
@@ -267,7 +281,9 @@ def global_mean_anomaly(when, stride=4, belt=GLOBAL_BELT):
                 lat=slice(None, None, stride), lon=slice(None, None, stride)).load()
     except Exception as e:                                     # noqa: BLE001
         log.warning("global mean anomaly unavailable (%s).", e)
-        return None
+        hit = _cache_read(f"global_ssta_s{stride}_{want}", extent,
+                          want_date=want, stale=True)
+        return float(hit[0].values.reshape(-1)[0]) if hit is not None else None
     ltm = ltm.assign_coords(lat=sst.lat.values, lon=sst.lon.values)
     anom = (sst - ltm).values
     w = np.cos(np.deg2rad(sst.lat.values))[:, None] * np.ones((1, sst.lon.size))

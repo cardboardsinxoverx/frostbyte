@@ -523,13 +523,91 @@ def label_track_intervals(ax, fhrs, lons, lats, label_fn, color_fn,
                         color=color_fn(k), fontweight='bold', ha='center', va='center',
                         zorder=6.3, clip_on=True, path_effects=stroke)
 
-def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
-    """Place value callouts so none overlaps another label already on the axes, each tethered
-    to its data point by a thin leader. For every request we try, in order: the preferred
-    vertical side at growing lengths, the opposite vertical side, then diagonals both ways --
-    keeping the first placement whose text box clears every box already down. Requests are
-    processed in order, so earlier ones get first pick of the free space. Leaders start vertical
-    and only go diagonal when a point is genuinely boxed in, which is what keeps them legible.
+def register_label_fence(ax, geom):
+    """Mark a lon/lat geometry the leader-label placer should keep callouts off (a
+    watch/warning coast, a zone fill). Stored on the axes; read by
+    declutter_leader_labels(avoid_land=True)."""
+    if geom is None or getattr(geom, 'is_empty', True):
+        return
+    reg = getattr(ax, '_fb_label_fences', None)
+    if reg is None:
+        reg = []
+        ax._fb_label_fences = reg
+    reg.append(geom)
+
+
+def _label_obstacles_display(ax, renderer, clip_bb):
+    """Land (Natural Earth at COAST_RES) and registered fences, as shapely geometry in
+    DISPLAY pixels, clipped to the axes box. Returns (land, fences), either None when
+    unavailable. Projection goes through the axes' own CRS, so a dateline-recentred
+    window comes out continuous."""
+    try:
+        from shapely.geometry import box as _sbox
+        from shapely.ops import unary_union as _sunion, transform as _stransform
+    except Exception:
+        return None, None
+    _clip = _sbox(clip_bb.x0, clip_bb.y0, clip_bb.x1, clip_bb.y1)
+    _tdata = ax.transData
+
+    def _to_disp(geoms):
+        out = []
+        for g in geoms:
+            try:
+                pg = ax.projection.project_geometry(g, ccrs.PlateCarree())
+                if pg.is_empty:
+                    continue
+                dg = _stransform(lambda x, y, z=None: tuple(
+                    np.asarray(_tdata.transform(np.column_stack([x, y]))).T), pg)
+                dg = dg.intersection(_clip)
+                if not dg.is_empty:
+                    out.append(dg.simplify(0.8))
+            except Exception:
+                continue
+        if not out:
+            return None
+        try:
+            return _sunion(out)
+        except Exception:
+            return None
+
+    land = None
+    try:
+        x0, x1, y0, y1 = ax.get_extent(crs=ccrs.PlateCarree())
+        _land_feat = cfeature.NaturalEarthFeature('physical', 'land', COAST_RES)
+        _geoms = list(_land_feat.intersecting_geometries((x0 - 1, x1 + 1, y0 - 1, y1 + 1)))
+        land = _to_disp(_geoms)
+    except Exception as e:
+        print(f"[DEBUG] declutter: land fence unavailable ({type(e).__name__}); labels may sit on land.")
+    fences = None
+    _fg = getattr(ax, '_fb_label_fences', None)
+    if _fg:
+        fences = _to_disp(_fg)
+        if fences is not None:
+            fences = fences.buffer(4.0)   # a coast LINE has no area: give it a rim
+    return land, fences
+
+
+def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None, avoid_land=False):
+    """Place value callouts, each tethered to its data point by a thin leader, so they dodge
+    everything already on the map.
+
+    HARD obstacles (a callout goes on one only if nothing else is left): every text already
+    on the axes, every callout's own marker (all request anchors, not just its own), the
+    leaders of callouts already placed, and -- the other way round -- a leader that would
+    cut through a callout already placed.
+
+    SOFT obstacles (with avoid_land=True): land and the registered watch/warning fences
+    (register_label_fence). Soft because a landfalling track has NO water to put a label
+    on. Land counts only for a point that is itself over water: there any touch of land
+    (label or leader) costs a flat fee on top of the area, so a callout will not park on
+    Oahu when open water is a few points further out. A point already inland (China,
+    Texas) places as if there were no land at all -- the fences still count.
+
+    Candidates (vertical both sides, diagonals, sideways) are tried nearest-first, with
+    anything ALONG the local track axis made to look farther than it is, so callouts sit
+    perpendicular to the track (above/below an east-west track, beside a north-south
+    one), plus a small head start for vertical and for the preferred side. The first candidate clear
+    of EVERYTHING wins outright; otherwise the cheapest one does.
 
     request keys: xy=(lon,lat), text, color, fontsize; optional sign(+1 up/-1 down preferred),
                   base(starting leader length in pts), leader(bool), zorder."""
@@ -563,6 +641,7 @@ def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
             except Exception:
                 pass
     tr = ccrs.PlateCarree()._as_mpl_transform(ax)
+    _px_per_pt = fig.dpi / 72.0
 
     # KEEP EVERY LABEL ON THE MAP.
     #
@@ -582,21 +661,123 @@ def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
         _ax_bb = Bbox.from_extents(_ax_bb.x0 + _in, _ax_bb.y0 + _in,
                                    _ax_bb.x1 - _in, _ax_bb.y1 - _in)
 
+    # Every callout's marker is a hard obstacle for EVERY callout: a label parked on
+    # the next point's category dot hides the dot.
+    markers = []
+    _mr = 8.0 * _px_per_pt
+    for r in requests:            # index-aligned with requests (None = off-frame)
+        _mb = None
+        try:
+            _mx, _my = tr.transform(r['xy'])
+            if np.isfinite(_mx) and np.isfinite(_my):
+                _mb = Bbox.from_extents(_mx - _mr, _my - _mr, _mx + _mr, _my + _mr)
+        except Exception:
+            pass
+        markers.append(_mb)
+    # ...and so is every OTHER scatter marker already down (observed-track fixes, the
+    # current-position dot): a callout on the best-track dots hides the storm's history.
+    _others = []
+    _sr = 5.0 * _px_per_pt
+    for _coll in ax.collections:
+        if type(_coll).__name__ != 'PathCollection':
+            continue
+        try:
+            _offs = _coll.get_offset_transform().transform(_coll.get_offsets())
+        except Exception:
+            continue
+        for _ox, _oy in np.asarray(_offs, dtype=float).reshape(-1, 2):
+            if np.isfinite(_ox) and np.isfinite(_oy) and (
+                    _ax_bb is None or (_ax_bb.x0 <= _ox <= _ax_bb.x1 and _ax_bb.y0 <= _oy <= _ax_bb.y1)):
+                _others.append(Bbox.from_extents(_ox - _sr, _oy - _sr, _ox + _sr, _oy + _sr))
+
+    land = fences = None
+    _shp = None
+    if avoid_land and renderer is not None and _ax_bb is not None:
+        land, fences = _label_obstacles_display(ax, renderer, _ax_bb)
+    try:
+        from shapely.geometry import box as _sbox, LineString as _SLine, Point as _SPt
+        from shapely.prepared import prep as _sprep
+        _shp = (_sbox, _SLine, _SPt)
+        _land_p = _sprep(land) if land is not None else None
+        _fence_p = _sprep(fences) if fences is not None else None
+    except Exception:
+        _land_p = _fence_p = None
+    leaders = []          # placed leaders, display-space LineStrings (buffered)
+    leader_lines = []     # the same leaders, unbuffered, for the crossing test
+    placed_boxes = []     # placed callout boxes, for the leader-crossing test
+    _LAND_TOUCH = (30.0 * _px_per_pt) ** 2   # flat fee for touching land at all: a 30x30 pt patch
+
     def _inside(bb):
         return _ax_bb is None or (bb.x0 >= _ax_bb.x0 and bb.x1 <= _ax_bb.x1
                                   and bb.y0 >= _ax_bb.y0 and bb.y1 <= _ax_bb.y1)
 
-    def _overlap_area(bb):
-        """Total area `bb` shares with what is already down -- the tie-break when no
-        placement is completely clear, so the least-bad one wins instead of the
-        first one tried."""
+    def _boxes_overlap(bb, boxes):
         _tot = 0.0
-        for o in occupied:
+        for o in boxes:
             _w = min(bb.x1, o.x1) - max(bb.x0, o.x0)
             _h = min(bb.y1, o.y1) - max(bb.y0, o.y0)
             if _w > 0 and _h > 0:
                 _tot += _w * _h
         return _tot
+
+    def _leader_line(anchor, bb):
+        """Display-space leader from the anchor to the nearest point of the label box --
+        what the drawn leader (shrinkB into the text) visibly covers."""
+        ax_, ay_ = anchor
+        cx = min(max(ax_, bb.x0), bb.x1)
+        cy = min(max(ay_, bb.y0), bb.y1)
+        return (ax_, ay_, cx, cy)
+
+    def _cost(bb, anchor, own_marker, land_counts=True, dots=None):
+        """(clear, cost). Hard hits dominate; land is soft; a longer leader costs a
+        little so the nearest good spot wins among equals."""
+        hard = _boxes_overlap(bb, occupied)
+        hard += _boxes_overlap(bb, [m for m in markers if m is not None and m is not own_marker])
+        hard += _boxes_overlap(bb, _others) if _others else 0.0
+        soft = 0.0
+        if _shp is not None:
+            _b = _shp[0](bb.x0, bb.y0, bb.x1, bb.y1)
+            for L in leaders:
+                if L.intersects(_b):
+                    hard += L.intersection(_b).area
+            ax_, ay_, cx, cy = _leader_line(anchor, bb)
+            _own = _shp[1]([(ax_, ay_), (cx, cy)]) if (cx, cy) != (ax_, ay_) else None
+            if _own is not None:
+                # Only the leader's run AWAY from its own point counts: in a stalled
+                # cluster (three points 0.4 deg apart) every leader has to leave past a
+                # neighbour's dot, and that unavoidable first nick sent the current-fix
+                # label clear across the map.
+                try:
+                    _own = _own.difference(_shp[2](ax_, ay_).buffer(12.0 * _px_per_pt))
+                except Exception:
+                    pass
+            if _own is not None and not _own.is_empty:
+                # A leader through another point's dot, or across another leader, reads
+                # as the wrong tether -- on a tight track (Texas, north-south) the
+                # vertical leaders ran through two markers each.
+                if dots is not None and dots.intersects(_own):
+                    hard += 8.0 * dots.intersection(_own).length * _px_per_pt
+                for _ol in leader_lines:
+                    if _own.intersects(_ol):
+                        hard += 40.0 * _px_per_pt ** 2
+                for pb in placed_boxes:
+                    _pb = _shp[0](pb.x0, pb.y0, pb.x1, pb.y1)
+                    if _own.intersects(_pb):
+                        hard += 6.0 * _own.intersection(_pb).length * _px_per_pt
+                # A leader across an island hides it as surely as a label does (the
+                # 25/21Z leader that ran straight up the Big Island's warning coast).
+                if land_counts and _land_p is not None and _land_p.intersects(_own):
+                    soft += 0.5 * _LAND_TOUCH + 40.0 * land.intersection(_own).length
+                if _fence_p is not None and _fence_p.intersects(_own):
+                    soft += 1.5 * _LAND_TOUCH + 120.0 * fences.intersection(_own).length
+            if land_counts and _land_p is not None and _land_p.intersects(_b):
+                soft += _LAND_TOUCH + land.intersection(_b).area
+            if _fence_p is not None and _fence_p.intersects(_b):
+                soft += 3.0 * _LAND_TOUCH + 3.0 * fences.intersection(_b).area
+        clear = hard <= 0.0 and soft <= 0.0
+        _dist = math.hypot(bb.x0 + bb.width / 2 - anchor[0], bb.y0 + bb.height / 2 - anchor[1])
+        _cost.last = (hard, soft, _dist)
+        return clear, 60.0 * hard + soft + 20.0 * _dist
 
     def _lengths(base):
         """Leader lengths to try, nearest-the-preferred first: the requested length,
@@ -609,32 +790,112 @@ def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
         half. Being allowed to pull IN is what gives it somewhere to land."""
         b = int(base)
         out = [b]
-        for d in range(20, 252, 20):
+        for d in range(16, 252, 16):
             out.append(b + d)
             if b - d >= 12:                 # never let the label sit on its own marker
                 out.append(b - d)
         return out
 
-    def _cands(sign, base):
+    # Local TRACK AXIS at every point, from its nearest distinct neighbours (display
+    # space): callouts belong PERPENDICULAR to the track. An east-west track wants them
+    # above/below (vertical leaders); a north-south one (a landfall up Texas) wants them
+    # beside it -- trying vertical first there stacked the labels along the track and
+    # threaded each leader through the next point's dot.
+    _anch = []
+    for r in requests:
+        try:
+            _a = tuple(float(v) for v in tr.transform(r['xy']))
+        except Exception:
+            _a = (float('nan'), float('nan'))
+        _anch.append(_a)
+    _anch_a = np.asarray(_anch, dtype=float)
+
+    def _track_axis(i):
+        p0 = _anch_a[i]
+        if not np.all(np.isfinite(p0)):
+            return (1.0, 0.0)
+        d = np.hypot(*(_anch_a - p0).T)
+        # Neighbours at least ~30 pt off: inside a stalled cluster (NOLO's first three
+        # points sit 0.4 deg apart, stacked north-south) the nearest ones give the
+        # cluster's shape, not the track's.
+        ok = np.isfinite(d) & (d > 30.0 * _px_per_pt)
+        if not ok.any():
+            ok = np.isfinite(d) & (d > 4.0 * _px_per_pt)
+        if not ok.any():
+            return (1.0, 0.0)
+        idx = np.argsort(np.where(ok, d, np.inf))[:3]
+        idx = [j for j in idx if ok[j]]
+        pts = np.vstack([p0] + [_anch_a[j] for j in idx])
+        if len(pts) < 2:
+            return (1.0, 0.0)
+        c = pts - pts.mean(axis=0)
+        w, v = np.linalg.eigh(c.T @ c)
+        ux, uy = v[:, int(np.argmax(w))]
+        n = math.hypot(ux, uy)
+        return (ux / n, uy / n) if n > 0 else (1.0, 0.0)
+
+    def _cands(sign, base, axis=(1.0, 0.0)):
         c = []
         # vertical, preferred side then the other
         for L in _lengths(base):
             c.append((0, sign * L, 'center'))
             c.append((0, -sign * L, 'center'))
         # diagonals at widening horizontal offsets
-        for dx in (28, -28, 52, -52, 84, -84, 120, -120):
+        for dx in (28, -28, 52, -52, 84, -84, 120, -120, 170, -170):
             ha = 'left' if dx > 0 else 'right'
             for L in _lengths(base):
                 c.append((dx, sign * L, ha))
                 c.append((dx, -sign * L, ha))
+        # sideways, level with the point: what an inland or boxed-in point often needs
+        for dx in (22, -22, 48, -48, 90, -90):
+            c.append((dx, 0, 'left' if dx > 0 else 'right'))
+        # Nearest first. Trying EVERY vertical length before any diagonal meant a clear
+        # vertical 100 pt away beat a clear diagonal at 30 -- the long leaders. Vertical
+        # and the preferred side still win ties (a small head start each).
+        def _pref(cand):
+            dx, dy, _ha = cand
+            L = math.hypot(dx, dy)
+            _along = abs(dx * axis[0] + dy * axis[1]) / L if L > 0 else 0.0
+            return (L * (1.0 + 0.9 * _along) + (0.0 if dx == 0 else 6.0)
+                    + (0.0 if dy * sign > 0 else 8.0))
+        c.sort(key=_pref)
         return c
 
-    for r in requests:
+    for ri, r in enumerate(requests):
         lon, lat = r['xy']
         sign = 1 if r.get('sign', 1) >= 0 else -1
         base = float(r.get('base', 30))
         leader = r.get('leader', True)
         zo = r.get('zorder', 6.3)
+        try:
+            anchor = tuple(tr.transform((lon, lat)))
+        except Exception:
+            anchor = (0.0, 0.0)
+        own_marker = markers[ri]
+        # Land only counts for a point OVER WATER. A point already inland has nowhere
+        # better to put its words: steering them to the sea only dragged long leaders
+        # across the coast (tested over Guangdong and Texas).
+        _dots = None
+        if _shp is not None:
+            try:
+                from shapely.ops import unary_union as _sunion
+                from shapely.prepared import prep as _sprep2
+                _db = [m for m in markers if m is not None and m is not own_marker] + _others
+                # the leader starts ON its own marker: skip anything under the anchor itself
+                _db = [d for d in _db if not (d.x0 <= anchor[0] <= d.x1 and d.y0 <= anchor[1] <= d.y1)]
+                if _db:
+                    _dg = _sunion([_shp[0](d.x0, d.y0, d.x1, d.y1) for d in _db])
+                    _dots = type('_D', (), {'intersects': _sprep2(_dg).intersects,
+                                            'intersection': _dg.intersection})()
+            except Exception:
+                _dots = None
+        _land_counts = True
+        if _land_p is not None:
+            try:
+                from shapely.geometry import Point as _SPoint
+                _land_counts = not _land_p.contains(_SPoint(anchor))
+            except Exception:
+                pass
         # Text ONLY (no arrow): an annotation's window extent otherwise swallows the whole leader
         # line, inflating every box and causing false overlaps. We add the leader separately once
         # the text has found a clear spot.
@@ -645,50 +906,56 @@ def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
             ha='center', va=('bottom' if sign > 0 else 'top'), multialignment='center',
             zorder=zo, clip_on=True, path_effects=text_pe, annotation_clip=True)
         final = (0, sign * base)
+
+        def _set(dx, dy, ha):
+            ann.set_position((dx, dy))
+            ann.set_ha(ha)
+            ann.set_va('bottom' if dy > 0 else ('top' if dy < 0 else 'center'))
+
         if renderer is not None:
-            placed = False
-            best = None      # (overlap_area, (dx, dy, ha), bb) -- least-bad on-map spot
-            for (dx, dy, ha) in _cands(sign, base):
-                ann.set_position((dx, dy))
-                ann.set_ha(ha)
-                ann.set_va('bottom' if dy > 0 else 'top')
+            best = None      # (cost, (dx, dy, ha), bb) -- least-bad on-map spot
+            _won = None
+            for (dx, dy, ha) in _cands(sign, base, _track_axis(ri)):
+                _set(dx, dy, ha)
                 try:
                     bb = _pad(ann.get_window_extent(renderer))
                 except Exception:
-                    placed = True
-                    final = (dx, dy)
+                    _won = ((dx, dy, ha), None)
                     break
                 if not _inside(bb):
                     continue          # off the map: it would only be clipped
-                _ov = _overlap_area(bb)
-                if _ov <= 0.0:
-                    occupied.append(bb)
-                    placed = True
-                    final = (dx, dy)
+                clear, cost = _cost(bb, anchor, own_marker, _land_counts, _dots)
+                if clear:
+                    _won = ((dx, dy, ha), bb)
                     break
-                if best is None or _ov < best[0]:
-                    best = (_ov, (dx, dy, ha), bb)
-            if not placed:
-                # Nothing was completely clear. Take the least-overlapping spot that is
-                # still ON the map. The old fallback shoved the label a flat 250 pt to the
-                # preferred side, which on a crowded map put it through the frame -- a
-                # collision AND a truncation, which is what the top-edge callouts were.
-                if best is not None:
-                    _ov, (dx, dy, ha), bb = best
-                    final = (dx, dy)
-                    ann.set_position(final)
-                    ann.set_ha(ha)
-                    ann.set_va('bottom' if dy > 0 else 'top')
-                    occupied.append(bb)
-                else:
-                    final = (0, sign * base)      # label taller than the frame: leave it home
-                    ann.set_position(final)
-                    ann.set_ha('center')
-                    ann.set_va('bottom' if final[1] > 0 else 'top')
-                    try:
-                        occupied.append(_pad(ann.get_window_extent(renderer)))
-                    except Exception:
-                        pass
+                if best is None or cost < best[0]:
+                    best = (cost, (dx, dy, ha), bb)
+                    _best_parts = _cost.last
+            if _won is None and best is not None:
+                _won = (best[1], best[2])
+            if _won is None:
+                _won = ((0, sign * base, 'center'), None)   # taller than the frame: leave it home
+            if os.environ.get('FB_DECLUTTER_DEBUG'):     # tuning aid: where each callout went, and why
+                print(f"[declutter] {r['text'].splitlines()[0]:>8} "
+                      f"{'least-bad' if best is not None and _won[0] == best[1] and _won[1] is best[2] else 'clear'} "
+                      f"-> {_won[0]}  (hard, soft, dist) of cheapest miss = {_best_parts if best else None}")
+            (dx, dy, ha), bb = _won
+            _set(dx, dy, ha)
+            final = (dx, dy)
+            if bb is None:
+                try:
+                    bb = _pad(ann.get_window_extent(renderer))
+                except Exception:
+                    bb = None
+            if bb is not None:
+                occupied.append(bb)
+                placed_boxes.append(bb)
+                if leader and _shp is not None:
+                    ax_, ay_, cx, cy = _leader_line(anchor, bb)
+                    if (cx, cy) != (ax_, ay_):
+                        _ln = _shp[1]([(ax_, ay_), (cx, cy)])
+                        leader_lines.append(_ln)
+                        leaders.append(_ln.buffer(2.0 * _px_per_pt))
         # draw the leader from the data point to wherever the label ended up
         if leader:
             if r.get('leader_dashed_blue'):
@@ -1171,6 +1438,11 @@ _TCP_TZ_TO_UTC = {
     'AST': 4, 'ADT': 3, 'EST': 5, 'EDT': 4, 'CST': 6, 'CDT': 5,
     'MST': 7, 'MDT': 6, 'PST': 8, 'PDT': 7, 'HST': 10, 'HDT': 9,
     'GMT': 0, 'UTC': 0, 'ZULU': 0, 'Z': 0,
+    # Eastern Atlantic: NHC stamps a storm near the Cabo Verde Islands in their zone
+    # (Gonzalo AL072026 adv 8, '800 PM CVT'). Unknown here, the advisory time came back
+    # None and took the cycle reconcile + the fix's valid time down with it: the chart
+    # drew the stale 12Z OFCL behind a 21Z fix, hooking the line backward.
+    'CVT': 1, 'AZOT': 1, 'AZOST': 0,
 }
 
 # --- HELPER FUNCTIONS ---
@@ -1562,6 +1834,75 @@ def get_category_text_color(vmax_kt):
     number against its bright fill."""
     return 'white' if vmax_kt >= 137 else 'black'
 
+# ATCF storm-type codes (a-deck column 11) for a system that is no longer a tropical
+# cyclone at that tau: extratropical, post-tropical, remnant low, wave, disturbance,
+# inland, dissipating. NHC's cone graphic draws these points hollow -- white with a
+# dark letter -- and so does FrostByte: white fill, the category's own color moved to the
+# edge and letter (a cyan-rimmed D, a green-rimmed S, a gold-rimmed 1...).
+POST_TROPICAL_TYPES = frozenset({'EX', 'ET', 'PT', 'LO', 'WV', 'DB', 'IN', 'DS', 'MD'})
+POST_TROPICAL_FACE = 'white'
+POST_TROPICAL_INK = '#00BFFF'   # the legend key's rim (the TD cyan); points use their own
+
+# Subtropical depression / storm: a hybrid, so a hybrid stamp -- left half the
+# category color, right half white (between the solid tropical and hollow post-tropical).
+SUBTROPICAL_TYPES = frozenset({'SD', 'SS'})
+
+def _fhrs_of(types_by_fhr, codes):
+    out = set()
+    for fh, ty in (types_by_fhr or {}).items():
+        if str(ty or '').strip().upper() in codes:
+            try:
+                out.add(int(round(float(fh))))
+            except (TypeError, ValueError):
+                pass
+    return out
+
+def post_tropical_fhrs(types_by_fhr):
+    """{fhr: ATCF type} -> the set of integer taus that are post-tropical."""
+    return _fhrs_of(types_by_fhr, POST_TROPICAL_TYPES)
+
+def subtropical_fhrs(types_by_fhr):
+    """{fhr: ATCF type} -> the set of integer taus that are subtropical."""
+    return _fhrs_of(types_by_fhr, SUBTROPICAL_TYPES)
+
+# JTWC writes the status under a warning's position/wind lines, one line to itself:
+# 'EXTRATROPICAL' once transition is complete, 'DISSIPATED AS A SIGNIFICANT TROPICAL
+# CYCLONE OVER WATER' at the end. 'BECOMING EXTRATROPICAL' is still a tropical
+# cyclone mid-transition and stays solid -- hence the start-of-line anchor.
+_JTWC_TYPE_RE = re.compile(r'^\s*(EXTRATROPICAL|DISSIPATED\s+AS\s+A\s+SIGNIFICANT)\b', re.I)
+
+def jtwc_block_type(line):
+    """'EX' / 'DS' for a JTWC warning status line, else ''."""
+    m = _JTWC_TYPE_RE.match(line or '')
+    if not m:
+        return ''
+    return 'EX' if m.group(1).upper().startswith('EXTRA') else 'DS'
+
+def forecast_marker_style(vmax_kt, post_tropical=False, subtropical=False):
+    """(face, edge, letter color, alt face) for a track-point marker.
+    Post-tropical swaps to NHC's hollow look (white, category rim and letter);
+    subtropical is half-filled -- `alt` is the right half's face (white), else None;
+    everything else keeps its category fill with a black rim."""
+    face, _mk = get_category_color(vmax_kt)
+    if post_tropical:
+        return POST_TROPICAL_FACE, face, face, None
+    if subtropical:
+        return face, face, get_category_text_color(vmax_kt), POST_TROPICAL_FACE
+    return face, 'black', get_category_text_color(vmax_kt), None
+
+def plot_stamp(ax, lon, lat, marker, face, edge, alt, s, lw, zorder, transform):
+    """Draw one track stamp. A half-filled (subtropical) one needs plot()'s fillstyle,
+    which scatter() lacks; markersize is a diameter where scatter's s is an area, so
+    sqrt(s) keeps the two the same size."""
+    if alt is None:
+        ax.scatter(lon, lat, color=face, marker=marker, s=s, edgecolors=edge,
+                   linewidths=lw, transform=transform, zorder=zorder, clip_on=True)
+    else:
+        ax.plot([lon], [lat], linestyle='None', marker=marker, markersize=math.sqrt(s),
+                fillstyle='left', markerfacecolor=face, markerfacecoloralt=alt,
+                markeredgecolor=edge, markeredgewidth=lw, transform=transform,
+                zorder=zorder, clip_on=True)
+
 def estimate_wind_radii(V_th_kt, vmax_kt, mslp_mb, lat_deg, motion_dir_deg, motion_speed_kt):
     """Per-quadrant radius (nm) of the V_th-kt wind: NE, SE, SW, NW. Solves a Holland-style
     symmetric radius, then applies the storm-motion asymmetry PER QUADRANT by subtracting the
@@ -1822,7 +2163,8 @@ def parse_nhc_tcm_text(text):
     ctr_re  = re.compile(r'CENTER\s+(?:WAS\s+)?LOCATED\s+NEAR\s+(\d+(?:\.\d+)?)\s*([NS])\s+'
                          r'(\d+(?:\.\d+)?)\s*([EW])\s+AT\s+(\d{2})/(\d{4})Z')
     fc_re   = re.compile(r'(?:FORECAST|OUTLOOK)\s+VALID\s+(\d{2})/(\d{4})Z\s+'
-                         r'(\d+(?:\.\d+)?)\s*([NS])\s+(\d+(?:\.\d+)?)\s*([EW])')
+                         r'(\d+(?:\.\d+)?)\s*([NS])\s+(\d+(?:\.\d+)?)\s*([EW])'
+                         r'(?:\.*\s*POST-TROP(?:/(EXTRATROP|REMNT LOW))?)?')
     wind0_re = re.compile(r'MAX\s+SUSTAINED\s+WINDS\s+(\d+)\s*KT')
     windf_re = re.compile(r'MAX\s+WIND\s+(\d+)\s*KT')
     rad_re  = re.compile(r'^\s*(34|50|64)\s*KT\.*\s*(\d+)NE\s+(\d+)SE\s+(\d+)SW\s+(\d+)NW')
@@ -1864,7 +2206,7 @@ def parse_nhc_tcm_text(text):
         return None
 
     ref = diss or datetime.now(timezone.utc)
-    pts, radii, seas12 = {}, {}, None
+    pts, radii, seas12, types = {}, {}, None, {}
     init_dt, cur, mslp0 = None, None, None
     for line in up.splitlines():
         mc = ctr_re.search(line)
@@ -1891,6 +2233,8 @@ def parse_nhc_tcm_text(text):
             la = float(mf.group(3)) * (1 if mf.group(4) == 'N' else -1)
             lo = float(mf.group(5)) * (1 if mf.group(6) == 'E' else -1)
             pts[int(fh)] = [la, lo, None]
+            if mf.group(0).rstrip().endswith(('POST-TROP', 'EXTRATROP', 'REMNT LOW')):
+                types[int(fh)] = {'EXTRATROP': 'EX', 'REMNT LOW': 'LO'}.get(mf.group(7), 'PT')
             cur = int(fh)
             continue
         if cur is not None:
@@ -1915,6 +2259,12 @@ def parse_nhc_tcm_text(text):
     valid = sorted((f, v) for f, v in pts.items() if v[0] is not None and v[1] is not None)
     if len(valid) < 2:
         return None
+    # A SUBTROPICAL advisory tags only a change of state (POST-TROP...), so every
+    # untagged tau of one is still subtropical -- the a-deck's SD/SS, spelled out.
+    if cls and cls.startswith('SUBTROPICAL'):
+        for f, v in valid:
+            if f not in types:
+                types[f] = 'SS' if (v[2] is not None and v[2] >= 34) else 'SD'
     fhr  = np.array([f for f, _ in valid], dtype=float)
     lat  = np.array([v[0] for _, v in valid], dtype=float)
     lon  = np.array([v[1] for _, v in valid], dtype=float)
@@ -1931,7 +2281,9 @@ def parse_nhc_tcm_text(text):
     return {'lat': lat, 'lon': lon, 'fhr': fhr, 'vmax': vmax, 'mslp': mslp,
             'init': (init_dt or ref), 'disseminated': diss, 'radii': radii_out,
             'seas12': seas12, 'wave_ft': None, 'adv_nr': adv_nr,
-            'name': (name.title() if name else None), 'cls': cls, 'source': 'tcm'}
+            'name': (name.title() if name else None), 'cls': cls, 'source': 'tcm',
+            'types': types, 'post_trop': post_tropical_fhrs(types),
+            'subtrop': subtropical_fhrs(types)}
 
 def ofcl_atcf_from_tcm(tcm_text, storm_id, expected_cycle):
     """Synthesize a-deck OFCL rows (list of ATCF lines) for the current advisory's
@@ -1990,7 +2342,8 @@ def ofcl_atcf_from_tcm(tcm_text, storm_id, expected_cycle):
     vmax0 = parsed['vmax'][0] if np.isfinite(parsed['vmax'][0]) else 0.0
     mslp0 = parsed['mslp'][0] if np.isfinite(parsed['mslp'][0]) else 0.0
     radii = parsed.get('radii') or {}
-    pts = []   # (tau, lat, lon, vmax_kt, mslp_mb, radii_map_or_None)
+    pts = []   # (tau, lat, lon, vmax_kt, mslp_mb, radii_map_or_None, atcf_type)
+    types = parsed.get('types') or {}
     # Synoptic tau-0 fix from the history line (only when it lands exactly on the cycle).
     if init_off_h > 0:
         mh = re.search(r'AT\s+(\d{2})/(\d{4})Z\s+CENTER\s+WAS\s+LOCATED\s+NEAR\s+'
@@ -2001,23 +2354,23 @@ def ofcl_atcf_from_tcm(tcm_text, storm_id, expected_cycle):
             if h_dt == tcm_cycle:
                 h_la = float(mh.group(3)) * (1 if mh.group(4) == 'N' else -1)
                 h_lo = float(mh.group(5)) * (1 if mh.group(6) == 'E' else -1)
-                pts.append((0, h_la, h_lo, vmax0, mslp0, radii.get(0)))
+                pts.append((0, h_la, h_lo, vmax0, mslp0, radii.get(0), 'XX'))
     for i, fh in enumerate(parsed['fhr']):
         fh = int(round(fh))
         vm = parsed['vmax'][i]
         pts.append((fh + init_off_h, float(parsed['lat'][i]), float(parsed['lon'][i]),
                     (vm if np.isfinite(vm) else 0.0),
-                    (mslp0 if fh == 0 else 0.0), radii.get(fh)))
+                    (mslp0 if fh == 0 else 0.0), radii.get(fh), types.get(fh, 'XX')))
 
     basin2, num = m.group(1).upper(), m.group(2)
     dtg = f"{tcm_cycle:%Y%m%d%H}"
     lines = []
-    for tau, la, lo, vm, mp, rd in pts:
+    for tau, la, lo, vm, mp, rd, ty in pts:
         lat_s = f"{abs(la) * 10:.0f}{'N' if la >= 0 else 'S'}"
         lon_e = lo % 360.0
         lon_s = f"{lon_e * 10:.0f}E" if lon_e <= 180 else f"{(360 - lon_e) * 10:.0f}W"
         base = (f"{basin2}, {num}, {dtg}, 03, OFCL, {tau:3d}, "
-                f"{lat_s}, {lon_s}, {int(round(vm)):3d}, {int(round(mp)):4d}, XX")
+                f"{lat_s}, {lon_s}, {int(round(vm)):3d}, {int(round(mp)):4d}, {ty}")
         emitted = 0
         for thr in (34, 50, 64):
             qq = (rd or {}).get(thr)
@@ -2077,6 +2430,7 @@ async def fetch_and_plot_wwa(ax, storm_id, adv_num, session, transform):
             continue
         ax.add_geometries([_zgeom], transform, facecolor=_fc, edgecolor='black',
                           linewidth=0.5, alpha=1.0, zorder=_zo)
+        register_label_fence(ax, _zgeom)     # cone callouts keep off the painted zone
         drew = True; _n += 1
     if hazards:
         print(f"[DEBUG] WWA: {_n} zone-resolved land fill(s) drawn, "
@@ -2159,6 +2513,7 @@ async def fetch_and_plot_wwa(ax, storm_id, adv_num, session, transform):
                                 if _lit:
                                     print(f"[DEBUG] WWA: lit {_lit} islet(s) under a "
                                           f"{_evname} breakpoint segment.")
+                            register_label_fence(ax, geom)   # ...and off the breakpoint coast
                             hazards.append({'event': _evname, 'color': _color,
                                             'marine': True, 'geom': geom})
                             drew = True; _nn += 1
@@ -2744,7 +3099,7 @@ def _forecast_has_track(fc):
 RADII_DONOR_TECH_IDS = ('HFSA', 'HFAI', 'HFSB', 'HFBI', 'HWRF', 'HWFI',
                         'HMON', 'HMNI', 'CTCX', 'CTCI', 'COTC', 'COTI')
 
-def build_consensus_radii(df_a, std_hours):
+def build_consensus_radii(df_a, std_hours, anchor_dt=None):
     """Multi-model quadrant wind-radii consensus (nm; NE, SE, SW, NW) at the cone's std taus.
 
     Averages the real rad1..rad4 the vortex-resolving hurricane models publish in the a-deck
@@ -2757,6 +3112,10 @@ def build_consensus_radii(df_a, std_hours):
 
     Only each donor's freshest cycle is used, and a quadrant a model reports as 0 (no wind that
     far in that direction) is treated as missing rather than averaged in as a hard zero."""
+    # With anchor_dt (the consensus cone's init = the fix time) each row's tau is re-counted
+    # from it, so a donor from an older cycle lands on the same VALID time as the cone
+    # point it is drawn at (see align_member_to_fix).
+    _anchor = _atcf_cycle_dt(anchor_dt)
     need = ('model', 'fhr', 'rad', 'rad1', 'rad2', 'rad3', 'rad4', 'date')
     if df_a is None or len(df_a) == 0 or any(c not in getattr(df_a, 'columns', []) for c in need):
         return {}
@@ -2773,6 +3132,10 @@ def build_consensus_radii(df_a, std_hours):
         thr, tau = r['rad'], r['fhr']
         if thr not in (34.0, 50.0, 64.0) or not np.isfinite(tau):
             continue
+        if _anchor is not None:
+            _cyc = _atcf_cycle_dt(r['date'])
+            if _cyc is not None:
+                tau = float(tau) + (_cyc - _anchor).total_seconds() / 3600.0
         tau = int(round(float(tau)))
         if tau not in std:
             continue
@@ -2884,6 +3247,58 @@ def _unwrap_lons_to_ref(lons, ref):
     sequence is internally continuous."""
     a = np.asarray(lons, dtype=float)
     return ref + ((a - ref + 180.0) % 360.0) - 180.0
+
+def _atcf_cycle_dt(x):
+    """An a-deck cycle (YYYYMMDDHH int/str) or a datetime -> tz-aware UTC datetime, else None."""
+    if x is None:
+        return None
+    if isinstance(x, datetime):
+        return x if x.tzinfo else x.replace(tzinfo=timezone.utc)
+    try:
+        return datetime.strptime(str(int(float(x))), '%Y%m%d%H').replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+# A consensus member whose position at the fix time sits farther than this (deg, great-circle-
+# ish) from the fix is following some other vortex; it is left out rather than dragged onto it.
+CONSENSUS_MAX_FIX_OFFSET_DEG = 5.0
+
+def align_member_to_fix(fh, la, lo, member_init, anchor_dt, fix_lat, fix_lon):
+    """Put one consensus member on the fix's clock and the fix's position.
+
+    Every aid's fhr counts from its OWN init, and the members of a consensus come from mixed
+    cycles (00Z globals beside 06Z interpolated aids), so averaging them at the same fhr
+    averages positions 6 h apart. EP902026 (2026-09-26): the 06Z fix sat at 11.3N 97.6W and the
+    point labeled 12 h later came out at 10.8N -- south of the fix, a backward step -- because
+    most members were 00Z runs whose vortex they had analyzed near 10N.
+
+    Two corrections, the way NHC's interpolator builds its early ('I') aids:
+      * time -- fhr is re-counted from anchor_dt (the fix time): fhr + (member_init - anchor);
+      * position -- the member's position AT the fix time is shifted onto the fix, and the
+        same offset is applied to every point (NHC applies a track offset undecayed).
+    A member that doesn't reach the fix time keeps its raw positions (nothing to measure the
+    offset against); one more than CONSENSUS_MAX_FIX_OFFSET_DEG off returns None.
+    Returns (fh, la, lo) as float arrays, or None to drop the member."""
+    fh = np.asarray(fh, dtype=float)
+    la = np.asarray(la, dtype=float)
+    lo = np.asarray(lo, dtype=float)
+    _mi, _an = _atcf_cycle_dt(member_init), _atcf_cycle_dt(anchor_dt)
+    if _mi is not None and _an is not None:
+        fh = fh + (_mi - _an).total_seconds() / 3600.0
+    if not (np.isfinite(fix_lat) and np.isfinite(fix_lon)):
+        return fh, la, lo
+    ok = np.isfinite(fh) & np.isfinite(la) & np.isfinite(lo)
+    if int(ok.sum()) < 2:
+        return fh, la, lo
+    o = np.argsort(fh[ok])
+    _fh, _la, _lo = fh[ok][o], la[ok][o], lo[ok][o]
+    if not (_fh[0] <= 0.0 <= _fh[-1]):
+        return fh, la, lo
+    dlat = float(fix_lat) - float(np.interp(0.0, _fh, _la))
+    dlon = float(fix_lon) - float(np.interp(0.0, _fh, _lo))
+    if np.hypot(dlat, dlon * np.cos(np.deg2rad(float(fix_lat)))) > CONSENSUS_MAX_FIX_OFFSET_DEG:
+        return None
+    return fh, la + dlat, lo + dlon
 
 def _style_colorbar_frame(cbar, lw=2.0):
     """Rim a colorbar in the FrostByte cyan accent -- same treatment as the map frame,

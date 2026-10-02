@@ -51,8 +51,9 @@ refreshes the list) to auto-center on it---with a \menu{Source} choice, toggles 
 predicts the next microwave overpasses of the storm. \menu{Style} decides what
 \uikey{Generate} writes: \menu{Broadcast (TV)} is the full plate, banner over the map and
 color scale under it, with the plain picture saved beside it; \menu{Simple} makes the plain
-picture the product. There is no Animate switch: Generate makes the still, and the map's
-player makes the loop (Section~\ref{sec:sectormap}).
+picture the product. There is no Animate switch: the map's \uikey{Generate} menu offers the
+still and the full-resolution loop as two items, and the map's player saves the loop already
+on screen (Section~\ref{sec:sectormap}).
 
 Both overlays reach the \textbf{live sector map}, not just the file a
 \uikey{Generate} writes---so what you toggle and what you are looking at agree without
@@ -94,22 +95,50 @@ The view you are looking at is fetched as a finer sheet of its own, so leaning i
 the picture rather than magnifying it. \uikey{N} and \uikey{S} open the polar discs, and a
 double-click refits the whole planet.
 
+\textbf{The whole planet comes first.} Nothing sharpens until the world underneath is
+whole: every tile of the globe's base on disk, each built from every satellite that should
+be drawing over its ground. Until then the bar's status reads ``Loading the full
+globe---\emph{n} of \emph{m} base tiles, sharpening waits\ldots'' rather than ``Live'', and the
+missing tiles are built first. A tile made while a bird was down---a Meteosat outage, say---no
+longer passes for fresh once that bird is back; it is rebuilt, rather than left to end
+GOES-19's faded limb in a hard line against the Meteosat disc. If three passes still cannot
+finish the base, the hold lifts rather than keep the view at world resolution for good.
+
+A launch opens on the last session's sky if it is under two hours old, with its own valid
+time, and fetches the current one at once. The base behind it, if every tile is whole and
+under two hours old (four over the ground only Meteosat sees), goes up without waiting on the
+network and refreshes behind the window. A first launch, or a base with a hole in it or past
+that age, still waits for the base to be built.
+
 \begin{optbox}[The globe's bar]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{Imagery} & The full-color satellite mosaic---GeoColor from GOES-East, GOES-West and Himawari, and each Meteosat's own full-color view---merged at the seam where two birds are equally foreshortened. On by default.\\
 \textbf{Style} & The flat map's whole product menu: \menu{Sandwich (Vis + IR)}, FrostByte's own composite (GeoColor with the Clean IR enhancement over the cold tops), plain \menu{GeoColor}, the RGB recipes, and the single bands. Each bird draws its own version of the pick---Himawari by its own band numbers, a Meteosat from its narrower menu---and a bird with no equivalent falls back to GeoColor.\\
 \uikey{Radar} & Live reflectivity over the imagery: NOAA MRMS over the US, RainViewer's worldwide composite everywhere else, one color table for both. On by default.\\
 \uikey{Hazards} & Every active NWS watch, warning and advisory, the SPC watch boxes and mesoscale discussions, and the convective outlook, as polygons the hover can name. US only; off by default.\\
-\uikey{Loop} & Plays the imagery and the echoes as time-matched frames, as deep, as far apart and as fast as the rail's loop controls say, holding on the newest frame. Off by default: the first fetch after you switch it on builds the back frames and takes a few minutes, and after that only the newest frame is built.\\
+\uikey{Loop} & Plays the imagery and the echoes as time-matched frames, as deep, as far apart and as fast as the rail's loop controls say, holding on the newest frame. Off by default: the first fetch after you switch it on builds the back frames and takes a few minutes, and after that only the newest frame is built. The frames run on one clock---ten minutes, or thirty whenever Meteosat-9's Indian Ocean view is on screen, since it scans every fifteen---and a frame that any bird in view has no scan of its own for, one missing from its feed or not published yet, is left out rather than filled with that bird's last picture, so every cloud in view moves every step. A loop ends about twenty minutes behind the clock, and an hour and a half to two with Meteosat-9 in view, whose live service runs well over an hour late.\\
 \uikey{Sectors} & The sector chooser. The imagery dims and every bird's sector boxes come up---an index of regions first, then a region's own sectors---and clicking one sets the rail to it (switching birds if it has to), flies the camera there, and puts the boxes away. \uikey{Esc} backs out one level at a time.\\
-\uikey{Generate} & The same render the flat map's \uikey{Generate} makes, from the same rail.\\
-\uikey{Now}, \uikey{Save}, \uikey{Enlarge} & Refresh now instead of waiting a few minutes for the next one; save the globe as a \textbf{picture}---a credited plate of what is on screen, the same as every other \uikey{Save} on a product bar; or give the globe a window of its own, which keeps refreshing and follows you between the two pages.\\
+\uikey{Now} & Refresh now instead of waiting a few minutes for the next one.\\
+\uikey{Save} & A menu. \menu{Screenshot} is a credited plate of exactly what is on screen, at once, keyed only for what it draws---no jet key, since this globe traces no jet axes. \menu{Full-res product} is the same render the flat map's \uikey{Generate} makes, from the same rail, and on the \menu{Satellite} page \menu{Full-res animation} renders the loop frame by frame.\\
+\uikey{Enlarge} & Give the globe a window of its own, which keeps refreshing and follows you between the two pages. \uikey{Put back}, or closing the window, returns it to the tab.\\
 \end{tabularx}
 \end{optbox}
 
 \noindent
 Picking a box on the flat sector map aims the globe too, so it is already facing that
 ground the next time you bring it forward.
+
+\textbf{The bars read the ground under the pointer.} The radar ladder and the imagery's ramp
+along the bottom each carry the marker the flat map's key does (Section~\ref{sec:sectormap}):
+a white rule edged in black standing across the bar at the value under the cursor, the number
+on a tag beneath it. The radar bar names the $5$\,dBZ bin (``35--40'', or $\geq 75$ past the
+top of the table). On the Sandwich and the thermal bands the ramp gives a brightness
+temperature from measured values that travel beside the picture at half its resolution,
+decoded the first time you hover, so the first reading on a new sheet trails the pointer by a
+beat; the reflective bands read their gray. Where a Meteosat's own rendering carries the
+picture, nothing measured stands behind it and the ramp stays bare, and GeoColor and the RGB
+recipes have no ramp to mark. Pointing at a bar itself reads nothing, and no save carries the
+marker.
 
 \begin{tipbox}
 \textbf{A globe you come back to is the globe you left.} Leaving the tab, or popping the
@@ -170,7 +199,28 @@ SLIDER already colored in CIRA's palette, so on the map and the globe the water 
 and IR imagery used to sit under a FrostByte ladder that described none of it. The three water
 vapor bands, ozone ($9.6$\,\textmu m) and the $10.3$ and $11.2$\,\textmu m windows are now
 redrawn from brightness temperature through the same color scale the key is built from. A
-band whose tiles arrive without their raw counts keeps CIRA's picture.
+band whose tiles arrive without their raw counts keeps CIRA's picture. The Sandwich's ladder
+is its tint alone, in the colors the map paints: the IR table from $-110$ to $-20\,\degC$,
+the span the tint covers. Warmer than that the picture is plain GeoColor.
+
+\begin{tipbox}
+\textbf{The key reads the pixel under the pointer.} Point anywhere on the map and a white
+rule edged in black stands on the ladder at that pixel's value, with the number on a
+tag beside it. On the thermal bands and the Sandwich it is the brightness temperature to a
+tenth of a degree, read from the measured counts behind the frame on screen and never from
+its color: the IR table repeats white, black and its grays at several temperatures, and the
+Sandwich multiplies its tint into GeoColor, so a color alone cannot say which temperature it
+is. The visible and other reflective bands read their own gray as the relative brightness
+their ladder is marked in. On a loop the marker follows the frame under a resting cursor; the
+first reading on a frame can take a moment while its numbers are read off the tiles already
+on disk.
+
+Where nothing measured stands behind the picture, the marker stays off rather than guess:
+the RGB recipes (a chip key has no rungs), a product showing GeoColor in its place,
+EUMETSAT's own Meteosat pictures, a thermal band that arrived as CIRA's colored picture, and
+a visible pixel with an echo or a lightning mark over it. The marker is on screen only---no
+saved frame, GIF or MP4 carries it.
+\end{tipbox}
 
 \subsection{Finding a sector: index, then region}
 
@@ -220,7 +270,7 @@ choosing a sector for.
 \textbf{Transport} & Play/pause, step either way by the frame interval, jump to first or last, and a scrubber you can drag in real time.\\
 \textbf{Mode} & A toggle between a straight loop and a rocker that bounces at the ends.\\
 \textbf{Readout} & Frame \emph{i\,/\,n} with that frame's own timestamp---the point of scrubbing is knowing what you are looking at.\\
-\uikey{Generate} & Everything that leaves the pane, in one menu. Under \emph{Make the product}, \menu{Generate the full product\ldots} renders this view properly---the full plate or the plain picture, per \menu{Style}---and files it in the output tree and on the Preview tab. Under \emph{Keep what's on screen}, \menu{This frame (PNG)}, \menu{The loop (animated GIF)} and \menu{The loop (MP4)} save what is already loaded, in seconds.\\
+\uikey{Generate} & Everything that leaves the pane, in one menu. Under \emph{Make the product}, \menu{Generate the full product\ldots} renders this view properly---the full plate or the plain picture, per \menu{Style}---and files it in the output tree and on the Preview tab; on the satellite map, \menu{Generate the animation\ldots} renders the loop frame by frame at full resolution, as deep and as fast as the rail's loop controls say, and files an MP4 beside the frames. Under \emph{Keep what's on screen}, \menu{This frame (PNG)}, \menu{The loop (animated GIF)} and \menu{The loop (MP4)} save what is already loaded, in seconds.\\
 \end{tabularx}
 \end{optbox}
 
@@ -235,11 +285,18 @@ and a plus either side of the frames per second ($10$ to start).
 \begin{tipbox}
 \textbf{The map refreshes itself, at the instrument's pace.} While it is on screen the
 map reloads on its own---about every five minutes, the cadence GOES re-scans the CONUS
-sector on. A view that fits inside that scan is drawn from it and its loop steps five
-minutes a frame; wider views---full disk, the Meteosat birds, Himawari---come off the
-ten- or fifteen-minute scans those instruments actually run, because polling faster than
-the sky changes just spends requests on frames that have not moved. The timer runs only
-while the map is visible.
+sector on. The timer runs only while the map is visible.
+
+A loop runs on \textbf{one clock}, the whole map at once. It steps five minutes a frame only
+where GOES's five-minute scan covers every bird's share of the map---on a composite, each
+bird's part of the blend. Otherwise every bird comes off its full disk, ten minutes a frame:
+a CONUS-wide view, the West Coast and Southwest, Mexico, Canada, and a floater that crosses
+the scan's edge all loop at ten. Where one bird's scan covers the whole map and the other
+only paints a sliver along the crossover---composite Texas, the Central and Southern
+Plains---the lead bird draws it alone and the loop stays at five. Before, the part of the
+map the five-minute scan missed held still for a frame and then jumped while the rest moved.
+Wider views---full disk, the Meteosat birds, Himawari---come off the ten- or fifteen-minute
+scans those instruments actually run.
 \end{tipbox}
 
 \begin{tipbox}
@@ -348,7 +405,7 @@ feed from its AWS bucket.
 \textbf{Correlation Coefficient} & Tilts 1--4.\\
 \textbf{Specific Differential Phase} & Tilts 1--4.\\
 \textbf{Precipitation} & \uikey{1 hour} and \uikey{Storm Total}.\\
-\textbf{Other Products} & \uikey{VIL}, \uikey{Echo Tops}, \uikey{VWP} (the VAD wind profile, drawn as a time-height wall of barbs), and \uikey{HHC} (the hybrid hydrometeor classification).\\
+\textbf{Other Products} & \uikey{VIL}, \uikey{Echo Tops}, \uikey{VWP} (the VAD wind profile, drawn as a time-height wall of barbs), \uikey{HHC} (the hybrid hydrometeor classification), and \uikey{Nowcast}: the newest reflectivity scan carried forward on the motion of the last five, one frame every five minutes to an hour out, each wearing the warnings in effect at its own time. It is extrapolation and says so---where what is on the scope will be, nothing about a cell that has not formed. A lone scan, or a still one, is carried unmoved and the bar says so.\\
 \end{tabularx}
 \end{optbox}
 
@@ -367,10 +424,37 @@ correlation coefficient. Each product family keeps its own floor. Moving it does
 render anything: the scans already carry what they need, and the picture changes as you
 drag. The hydrometeor classification and the VWP have no scale and ignore it.
 
+\textbf{Reading a gate.} Point at the scan and a white rule edged in black stands on that
+pane's key at the value of the gate under the cursor, with the number on a tag in the
+product's unit, and a $\geq$ where the gate is past the top of the scale. It is read from the
+scan's own values, not its colors, and it follows the loop under a resting cursor. A gate the
+threshold has hidden reads nothing, the way it shows nothing, and the hydrometeor
+classification and the VWP, having no scale, have no marker. It is on screen only: a saved
+loop does not carry it.
+
 \menu{Select Number of Images} sets how many scans the loop holds---$6$, $12$, $24$, $48$,
 $96$ or $200$, at roughly six minutes a scan; for VWP, how many volume scans wide the wall
-is. \menu{FPS} paces the loop ($8$ to start), and \emph{Warnings}, on by default, draws the
-active NWS watch, warning and advisory polygons on every scan.
+is. \menu{FPS} is a slider on its own row, $1$ to $30$ with the rate written beside it ($8$
+to start); it moves a playing loop at once, and the loop plays at the rate asked---the next
+frames are decoded ahead on worker threads, so a deep loop with every layer on no longer
+settles at the dozen frames a second the drawing used to allow. \emph{Warnings}, on by
+default, draws the NWS watch, warning and advisory polygons as rims, and they \textbf{trail
+the loop}: each scan wears the alerts that were in effect at its own time, read from the
+NWS alert history, so a tornado warning issued at the end of the loop is not on the storm
+an hour before anyone warned it, and one that ran out mid-loop leaves when it ran out. The
+newest scan, while it is under fifteen minutes old, takes the moment it is drawn, so a
+warning out since that scan shows now. The map and the range rings are drawn once for the
+view and reused; each polygon is stamped from a copy, so a coastal storm's thousands of zone
+polygons slow neither the loop nor the pointer.
+
+\emph{Smooth}, beside it and off to start, draws a Level II or Level III scan as a continuous
+field instead of blocks, the smoothed look GR2Analyst offers. Each pixel blends the four gate
+centers around it and is colored after the blend, so every color is still on the scale. A
+pixel counts as echo only where at least half of it is, so an echo's edge stays where the
+blocks put it, with the corners rounded off, and radials more than about one and a half
+spacings apart are not bridged. The threshold and the hover read the smoothed field. Like
+\emph{Warnings} it re-renders the scans, and a flip back replays them from cache; the
+hydrometeor classification and the VWP always draw one way.
 
 There is no Generate in this mode, and nothing is written to the output tree unless you
 save a loop or a cross-section yourself (\textbf{Save}, below). Picking a product \textbf{loads} it into the
@@ -382,7 +466,7 @@ play/pause, forward and fit
 buttons, a scrub track, and the frame count. Scroll to zoom, drag to pan, double-click to
 reset; the zoom holds while the loop plays, while new scans land, and when you change only
 the image count or \emph{Warnings}. While the pane is on screen it checks for new scans
-every five minutes. The bar under the scan names the volume coverage pattern and the
+every two minutes. The bar under the scan names the volume coverage pattern and the
 operating mode, and the scans are drawn for the pane's own shape: a wide pane gets more
 map east and west rather than black bars, with town names and the scale at true size.
 The pop-out button in the player row takes the radar out into its own window, the way a quad view
@@ -396,6 +480,8 @@ wants a whole screen; closing that window puts it back.
 \uikey{!} & The radar's latest status message---an NWS outage or free-text notice.\\
 \textbf{Share} & Copy the scan on screen as an image, or copy the College of DuPage link for the same view.\\
 \textbf{Save} & Save the loop: choose how many of the loaded scans (the newest are kept), then \uikey{GIF} or \uikey{MP4} for one animated loop, or \uikey{ZIP} for the scans as PNGs. A threshold you have set rides along, and so do the lightning, the storm marks and any placefiles you have on (Section~\ref{sec:nexradoverlays}). This, and the cross-section's own save, are the only things in this mode that write a file to the output tree.\\
+\textbf{Probe} ($\oplus$) & Arms a click on the main pane (a drag still pans). The click's spot is read off the Level II volume nearest the scan on screen, from the cache alone, at every tilt on disk: reflectivity, velocity and spectrum width in knots, ZDR, CC, KDP and the beam's height above the radar, one row a tilt, RF where the gate folded. The readout sits inside the pane where you clicked and says so when no volume is cached within eight minutes. Press it again to put it away.\\
+\textbf{Key} & A key to every symbol the \emph{Storms} layer draws (Section~\ref{sec:fbstorms}), each row drawn by the same code that draws the pane, so it cannot drift. Its \uikey{$\times$} hides it, and FrostByte remembers whether it was up.\\
 \textbf{Cross-section} & The rising diagonal at the foot of the strip. Press it, then drag a line across the scan: the Level II volume behind the scan on screen is sliced along that line (Section~\ref{sec:nexradl2}). Press it again to cancel.\\
 \end{tabularx}
 \end{optbox}
@@ -412,7 +498,11 @@ sends them. KDP is derived by FrostByte from $\Phi_{DP}$ over a $5$\,km fit. The
 progress comes from Unidata's companion chunks bucket as each cut finishes, so the newest
 frame does not wait for the volume to close, and each frame is stamped with its own cut's
 start time rather than the volume's. A volume is downloaded only as far as the cut you asked
-for, so a low tilt does not pay for the whole volume.
+for, so a low tilt does not pay for the whole volume. Under SAILS and MESO-SAILS the radar
+comes back to the lowest tilt once or twice mid-volume, and the loop draws a frame for every
+pass, so Level II velocity keeps pace with the Level III reflectivity beside it instead of
+updating every other scan; a pass the radar has not made yet is drawn by the next
+catch-up.
 
 \textbf{Level II: Select Tilt (\degree)} picks the elevation, $0.5\degree$ through
 $19.5\degree$. The tilt is linked: every Level II pane steps to the volume's nearest cut
@@ -426,7 +516,7 @@ the TDWRs send no Level II to AWS.
 \begin{optbox}[The Level II Analysis band]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{Dealias} & Velocity with the folds unfolded, at the picked tilt.\\
-\uikey{SRV} & Dealiased velocity less a storm motion, at the picked tilt. The \textbf{Storm motion} box under the band sets it: leave it empty for the Bunkers right mover off the RAP (or GFS) column at the radar for that hour, or type \texttt{DIR/KT}, the direction it comes \emph{from}---\texttt{240/35} is from $240\degree$ at $35$\,kt. The SRV cross-section uses the same motion.\\
+\uikey{SRV} & Dealiased velocity less a storm motion, at the picked tilt. The \textbf{Storm motion} box under the band sets it: leave it empty for the Bunkers right mover off the RAP (or GFS) column at the radar for that hour, or type \texttt{DIR/KT}, the direction it comes \emph{from}---\texttt{240/35} is from $240\degree$ at $35$\,kt---or \texttt{cell}, the picked storm's own motion from the tracking product (Bunkers until one is picked; a new pick reloads the SRV panes). The SRV cross-section uses the same motion.\\
 \uikey{Tops}, \uikey{VIL}, \uikey{VILD} & Column products off the whole volume: $18$\,dBZ echo tops, VIL, and VIL density.\\
 \uikey{MESH}, \uikey{POSH} & Maximum expected hail size and the probability of severe hail, off the whole volume with the model's $0\,\degC$ and $-20\,\degC$ heights at the radar.\\
 \end{tabularx}
@@ -455,8 +545,8 @@ cube and opens it in a \textbf{3D Radar Volume} window of its own, on the moment
 showing. The gridding runs in the background---about thirteen seconds cold on a live
 volume---and a volume already gridded reopens at once. The window's bar picks the moment (any
 of the seven), the box (\menu{120 km box} to \menu{460 km box}, \menu{300 km box} to start; the
-voxel count is capped, so a smaller box is a finer one), and \uikey{Newest volume} grids the latest
-scan.
+voxel count is capped at sixteen million, so a smaller box is a finer one---$0.66$\,km columns
+in the $300$\,km box), and \uikey{Newest volume} grids the latest scan.
 
 \begin{optbox}[Inside the 3D page]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
@@ -472,7 +562,9 @@ scan.
 The page draws in WebGL where it can. Where there is none---FrostByte runs its web views
 without the GPU when the GPU check fails or there is no display, and the browser then offers
 no WebGL at all---it ray-marches the same cube on the CPU instead, with the same looks,
-camera and map, and says so on the page: coarser, and slower to turn.
+camera and map, and says so on the page. It is coarser while it turns; held still, it
+re-draws at the window's full resolution a band of rows at a time, in about a second and a
+half.
 
 \subsection{Lightning, storms and placefiles}
 \label{sec:nexradoverlays}
@@ -485,10 +577,41 @@ carry them.
 \begin{optbox}[Pane overlays]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \emph{Lightning} & GOES GLM flashes, every flash in the five minutes up to each scan, colored purple (oldest) through red to yellow (newest), with the earliest, middle and latest flash times at the pane's foot. The bird is whichever GOES has the radar nearest its sub-satellite point; past GLM's reach there is none, and the bar says so. The bar also says when flashes are being fetched and how many are drawn, and newer granules reach every scan already up as they arrive.\\
-\emph{Storms} & The radar's own storm attributes: each cell's track, past positions and the $15$--$60$-minute forecast, MDA mesocyclones and TVSs, as icons over every pane. Beside the scan, a sortable \textbf{Storm cells} table---\menu{dBZ max}, \menu{Hgt kft}, \menu{Top kft}, the hail columns, \menu{Meso}, \menu{TVS}, \menu{Motion}, \menu{Az/Ran}---and, for the cell you pick, when it reaches the towns in its path and your saved location watches (Chapter~\ref{ch:interactive}). The live feed carries the tracking and mesocyclone products; the hail index and TVS products left it in 2022, so the hail columns fill only when a feed still has them, while the TVS column comes from the mesocyclone product. A cell's top is the same volume's enhanced echo top.\\
+\emph{Storms} & The radar's own storm attributes and FrostByte's own detections (Section~\ref{sec:fbstorms}): each cell's track, past positions and the $15$--$60$-minute forecast, MDA mesocyclones, FrostByte's tornado vortex and rotation signatures off Level II with their trails, the timing zones on rotating cells, and the hour's rotation and hail swaths, as icons over every pane. Beside the scan, a sortable \textbf{Storm cells} table---\menu{TDS FB}, \menu{dBZ max}, \menu{Hgt kft}, \menu{Top kft}, the hail columns, \menu{Meso}, \menu{TVS}, \menu{Motion}, \menu{Az/Ran}---and, for the cell you pick, when it reaches the towns in its path and your saved location watches (Chapter~\ref{ch:interactive}). The live feed carries the tracking and mesocyclone products; the hail index and TVS products left it in 2022, so the hail columns fill only when a feed still has them. A cell's top is the same volume's enhanced echo top.\\
 \uikey{Placefiles\ldots} & GRLevelX placefiles---Spotter Network, IEM's storm attributes and warning tracks, any chaser or station feed. The manager adds one by URL (or a local file path), switches it on or off and removes it, and \menu{Suggested} offers public feeds that need no key: \menu{Spotter Network positions}, \menu{IEM Level III storm attributes}, \menu{IEM warning tracks (TIME...MOT...LOC, TOR+SVR)} and \menu{IEM SPC watches by county}. IEM asks that its non-government data not go on air without the provider's permission.\\
 \end{tabularx}
 \end{optbox}
+
+\subsection{Storms: FrostByte's own detections}
+\label{sec:fbstorms}
+
+The radar's own tornado vortex signature left the public feed in 2022, and the TVS column
+of its mesocyclone product fires rarely---on the Amarillo radar one evening with twenty-odd
+tornado warnings out it named one in half an hour. So with \emph{Storms} on, FrostByte
+runs a detector of its own on the newest Level II volumes, the way a forecaster reads a
+couplet off the velocity display: the lowest five velocity cuts are dealiased, the
+strongest inbound and outbound gates across the beam within about a kilometer of each
+other make a couplet, couplets near a tracked storm and on echo are chained up through the
+cuts, and a circulation that is deep and in rain is named. The methods and thresholds are
+in the \uikey{Theory \& Math} reference. A detection costs a few seconds and reads only the
+front of the volume, the same file the Level II velocity pane grows.
+
+\begin{optbox}[What the Storms layer draws]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{TVS and rotation} & A red triangle rimmed white is FrostByte's TVS: $70$\,kt across the couplet, $50$ on its lowest cut, deep. A yellow ring rimmed white is \textbf{rotation}: a $40$\,kt couplet through three cuts, the mesocyclone-scale spin that keeps a supercell tracked between the volumes it has a TVS on. Each storm's TVSs through the last hour trail behind it. A couplet that stays put while its storm moves---a wind farm, a clutter target---is dropped, and each radar remembers its fixed spots, so the farm never flashes on a night's first volume.\\
+\textbf{Debris} & The TVS triangle with a black ball in it: a tornadic debris signature, low correlation coefficient inside strong echo around the couplet on the lowest two cuts---lofted debris, a tornado on the ground whatever the couplet's strength. It leads the table's \menu{TDS FB} column, and the panel says so: \emph{debris lofted (CC 0.61)}.\\
+\textbf{Timing zones} & A cone off each rotating cell's motion, cut every fifteen minutes to the hour, with the times in Z and the towns in its path with their ETAs. It starts at the cell's \emph{circulation}---FrostByte's TVS or rotation, else the radar's TVS, else its mesocyclone---rather than the cell's centroid, which can sit several kilometers off, and the panel says which. A mesocyclone or rotation earns its zone only once the same storm has rotated on an earlier volume within fifteen minutes; a TVS or debris earns it at once. The picked cell always gets its cone, blue until the rotation holds. Rims only, orange for a storm with a TVS.\\
+\textbf{Swaths} & Under everything, translucent squares binned to half a kilometer: every gate of the lowest cut whose couplet reached $40$\,kt over the last hour (yellow, orange, red by knots) and every column whose MESH reached three-quarters of an inch (three greens by inch), from the hour's volumes behind the frame. The radar's own, at once, where MRMS's rotation tracks run minutes behind at mosaic resolution. The \emph{Swaths} box beside the storm table turns them off.\\
+\textbf{Follow} & A box beside the storm table: the picked cell's circulation stays centered in every pane as the loop plays, at the zoom you are at.\\
+\textbf{Cell trends} & Under the table, one sparkline a line for the picked cell back through the volumes the pane holds---max dBZ and its height, echo top, hail probability, mesocyclone rank and FrostByte's couplet strength---with the latest value written out.\\
+\textbf{Alerts} & Each volume's rotating cells are put against your saved location watches (Chapter~\ref{ch:interactive}): a place inside a cell's timing zone is notified once per radar, place and cell, again when the threat escalates or twenty minutes on, and as critical for a TVS or debris.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+A click on a cell or its TVS picks it. The storm layer is drawn once per view into a
+sprite and reused while the loop plays, so a pane with fifty haloed labels still runs at
+the slider's rate; a saved loop carries the zones, trails and swaths.
 
 \noindent
 Placefiles follow the GR Place File Specification: titles, refresh intervals, the distance
@@ -513,8 +636,8 @@ global composite, and a couple of dozen more) for the RainViewer worldwide compo
 line under the picker says which of the two feeds you are about to draw and how often it
 updates: about every two minutes for MRMS, every ten for the worldwide composite. Pick a
 \textbf{product}, leave \emph{Warnings} on to overlay NWS watch/warning polygons, and
-\uikey{Generate} from the map's menu or the globe's bar. The echoes draw over a terrain
-hillshade in both engines.
+\uikey{Generate} from the map's menu, or \menu{Full-res product} under the globe's
+\uikey{Save}. The echoes draw over a terrain hillshade in both engines.
 
 \subsection{The radar map has three levels}
 
@@ -553,9 +676,14 @@ map splits each SPC sector into a $2\times2$, $3\times3$ or $4\times4$ grid of b
 \end{optbox}
 
 \noindent
-Each severe family wears its own color table and unit on the rendered frame and on the live
-map alike. A product a mosaic does not publish is refused before anything is fetched, and
-only reflectivity and QPE are recolored for winter precipitation type.
+Each severe family wears its own color table and unit on the rendered frame. The live map
+previews reflectivity whatever the product---moving echoes are what an animating map is
+for---and it now carries a key: the NWS table in its $5$\,dBZ bins, one flat color each,
+pointed at the top for the black past $75$\,dBZ and square at the foot, since nothing under
+$5$ is drawn. The satellite map's marker (Section~\ref{sec:sectormap}) stands on the bin
+under the pointer, its tag naming the span: ``35--40'', or ``75+''. A product a mosaic does
+not publish is refused before anything is fetched, and only reflectivity and QPE are
+recolored for winter precipitation type.
 
 \shot[0.72]{radar_mrms.png}{MRMS base reflectivity over CONUS, with cities and warning
 polygons---the still that \protect\uikey{Generate} writes. For a loop, play it on the map

@@ -736,8 +736,26 @@ def _run_stamp_text():
     A forecast's sub-bar shows the VALID time, so the run is the official clock
     that isn't on the chart yet. None until a fetcher has resolved a cycle, and
     read at DRAW time (wm.RUN_STAMP_HOOK, installed in main) because that is
-    the first moment every frame has one."""
-    return f"{MODEL.upper()} INIT {RUN_DT:%H}Z" if RUN_DT is not None else None
+    the first moment every frame has one.
+
+    A BLENDED frame names both runs -- 'RRFS/GFS INIT 12Z', or each model's
+    own cycle when the tier's is not the base's. It said only the base's
+    while the RRFS drew most of the frame, and read as a GFS-only chart
+    (Evan, 2026-09-28: "it only says GFS at the top")."""
+    if RUN_DT is None:
+        return None
+    base = f"{MODEL.upper()} INIT {RUN_DT:%H}Z"
+    tier = None
+    if VALID_DT is not None and blend_label():
+        tier = _tier_run_cache.get(
+            (BLEND_TIER_MODEL,
+             VALID_DT.replace(minute=0, second=0, microsecond=0)))
+    if not tier:
+        return base
+    name = BLEND_TIER_MODEL.upper()
+    if tier[0] == RUN_DT:
+        return f"{name}/{MODEL.upper()} INIT {RUN_DT:%H}Z"
+    return f"{name} INIT {tier[0]:%H}Z/{base}"
 
 
 def _banner_run_stamp():
@@ -751,6 +769,29 @@ def _banner_run_stamp():
 
 _DSNAME_RE = re.compile(r'(\d{8})_(\d{4})')
 
+# THE GFS, HOURLY, UNDER THE BLEND. UCAR's 0.25 degree collection -- the road
+# every GFS chart here reads -- carries the run every THIRD hour, so the CONUS
+# Blend, whose base is the GFS, was snapped onto F000, F003, F006... and its
+# RRFS tier, which posts every hour to F060, lost two frames in three. Evan,
+# 2026-09-28: "i thought the RRFS would give it one step instead of three
+# steps until 60 hours out". NOMADS posts the same run EVERY hour to F120, so
+# a Blend frame between UCAR's steps reads its base off those files instead
+# (GFS_HOURLY_ON, set per frame in main's _set_hour; _gfs_hourly_hour says
+# which hours). Same model, same cycle, same name on the chart: only the
+# road changes, and it is the .idx road the RRFS and the AIGFS already ride,
+# because the grib filter's precipitation reader walks the NAM nest's 3-hour
+# buckets and the GFS file carries a run total ('0-7 hour acc') beside its
+# 6-hour-resetting bucket (checked against the live .idx, 2026-09-28).
+GFS_HOURLY = dict(
+    kind='nomads_filter', ua_stride=1, max_fhr=120, cycles=(0, 6, 12, 18),
+    omega=True,           # VVEL on every mandatory level, as UCAR's has
+    idx=dict(prs='gfs.t{hh:02d}z.pgrb2.0p25.f{fhr:03d}',
+             sfc='gfs.t{hh:02d}z.pgrb2.0p25.f{fhr:03d}'),
+    file_tpl='gfs.t{hh:02d}z.pgrb2.0p25.f{fhr:03d}',
+    pub='https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/'
+        'gfs.{ymd}/{hh:02d}/atmos/')
+GFS_HOURLY_ON = False   # this frame's GFS is read off GFS_HOURLY
+
 
 def _md():
     """The active model's table -- its DOMAIN's, where it has one.
@@ -759,17 +800,25 @@ def _md():
     grids (the RRFS: CONUS and Alaska at 3 km, Hawaii and Puerto Rico at
     2.5 km). MODEL_DOMAIN is set from the sector in main(), and the overlay
     here is what makes every fetcher follow -- they all read `_md()` for the
-    file names, so none of them has to know."""
+    file names, so none of them has to know. The GFS's hourly road under the
+    Blend (GFS_HOURLY) is an overlay of the same kind."""
     md = MODELS[MODEL]
     over = (md.get('domains') or {}).get(MODEL_DOMAIN or '')
-    return dict(md, **over) if over else md
+    if over:
+        md = dict(md, **over)
+    if MODEL == 'gfs' and GFS_HOURLY_ON:
+        md = dict(md, **GFS_HOURLY)
+    return md
 
 
 def _model_tag():
     """MODEL for anything that keys by it -- the disk caches above all. The
     domain belongs in that key: the ak and conus files of one cycle hold the
     same variables at the same hour over different ground, so without it the
-    second one asked for would be served the first one's bytes."""
+    second one asked for would be served the first one's bytes. So does the
+    GFS's hourly road: its crop is not UCAR's."""
+    if MODEL == 'gfs' and GFS_HOURLY_ON:
+        return 'gfs.1h'
     return MODEL if not MODEL_DOMAIN else f"{MODEL}.{MODEL_DOMAIN}"
 
 
@@ -1185,6 +1234,16 @@ _ISO_DPT = 'Dewpoint_temperature_isobaric'
 # (MODEL, level) -> {'times': [datetime...], 'fields': {name: float32 [t,y,x]},
 #                    'lat2d': ..., 'lon2d': ...}
 _TR_CACHE = {}
+# ...and the HEIGHTS-ONLY windows (wm.UA_WANT_FIELDS == ('hgt',)), kept
+# apart: a full window answers a heights-only ask, never the other way --
+# a window of heights alone served to a product wanting the winds would be
+# a chart of zeros. Same (MODEL, level) keys, so the prefetch child can
+# replay these under the channel too.
+_TR_CACHE_HGT = {}
+
+
+def _ua_heights_only():
+    return tuple(wm.UA_WANT_FIELDS or ()) == ('hgt',)
 HOURS_SPAN = None   # (first_valid, last_valid); set by main() for multi-hour runs
 
 
@@ -1521,6 +1580,10 @@ def _iso_request_groups(level):
     hgt_lv = md.get('hgt_plevels')
     hgt_here = (not hgt_lv) or (level in hgt_lv)
     split_rh = bool(md.get('rh_own_levels'))
+    if _ua_heights_only():
+        # the thickness lines read nothing else (wm.UA_WANT_FIELDS); a
+        # level not posting its own heights still brackets them below
+        return ([[_Z]] if hgt_here else []), hgt_here, hgt_lv
     groups = []
     if hgt_lv:
         if hgt_here:
@@ -1645,6 +1708,18 @@ def _ncss_open(raw):
     return data
 
 
+def _ncss_coords(data, ref_shape):
+    """One NCSS reply's grid as (lon2d, lat2d) on ``ref_shape``, or
+    (None, None) when the reply carries no coordinate variables."""
+    for cand in ('lat', 'latitude'):
+        if cand in data.variables:
+            lat = _unmask(data.variables[cand][:])
+            lon = _unmask(data.variables['lon' if cand == 'lat'
+                                         else 'longitude'][:])
+            return _meshgrid_coords(lon, lat, ref_shape)
+    return None, None
+
+
 def _ncss_covers(data, time_sel):
     """Does this isobaric reply hold what was asked of it? A window has to
     reach its far end, an hour has to BE that hour (NCSS hands back the
@@ -1671,9 +1746,12 @@ def _thredds_load(level):
       fetch_thredds_upper later derives RH from specific humidity instead."""
     md = _md()
     key = (MODEL, level)
+    only_hgt = _ua_heights_only()
     rangemode = bool(HOURS_SPAN) and md.get('range_cache', True)
     if rangemode and key in _TR_CACHE:
-        return _TR_CACHE[key]
+        return _TR_CACHE[key]          # a full window answers either ask
+    if rangemode and only_hgt and key in _TR_CACHE_HGT:
+        return _TR_CACHE_HGT[key]
     time_sel = 'range' if rangemode else (VALID_DT if VALID_DT is not None else None)
 
     fields, times, lat2d, lon2d = {}, None, None, None
@@ -1718,34 +1796,37 @@ def _thredds_load(level):
             elif v.shape[0] != nt:
                 v = np.repeat(v[:1], nt, axis=0)
             fields[name] = v
-        if lat2d is None:
-            for cand in ('lat', 'latitude'):
-                if cand in data.variables:
-                    lat = _unmask(data.variables[cand][:])
-                    lon = _unmask(data.variables['lon' if cand == 'lat'
-                                                 else 'longitude'][:])
-                    ref = next(iter(fields.values()))
-                    lon2d, lat2d = _meshgrid_coords(lon, lat, ref.shape[-2:])
-                    break
+        if lat2d is None and fields:
+            lon2d, lat2d = _ncss_coords(
+                data, next(iter(fields.values())).shape[-2:])
 
-    if fields and not hgt_here:
+    if not hgt_here and (fields or only_hgt):
         # Height for a level HGT's own set doesn't carry (HRRR 925): log-p
         # interpolate between the bracketing levels it DOES carry. Geopotential
         # is near-linear in ln(p) over one mandatory-level gap, so the error is
         # a few metres — versus plotting 850 heights under a 925 title.
+        # Heights alone (the thickness lines) asked for nothing else at this
+        # level, so the bracket replies are the whole answer: the time axis
+        # and the grid come off them too.
         lo_p = min((p for p in hgt_lv if p > level), default=None)   # below
         hi_p = max((p for p in hgt_lv if p < level), default=None)   # above
-        nt = max(len(times or [0]), 1)
 
         def _z_at(pb):
+            nonlocal times, lat2d, lon2d
             try:
                 dat, _ = _ncss_fetch([_Z], pb, time_sel)
                 if dat is None or _Z not in dat.variables:
                     return None
                 v = _unmask(dat.variables[_Z][:]).astype('float32')
                 v = v.reshape((-1,) + v.shape[-2:])
+                if times is None:
+                    times = _ncss_times(dat) or None
+                nt = max(len(times or [0]), 1)
                 idx = np.clip(np.arange(nt), 0, v.shape[0] - 1)
-                return v[idx]
+                v = v[idx]
+                if lat2d is None:
+                    lon2d, lat2d = _ncss_coords(dat, v.shape[-2:])
+                return v
             except Exception as e:
                 logging.warning(f"    Bracket height fetch at "
                                 f"{int(pb / 100)} hPa failed: {e}")
@@ -1772,7 +1853,7 @@ def _thredds_load(level):
     entry = {'times': times or [], 'fields': fields,
              'lat2d': lat2d, 'lon2d': lon2d}
     if rangemode:
-        _TR_CACHE[key] = entry
+        (_TR_CACHE_HGT if only_hgt else _TR_CACHE)[key] = entry
         span = f"{entry['times'][0]:%d %HZ}..{entry['times'][-1]:%d %HZ}"                if entry['times'] else "?"
         logging.info(f"    Cached {md['label']} {int(level/100)} hPa window "
                      f"({len(entry['times'])} times, {span}); further frames "
@@ -1821,6 +1902,16 @@ def fetch_thredds_upper(level):
     hgt = sl('Geopotential_height_isobaric')
     temp = sl('Temperature_isobaric')
     rh = sl(_ISO_RH)
+    if _ua_heights_only():
+        # heights alone were asked for: stand in zeros for the rest, as the
+        # 3 km fetcher does (the gridder masks on temperature and the
+        # feather mixes every field), and say nothing about humidity
+        z = np.zeros_like(hgt)
+        u, v = sl('u-component_of_wind_isobaric'), sl('v-component_of_wind_isobaric')
+        return {'lat': entry['lat2d'], 'lon': entry['lon2d'], 'hgt': hgt,
+                'u': z if u is None else u, 'v': z if v is None else v,
+                'temp': z if temp is None else temp,
+                'rh': z if rh is None else rh}
     if rh is None and temp is not None:
         dpt = sl(_ISO_DPT)
         if dpt is not None:
@@ -1858,19 +1949,90 @@ def fetch_thredds_upper(level):
 NOMADS_CGI = 'https://nomads.ncep.noaa.gov/cgi-bin/'
 
 
-def _nomads_resolve_run(need_fhr=0):
+# The hour the active NOMADS cycle has posted THROUGH when it was taken
+# part-posted (see _nomads_resolve_run); None when the whole ask is on the
+# wire. main() drops the hours past it and announces them as ANIM_PENDING.
+POSTED_TO = None
+
+
+def _rota_lane():
+    """Is this process a fan rota lane? The rota sets FB_FRAMES_LIVE, and it
+    is the one caller that can file part of a piece and ask for the rest."""
+    return bool(os.environ.get("FB_FRAMES_LIVE"))
+
+
+def _nomads_hour_posted(run, fhr):
+    """Is this cycle's file for hour ``fhr`` on NOMADS? HEADs the .idx."""
+    md = _md()
+    args = _nomads_path_args(run, fhr)
+    url = (md['pub'].format(**args)
+           + md['file_tpl'].format(**args) + '.idx')
+    return _nomads_posted(url, run)
+
+
+def _nomads_posted(url, run, tries=2):
+    """Is this index on NOMADS? A yes is kept on disk: a posted file does
+    not unpost within the cache's window, and every worker, lane and
+    prefetch child of a fan used to HEAD it again for every hour."""
+    ck = _fc_cache().key('nomads', run, 'posted', {'url': url}, ext='ok')
+    if ck and _fc_cache().lookup(ck, min_bytes=1):
+        return True
+    try:
+        def go():
+            return requests.head(url, timeout=20,
+                                 allow_redirects=True).status_code
+        # unpaced by this process: the machine-wide gate meters the host
+        ok = _retry(go, 'NOMADS probe', tries=tries, pace=False) == 200
+    except Exception:                                         # noqa: BLE001
+        return False
+    if ok and ck:
+        _fc_cache().store(ck, b'1', min_bytes=1)
+    return ok
+
+
+def _nomads_posted_to(run, lo, hi, step):
+    """The last hour of ``run`` on the wire, knowing ``lo`` is posted and
+    ``hi`` is not: a binary search of .idx HEADs on the model's ladder, so a
+    24-hour piece costs five probes, not twenty-four."""
+    lo, hi = int(lo), int(hi)
+    while hi - lo > step:
+        mid = lo + ((hi - lo) // 2) // step * step
+        if mid <= lo:
+            break
+        if _nomads_hour_posted(run, mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _nomads_resolve_run(need_fhr=0, first_fhr=None):
     """Newest cycle whose file FOR THE HOUR BEING ASKED is posted (probe the
     tiny .idx). The first hour used to stand for the whole run, which is true
     of a model that lands all at once and false of one that posts for two
     hours: the GEFS mean's F000 is up long before its F108, and "latest"
     picked a cycle that could not answer the chart. Only models read down the
     .idx road are asked about the far hour; the filter models keep the probe
-    they have always had."""
-    global RUN_DT
+    they have always had.
+
+    IN A ROTA LANE, PART OF A CYCLE IS WORTH HAVING. The rota builds a fan a
+    piece at a time, each piece resolving 'Latest' for itself, and refuses a
+    piece drawn off an older cycle than the hours already filed. So while the
+    12Z RRFS was posting (F033 up at 1431Z) its F013-F036 piece resolved to
+    the 06Z, was refused, and waited ten minutes -- twice -- with twenty-one
+    of its hours on the wire the whole time (Evan, 2026-10-01: "its stuck
+    loading"). A lane that asks for a window whose FIRST hour the newest
+    cycle has posted takes that cycle, finds how far it reaches
+    (_nomads_posted_to -> POSTED_TO), and main() files what is there and
+    announces the rest as pending. Every other caller keeps the old answer:
+    a hand-run loop wants the cycle that has its last hour."""
+    global RUN_DT, POSTED_TO
     md = _md()
+    POSTED_TO = None
     probe = md.get('first_fhr', 0)
-    if md.get('idx') and need_fhr:
-        step = max(1, _feed_step(int(need_fhr)))
+    partial = _rota_lane() and first_fhr is not None and need_fhr
+    step = max(1, _feed_step(int(need_fhr))) if need_fhr else 1
+    if (md.get('idx') or partial) and need_fhr:
         probe = max(probe, min(int(need_fhr) // step * step, md['max_fhr']))
     now = datetime.now(timezone.utc)
     for back in range(0, 2):
@@ -1879,18 +2041,19 @@ def _nomads_resolve_run(need_fhr=0):
             run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
             if run > now - timedelta(hours=2):
                 continue
-            args = _nomads_path_args(run, probe)
-            url = (md['pub'].format(**args)
-                   + md['file_tpl'].format(**args) + '.idx')
-            try:
-                def go():
-                    return requests.head(url, timeout=20, allow_redirects=True).status_code
-                if _retry(go, 'NOMADS probe', tries=2) == 200:
-                    RUN_DT = run
-                    logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ} (NOMADS)")
-                    return
-            except Exception:
-                continue
+            if _nomads_hour_posted(run, probe):
+                RUN_DT = run
+                logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ} (NOMADS)")
+                return
+            first = max(int(md.get('first_fhr', 0) or 0), int(first_fhr or 0))
+            if partial and first < probe and _nomads_hour_posted(run, first):
+                RUN_DT = run
+                POSTED_TO = _nomads_posted_to(run, first, probe, step)
+                logging.info(f"{md['label']} cycle: {run:%Y-%m-%d %HZ} "
+                             f"(NOMADS), posted through F{POSTED_TO:03d} so "
+                             f"far -- the hours past it are left for the "
+                             f"next ask rather than drawn off an older run.")
+                return
     raise RuntimeError(f"No recent {md['label']} cycle reachable on NOMADS.")
 
 
@@ -1957,10 +2120,16 @@ def _cached_series_ok(times):
 # against a model with no filter CGI is answered from the file's .idx sidecar:
 # one line a message (number:offset:date:VAR:level:time:), so the switches
 # become a match on VAR and level, and the matches become byte ranges.
+# The whole column goes by two names in NCEP's indexes -- and in ONE file:
+# the GFS's pgrb2.0p25 posts PWAT at 'entire atmosphere (considered as a
+# single layer)' and TCDC at plain 'entire atmosphere' (checked 2026-09-28) --
+# so a request for either spelling matches both.
+_IDX_WHOLE_COLUMN = ('entire atmosphere (considered as a single layer)',
+                     'entire atmosphere')
 _IDX_LEVEL_ALIASES = {
-    'entire atmosphere': 'entire atmosphere (considered as a single layer)',
-    'entire atmosphere \\(considered as a single layer\\)':
-        'entire atmosphere (considered as a single layer)',
+    'entire atmosphere': _IDX_WHOLE_COLUMN,
+    'entire atmosphere (considered as a single layer)': _IDX_WHOLE_COLUMN,
+    'entire atmosphere \\(considered as a single layer\\)': _IDX_WHOLE_COLUMN,
 }
 # MSLP goes by three names across NCEP's models; a request for one is a
 # request for whichever this model posts (the RRFS posts MSLET).
@@ -2000,14 +2169,27 @@ def _idx_entries(url):
     statistical siblings of it."""
     if url in _IDX_TEXT:
         return _IDX_TEXT[url]
-
-    def go():
-        r = requests.get(url + '.idx', timeout=60)
-        r.raise_for_status()
-        return r.text
+    # Kept on disk as well as in this process: NCEP writes the index after
+    # the file, so a posted index never changes, and every frame worker,
+    # prefetch child and lane of the same hour used to spend a NOMADS slot
+    # reading it again.
+    ck = _fc_cache().key('nomads', RUN_DT, 'idx', {'url': url}, ext='txt')
+    text = None
+    if ck:
+        raw = _fc_cache().lookup(ck, min_bytes=16)
+        if raw:
+            text = raw.decode('ascii', 'replace')
+    if text is None:
+        def go():
+            r = requests.get(url + '.idx', timeout=60)
+            r.raise_for_status()
+            return r.text
+        text = _retry(go, 'NOMADS index')
+        if ck and text:
+            _fc_cache().store(ck, text.encode('ascii', 'replace'), min_bytes=16)
 
     rows = []
-    for ln in _retry(go, 'NOMADS index').splitlines():
+    for ln in text.splitlines():
         part = ln.split(':')
         if len(part) >= 6 and part[1].isdigit():
             rows.append([part[3], part[4], int(part[1]), None, part[5],
@@ -2018,10 +2200,10 @@ def _idx_entries(url):
     return _IDX_TEXT[url]
 
 
-def _nomads_idx_blob(extra_params, fhr):
-    """The messages a filter request names, by byte range -> raw GRIB bytes.
-    Whole-domain messages: nothing crops them server-side, so _grib_subset
-    does it after the decode, as it does for the ECMWF files."""
+def _idx_plan(extra_params, fhr):
+    """[(url, off, end|None)]: the byte ranges a filter request names on the
+    .idx road, in file order, neighbours within _IDX_GAP already one span.
+    The index reads are the only requests this makes."""
     md = _md()
     levels, wanted = set(), set()
     for k, v in extra_params.items():
@@ -2029,7 +2211,7 @@ def _nomads_idx_blob(extra_params, fhr):
             continue
         if k.startswith('lev_'):
             lev = k[4:].replace('_', ' ')
-            levels.add(_IDX_LEVEL_ALIASES.get(lev, lev))
+            levels.update(_IDX_LEVEL_ALIASES.get(lev, (lev,)))
         elif k.startswith('var_'):
             wanted.update(_IDX_VAR_ALIASES.get(k[4:], (k[4:],)))
     # '_time_re' narrows by the index's time column, for the one case a
@@ -2057,7 +2239,7 @@ def _nomads_idx_blob(extra_params, fhr):
     # is downloaded once, from the file that also has the rest of the set.
     probe_both = bool(md.get('idx_probe_both'))
     seen = set()
-    out = []
+    jobs = []
     for which, is_prs in (('prs', True), ('sfc', False)):
         levs = (set(levels) if probe_both else
                 {l for l in levels
@@ -2091,18 +2273,356 @@ def _nomads_idx_blob(extra_params, fhr):
             else:
                 spans.append([off, end])
         for off, end in spans:
-            def go(off=off, end=end):
-                r = requests.get(url, timeout=180, headers={
-                    'Range': f"bytes={off}-{'' if end is None else end - 1}"})
-                r.raise_for_status()
-                return r.content
-            out.append(_retry(go, 'NOMADS byte range'))
-    blob = b''.join(out)
+            jobs.append((url, off, end))
+    return jobs
+
+
+def _nomads_idx_blob(extra_params, fhr):
+    """The messages a filter request names, by byte range -> raw GRIB bytes.
+    Whole-domain messages: nothing crops them server-side, so _grib_subset
+    does it after the decode, as it does for the ECMWF files."""
+    md = _md()
+    jobs = _idx_plan(extra_params, fhr)
+    # The machine-wide NOMADS gate (fb_nomads, hooked into requests) meters
+    # the host, so the ranges here go unpaced by this process. Nothing is
+    # left running on return: the engine forks after frame 0.
+    blob = b''.join(_idx_pull_spans(jobs)) if jobs else b''
     if not blob.startswith(b'GRIB'):
+        asked = sorted(k[4:] for k in extra_params if k.startswith('var_'))
+        at = sorted(k[4:].replace('_', ' ') for k in extra_params
+                    if k.startswith('lev_'))
         raise RuntimeError(f"{md['label']}: the index for F{int(fhr):03d} "
-                           f"lists none of {sorted(wanted)} at "
-                           f"{sorted(levels)}.")
+                           f"lists none of {asked} at {at}.")
     return blob
+
+
+_IDX_MULTI_MAX = 32     # ranges in one request (Apache's own cap is 200)
+_IDX_MULTI_OK = True    # cleared when the server answers a multi-range ask
+                        # with something else; then one range a request
+
+
+def _idx_pull_spans(jobs):
+    """[(url, off, end|None)] -> the bytes of each, in order.
+
+    ONE REQUEST A FILE. The NOMADS gate meters requests, not bytes, and a
+    Blend frame spent a slot on each of its ~17 ranges while the wire sat at
+    a third of the line. A file's spans go down together ('Range: bytes=a-b,
+    c-d, ...' -> 206 multipart/byteranges; NOMADS answers it, probed
+    2026-10-02). A server that answers with anything else gets the ranges
+    one at a time, as before, and is remembered for the process."""
+    if not jobs:
+        return []
+    out = [None] * len(jobs)
+    by_url = {}
+    for i, (url, _off, _end) in enumerate(jobs):
+        by_url.setdefault(url, []).append(i)
+
+    def one(i):
+        url, off, end = jobs[i]
+
+        def go(off=off, end=end):          # defaults: tests read the range here
+            r = requests.get(url, timeout=180, headers={
+                'Range': f"bytes={off}-{'' if end is None else end - 1}"})
+            r.raise_for_status()
+            return r.content
+        return _retry(go, 'NOMADS byte range', pace=False)
+
+    def whole_file(url, idx):
+        if len(idx) > 1 and _IDX_MULTI_OK:
+            for k in range(0, len(idx), _IDX_MULTI_MAX):
+                chunk = idx[k:k + _IDX_MULTI_MAX]
+                parts = _idx_pull_multi(
+                    url, [(jobs[i][1], jobs[i][2]) for i in chunk])
+                if parts is None:
+                    break
+                for i, b in zip(chunk, parts):
+                    out[i] = b
+        for i in idx:
+            if out[i] is None:
+                out[i] = one(i)
+
+    if len(by_url) <= 1:
+        for url, idx in by_url.items():
+            whole_file(url, idx)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(4, len(by_url))) as ex:
+            list(ex.map(lambda kv: whole_file(*kv), by_url.items()))
+    return out
+
+
+def _idx_pull_multi(url, spans):
+    """[(off, end|None)] of one file, in ONE request -> [bytes] in the same
+    order; None when the server would not (nothing of its reply is read: a
+    200 here is the whole file), or did not cover a span."""
+    global _IDX_MULTI_OK
+    hdr = 'bytes=' + ', '.join(
+        f"{off}-{'' if end is None else end - 1}" for off, end in spans)
+
+    def go():
+        r = requests.get(url, timeout=180, headers={'Range': hdr},
+                         stream=True)
+        try:
+            ctype = str((getattr(r, 'headers', None) or {})
+                        .get('Content-Type', '') or '')
+            if (getattr(r, 'status_code', None) != 206
+                    or 'multipart/byteranges' not in ctype.lower()):
+                return None, None
+            m = re.search(r'boundary="?([^";]+)"?', ctype)
+            return r.content, (m.group(1) if m else None)
+        finally:
+            try:
+                r.close()
+            except Exception:                                 # noqa: BLE001
+                pass
+    body, boundary = _retry(go, 'NOMADS byte ranges', pace=False)
+    if body is None or not boundary:
+        _IDX_MULTI_OK = False
+        logging.info("NOMADS answered a multi-range request with something "
+                     "else; asking one range at a time.")
+        return None
+    parts = _split_byteranges(body, boundary)
+    out = []
+    for off, end in spans:
+        for a, b, total, data in parts:
+            if a <= off and (b + 1 >= end if end is not None
+                             else total is not None and b + 1 >= total):
+                out.append(data[off - a:None if end is None else end - a])
+                break
+        else:
+            return None
+    return out
+
+
+def _split_byteranges(body, boundary):
+    """A multipart/byteranges body -> [(first, last, total|None, bytes)],
+    one per part, by its Content-Range."""
+    out = []
+    sep = b'--' + str(boundary).encode('ascii', 'replace')
+    pos = 0
+    while True:
+        i = body.find(sep, pos)
+        if i < 0:
+            break
+        i += len(sep)
+        if body[i:i + 2] == b'--':
+            break                          # the closing boundary
+        h_end = body.find(b'\r\n\r\n', i)
+        if h_end < 0:
+            break
+        head = body[i:h_end].decode('ascii', 'replace')
+        m = re.search(r'Content-Range:\s*bytes\s+(\d+)-(\d+)/(\d+|\*)',
+                      head, re.I)
+        if not m:
+            break
+        a, b = int(m.group(1)), int(m.group(2))
+        total = int(m.group(3)) if m.group(3).isdigit() else None
+        start = h_end + 4
+        out.append((a, b, total, body[start:start + (b - a + 1)]))
+        pos = start + (b - a + 1)
+    return out
+
+
+# What this process asked the NOMADS roads for, as (hours from FHR, params,
+# box). Frame 0 fills it; the next piece's prefetch child replays it over
+# its own hours (_prefetch_child), the way the THREDDS windows and the ECMWF
+# requests are replayed -- the NOMADS models had nothing replayed, so every
+# piece of a NAM nest or RRFS fan started cold and every worker fetched its
+# own frame.
+_NOMADS_REQS = []
+
+
+_WIN_RE = re.compile(r'(\d+)-(\d+) (hour|day) acc')
+
+
+def _time_re_relative(time_re, fhr):
+    """A window regex spelled in hours ('^6-12 hour acc fcst$' asked at
+    F012, '^(0-24 hour acc|0-1 day acc)' at F024) -> the same window as a
+    template relative to `fhr`: a list of literal pieces and (from, to,
+    unit) offsets in hours. None when nothing in it names an hour (the
+    run-total pattern '0-\\d+ ... acc' goes as it is)."""
+    s = str(time_re or '')
+    if not _WIN_RE.search(s):
+        return None
+    out, pos = [], 0
+    for m in _WIN_RE.finditer(s):
+        if m.start() > pos:
+            out.append(s[pos:m.start()])
+        a, b, unit = int(m.group(1)), int(m.group(2)), m.group(3)
+        if unit == 'day':
+            a, b = a * 24, b * 24
+        out.append((a - int(fhr), b - int(fhr), unit))
+        pos = m.end()
+    if pos < len(s):
+        out.append(s[pos:])
+    return out
+
+
+def _time_re_at(rel, fhr):
+    """The template back as the window regex for hour `fhr`. A 'day'
+    alternative that does not fall on whole days at this hour is spelled
+    as a pattern that matches nothing, so the alternation still parses."""
+    out = []
+    for piece in rel:
+        if isinstance(piece, str):
+            out.append(piece)
+            continue
+        da, db, unit = piece
+        a, b = int(fhr) + da, int(fhr) + db
+        if unit == 'day':
+            out.append(f'{a // 24}-{b // 24} day acc'
+                       if a % 24 == 0 and b % 24 == 0 else '(?!)')
+        else:
+            out.append(f'{a}-{b} hour acc')
+    return ''.join(out)
+
+
+def _record_params_at(params, fhr):
+    """A recorded request's params as the fetcher will spell them at hour
+    `fhr`: a window kept relative ('_time_rel') is spelled for this hour,
+    so the batch files it under the key the fetcher then asks for."""
+    rel = params.get('_time_rel')
+    if rel is None:
+        return params
+    out = {k: v for k, v in params.items() if k != '_time_rel'}
+    out['_time_re'] = _time_re_at(rel, fhr)
+    return out
+
+
+def _note_nomads_request(extra_params, fhr, box):
+    try:
+        d = int(fhr) - int(FHR)
+    except (TypeError, ValueError):
+        return
+    params = dict(extra_params)
+    # A window spelled for THIS hour ('4-5 hour acc fcst') is kept relative
+    # to it, so the next piece's prefetch and the frame batch can ask for
+    # the same window at their own hours (before 2026-10-02 it was skipped,
+    # and every rain window went down alone).
+    rel = _time_re_relative(params.get('_time_re'), fhr)
+    if rel is not None:
+        params['_time_rel'] = rel
+        del params['_time_re']
+    rec = (d, params, dict(box) if box else None, _model_tag())
+    if rec not in _NOMADS_REQS:
+        _NOMADS_REQS.append(rec)
+
+
+def _nomads_replayable(tag=None):
+    """The recorded requests the prefetch child may ask for another hour,
+    as (d, params, box): those made as model `tag` (every model's when
+    None). A window is recorded RELATIVE to its hour ('_time_rel', see
+    _note_nomads_request) and goes; a `_time_re` that still spells one
+    hour's window outright is that hour's alone and is skipped; the
+    run-total pattern ('0-\\d+ ... acc') names no hour and goes."""
+    out = []
+    for d, params, box, rtag in _NOMADS_REQS:
+        if tag is not None and rtag != tag:
+            continue
+        if re.search(r'\d+-\d+', str(params.get('_time_re') or '')):
+            continue
+        out.append((d, params, box))
+    return out
+
+
+def _nomads_replay_plan():
+    """{model tag: [(d, params, box)]} -- what frame 0 asked each model for,
+    the base's and the tier's apart, so the prefetch child can ask each
+    under the right one."""
+    plan = {}
+    for tag in {r[3] for r in _NOMADS_REQS}:
+        recs = _nomads_replayable(tag)
+        if recs:
+            plan[tag] = recs
+    return plan
+
+
+_IDX_BATCHED = set()    # (model tag, cycle, hour) this process pulled as one
+
+
+def _idx_key(extra_params, fhr):
+    """The disk-cache key of one .idx-road request at one hour."""
+    md = _md()
+    return _fc_cache().key(_model_tag(), RUN_DT, 'grib',
+                           dict(extra_params, fhr=int(fhr), road='idx',
+                                **({'mem': _IDX_MEMBER}
+                                   if md.get('members') else {})),
+                           ext='grib2')
+
+
+def _nomads_idx_batch(fhr):
+    """Every request frame 0 recorded for this model at this hour, pulled as
+    ONE multi-range request a file and filed under each request's own key,
+    so the frame's fetchers find theirs on disk.
+
+    The gate meters requests: a Blend surface frame asked its two models
+    for MSLP, two heights, the precipitation types and the rain window one
+    request each, ~17 slots a frame at 1.8 a second, which was most of a
+    61-hour fan. Once per (model, cycle, hour) in this process; frame 0 of
+    a cold fan has nothing recorded yet and goes field by field."""
+    tag = _model_tag()
+    mark = (tag, str(RUN_DT), int(fhr))
+    if mark in _IDX_BATCHED or FHR is None:
+        return
+    _IDX_BATCHED.add(mark)
+    want = []
+    for d, params, box, rtag in _NOMADS_REQS:
+        if rtag != tag or int(FHR) + int(d) != int(fhr):
+            continue
+        if re.search(r'\d+-\d+', str(params.get('_time_re') or '')):
+            continue
+        params = _record_params_at(params, fhr)
+        ck = _idx_key(params, fhr)
+        if not ck:
+            continue
+        hit = _fc_cache().lookup(ck, min_bytes=64)
+        if hit is not None and hit.startswith(b'GRIB'):
+            continue
+        try:
+            jobs = _idx_plan(params, fhr)
+        except Exception:                                     # noqa: BLE001
+            continue        # the field's own request will say what is wrong
+        if jobs:
+            want.append((ck, jobs))
+    if sum(len(j) for _ck, j in want) < 2:
+        return                           # nothing to put together
+    by_url = {}
+    for _ck, jobs in want:
+        for url, off, end in jobs:
+            by_url.setdefault(url, set()).add((off, end))
+    merged = []                          # [url, off, end]: one entry a range
+    for url, spans in by_url.items():
+        for off, end in sorted(spans, key=lambda s: (s[0], s[1] is None,
+                                                      s[1] or 0)):
+            last = merged[-1] if merged and merged[-1][0] == url else None
+            if last and last[2] is not None and off - last[2] <= _IDX_GAP:
+                last[2] = None if end is None else max(last[2], end)
+            else:
+                merged.append([url, off, end])
+    try:                                 # one request a file, files abreast
+        got = _idx_pull_spans([tuple(m) for m in merged])
+    except Exception as e:                                    # noqa: BLE001
+        logging.info(f"    F{int(fhr):03d}: the frame's fields did not "
+                     f"come down together ({e}); one at a time.")
+        return
+    parts = {}                           # url -> [(off, end, bytes)]
+    for (url, a, b), blob in zip(merged, got):
+        parts.setdefault(url, []).append((a, b, blob))
+    for ck, jobs in want:
+        pieces = []
+        for url, off, end in jobs:
+            for a, b, blob in parts.get(url, ()):
+                if a <= off and (b is None or (end is not None and end <= b)):
+                    pieces.append(blob[off - a:None if end is None
+                                       else end - a])
+                    break
+            else:
+                pieces = None
+                break
+        if pieces:
+            blob = b''.join(pieces)
+            if blob.startswith(b'GRIB'):
+                _fc_cache().store(ck, blob, min_bytes=64)
 
 
 def _nomads_grib_blob(extra_params, fhr, box=None):
@@ -2114,40 +2634,69 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
     190. `box` overrides the standard CONUS window for callers that know the
     map area up front — worth doing when the request is 26 levels deep."""
     md = _md()
+    _note_nomads_request(extra_params, fhr, box)
     if md.get('idx'):
-        ck = _fc_cache().key(_model_tag(), RUN_DT, 'grib',
-                             dict(extra_params, fhr=int(fhr), road='idx',
-                                  **({'mem': _IDX_MEMBER}
-                                     if md.get('members') else {})),
-                             ext='grib2')
+        ck = _idx_key(extra_params, fhr)
         hit = _fc_cache().lookup(ck, min_bytes=64)
         if hit is not None and hit.startswith(b'GRIB'):
             logging.info(f"    Reusing the cached F{int(fhr):03d} GRIB "
                          f"({len(hit) / 1e6:.1f} MB).")
             return hit
+        _nomads_idx_batch(fhr)
+        hit = _fc_cache().lookup(ck, min_bytes=64)
+        if hit is not None and hit.startswith(b'GRIB'):
+            logging.info(f"    F{int(fhr):03d} came down with the frame's "
+                         f"other fields ({len(hit) / 1e6:.1f} MB).")
+            return hit
         blob = _nomads_idx_blob(extra_params, fhr)
         _fc_cache().store(ck, blob, min_bytes=64)
         return blob
     box = box or BOX
-    params = {'file': md['file_tpl'].format(hh=RUN_DT.hour, fhr=int(fhr)),
-              'dir': md['dir_tpl'].format(ymd=RUN_DT.strftime('%Y%m%d')),
-              'subregion': '',
-              'leftlon': box['west'], 'rightlon': box['east'],
-              'toplat': box['north'], 'bottomlat': box['south']}
-    params.update(extra_params)
+    params = _filter_params(extra_params, fhr, box)
 
     # Immutable once the cycle is posted, and this CGI is the per-frame cost of
     # every NOMADS product (one request per hour, no range trick available), so
     # it is the fetch that most repays a disk cache.
-    ck = _fc_cache().key(_model_tag(), RUN_DT, 'grib',
-                         {k: v for k, v in params.items() if k != 'dir'},
-                         ext='grib2')
+    ck = _filter_key(params)
     hit = _fc_cache().lookup(ck, min_bytes=64)
     if hit is not None and hit.startswith(b'GRIB'):
         logging.info(f"    Reusing the cached F{int(fhr):03d} GRIB "
                      f"({len(hit) / 1e6:.1f} MB) instead of downloading it "
                      f"again.")
         return hit
+    _nomads_filter_batch(fhr, box)
+    hit = _fc_cache().lookup(ck, min_bytes=64)
+    if hit is not None and hit.startswith(b'GRIB'):
+        logging.info(f"    F{int(fhr):03d} came down with the frame's other "
+                     f"fields ({len(hit) / 1e6:.1f} MB).")
+        return hit
+    blob = _filter_fetch(params)
+    _fc_cache().store(ck, blob, min_bytes=64)
+    return blob
+
+
+def _filter_params(extra_params, fhr, box):
+    """The grib-filter CGI's query for one request at one hour over `box`."""
+    md = _md()
+    params = {'file': md['file_tpl'].format(hh=RUN_DT.hour, fhr=int(fhr)),
+              'dir': md['dir_tpl'].format(ymd=RUN_DT.strftime('%Y%m%d')),
+              'subregion': '',
+              'leftlon': box['west'], 'rightlon': box['east'],
+              'toplat': box['north'], 'bottomlat': box['south']}
+    params.update(extra_params)
+    return params
+
+
+def _filter_key(params):
+    return _fc_cache().key(_model_tag(), RUN_DT, 'grib',
+                           {k: v for k, v in params.items() if k != 'dir'},
+                           ext='grib2')
+
+
+def _filter_fetch(params):
+    """One grib-filter request -> raw GRIB bytes (retried, metered by the
+    machine-wide NOMADS gate through the requests hook)."""
+    md = _md()
 
     def go():
         r = requests.get(NOMADS_CGI + md['filt'], params=params, timeout=180)
@@ -2156,10 +2705,108 @@ def _nomads_grib_blob(extra_params, fhr, box=None):
             snippet = r.content[:200].decode('utf-8', 'replace')
             raise RuntimeError(f"NOMADS filter returned non-GRIB reply: {snippet}")
         return r.content
+    return _retry(go, 'NOMADS grib filter')
 
-    blob = _retry(go, 'NOMADS grib filter')
-    _fc_cache().store(ck, blob, min_bytes=64)
-    return blob
+
+def _split_grib_messages(blob):
+    """A GRIB2 file's bytes -> [bytes] one message each, by the length in
+    each indicator section; None if the bytes are not a clean run of them."""
+    out, pos, n = [], 0, len(blob)
+    while pos < n:
+        if blob[pos:pos + 4] != b'GRIB' or pos + 16 > n:
+            return None
+        ln = int.from_bytes(blob[pos + 8:pos + 16], 'big')
+        if ln < 16 or pos + ln > n or blob[pos + ln - 4:pos + ln] != b'7777':
+            return None
+        out.append(blob[pos:pos + ln])
+        pos += ln
+    return out
+
+
+def _filter_switches(extra_params):
+    """(vars, levels) a filter request names, in the index's own words."""
+    levels, wanted = set(), set()
+    for k, v in extra_params.items():
+        if v != 'on':
+            continue
+        if k.startswith('lev_'):
+            lev = k[4:].replace('\\', '').replace('_', ' ')
+            levels.update(_IDX_LEVEL_ALIASES.get(lev, (lev,)))
+        elif k.startswith('var_'):
+            wanted.add(k[4:])
+    return wanted, levels
+
+
+def _nomads_filter_batch(fhr, box):
+    """Every request frame 0 recorded for this model at this hour over this
+    box, as ONE grib-filter request, split back into each request's own
+    messages and filed under its own key.
+
+    The CGI answers a request with the matching messages in the file's
+    order and nothing else, so the file's index (the .idx, read once a
+    machine) says which message is which: the rows the union of switches
+    matches, in order, ARE the messages that come back. A reply with any
+    other count is not split -- the fields then come down one request each,
+    as before. Once per (model, cycle, hour, box) in this process."""
+    tag = _model_tag()
+    mark = (tag, str(RUN_DT), int(fhr), 'cgi',
+            tuple(sorted((k, float(v)) for k, v in box.items())))
+    if mark in _IDX_BATCHED or FHR is None:
+        return
+    _IDX_BATCHED.add(mark)
+    want = []
+    for d, params, rbox, rtag in _NOMADS_REQS:
+        if rtag != tag or int(FHR) + int(d) != int(fhr):
+            continue
+        if (rbox or BOX) != box:
+            continue
+        params = _record_params_at(params, fhr)
+        ck = _filter_key(_filter_params(params, fhr, box))
+        if not ck:
+            continue
+        hit = _fc_cache().lookup(ck, min_bytes=64)
+        if hit is not None and hit.startswith(b'GRIB'):
+            continue
+        wanted, levels = _filter_switches(params)
+        if wanted and levels:
+            want.append((ck, wanted, levels))
+    if len(want) < 2:
+        return
+    md = _md()
+    args = _nomads_path_args(RUN_DT, fhr)
+    try:
+        rows = _idx_entries(md['pub'].format(**args)
+                            + md['file_tpl'].format(**args))
+    except Exception as e:                                    # noqa: BLE001
+        logging.info(f"    F{int(fhr):03d}: no index to split one request "
+                     f"by ({e}); the fields come down one at a time.")
+        return
+    all_vars = set().union(*(w for _ck, w, _l in want))
+    all_levs = set().union(*(l for _ck, _w, l in want))
+    matched = [(v, l) for v, l, _o, _n, _t, _x in rows
+               if v in all_vars and l in all_levs]
+    if not matched:
+        return
+    union = {f'var_{v}': 'on' for v in all_vars}
+    union.update({f"lev_{l.replace(' ', '_')}": 'on' for l in all_levs})
+    try:
+        blob = _filter_fetch(_filter_params(union, fhr, box))
+    except Exception as e:                                    # noqa: BLE001
+        logging.info(f"    F{int(fhr):03d}: the frame's fields did not come "
+                     f"down together ({e}); one at a time.")
+        return
+    msgs = _split_grib_messages(blob)
+    if msgs is None or len(msgs) != len(matched):
+        logging.info(f"    F{int(fhr):03d}: the filter answered the frame's "
+                     f"{len(matched)} fields with "
+                     f"{'bytes it could not split' if msgs is None else len(msgs)}"
+                     f"; one at a time.")
+        return
+    for ck, wanted, levels in want:
+        mine = b''.join(m for (v, l), m in zip(matched, msgs)
+                        if v in wanted and l in levels)
+        if mine.startswith(b'GRIB'):
+            _fc_cache().store(ck, mine, min_bytes=64)
 
 
 def _nomads_grib(extra_params, fhr, box=None):
@@ -2179,15 +2826,25 @@ def fetch_nomads_upper(level):
     logging.info(f"Fetching {md['label']} isobaric data for {level} Pa (F{FHR:03d})...")
     path = None
     try:
-        params = {f'lev_{int(level / 100)}_mb': 'on',
-                  'var_HGT': 'on', 'var_TMP': 'on', 'var_UGRD': 'on',
-                  'var_VGRD': 'on', 'var_RH': 'on'}
-        if md.get('q_not_rh'):
-            params['var_SPFH'] = 'on'        # no RH on this feed; q instead
+        # Heights alone when the caller says so (wm.UA_WANT_FIELDS): the
+        # thickness lines on a surface chart read nothing else, and a
+        # level's five messages are 3.5 MB on the nest's sector crop and
+        # 30 MB on the RRFS's whole-domain road.
+        only = tuple(wm.UA_WANT_FIELDS or ())
+        full = not only
+        params = {f'lev_{int(level / 100)}_mb': 'on', 'var_HGT': 'on'}
+        if full or 'temp' in only:
+            params['var_TMP'] = 'on'
+        if full or 'u' in only or 'v' in only:
+            params['var_UGRD'] = params['var_VGRD'] = 'on'
+        if full or 'rh' in only:
+            params['var_RH'] = 'on'
+            if md.get('q_not_rh'):
+                params['var_SPFH'] = 'on'    # no RH on this feed; q instead
         want_omega = bool(wm.UA_WANT_OMEGA and md.get('omega'))
         if want_omega:
             params['var_VVEL'] = 'on'        # the side channel (wm.UA_WANT_OMEGA)
-        path = _nomads_grib(params, FHR)
+        path = _nomads_grib(params, FHR, box=_fetch_box())
         msgs = _read_grib_messages(path)
         if 'gh' not in msgs:
             logging.error(f"{md['label']} reply missing geopotential height.")
@@ -2210,6 +2867,13 @@ def fetch_nomads_upper(level):
         u = _phys(sub('u'), -175.0, 175.0)
         v = _phys(sub('v'), -175.0, 175.0)
         hgt = _phys(hgt, -800.0, 35000.0)
+        if not full:
+            # stand-ins for what was not asked for: the gridder masks on
+            # temperature and the feather mixes every field
+            temp = np.zeros_like(hgt) if temp is None else temp
+            u = np.zeros_like(hgt) if u is None else u
+            v = np.zeros_like(hgt) if v is None else v
+            rh = np.zeros_like(hgt) if rh is None else rh
         if temp is None or rh is None:
             # A level the file posts only PART of. The GEFS mean's pgrb2a
             # carries HGT/UGRD/VGRD at 300 mb and no TMP or RH at all (checked
@@ -2277,8 +2941,7 @@ def _bracket_fill(level, extent, stride, want_t, want_rh):
     for p in (up[-1], dn[0]):
         path = None
         try:
-            path = _nomads_grib(dict(params, **{f'lev_{p // 100}_mb': 'on'}),
-                                FHR)
+            path = _nomads_grib(dict(params, **{f'lev_{p // 100}_mb': 'on'}), FHR, box=_fetch_box())
             msgs = _read_grib_messages(path)
             for nm in names:
                 if nm in msgs:
@@ -2319,7 +2982,13 @@ def _nomads_surface(extent):
         params = {'lev_2_m_above_ground': 'on', 'lev_10_m_above_ground': 'on',
                   'var_TMP': 'on', 'var_DPT': 'on', 'var_RH': 'on',
                   'var_WIND': 'on', 'var_WDIR': 'on'}
-    path = _nomads_grib(params, FHR)
+    # THE SECTOR, not the CONUS BOX. This asked the grib filter for the whole
+    # nest every frame and cropped at home: 18.5 MB and ~20 s of CGI time a
+    # frame on the NAM nest (measured 2026-10-01), paid by every frame
+    # worker, where the Southeast sector is 4.8 MB and 3.5 s. Same cushion
+    # the HRRR wrfsfc side door (_hrrr_wrfsfc) and the THREDDS series use;
+    # the .idx road ignores the box (whole-domain messages) and is unchanged.
+    path = _nomads_grib(params, FHR, box=_fetch_box())
     try:
         msgs = _read_grib_messages(path)
 
@@ -3133,12 +3802,18 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
     global _PREFETCH_PID
     if not next_spec or not hasattr(os, 'fork') or _PREFETCH_PID:
         return None
+    if os.environ.get('FROSTBYTE_APP_PID') == str(os.getpid()):
+        return None       # never fork the app itself (an in-process render)
     try:
         hours2 = _preflight_hours(
             _parse_fhr_spec(next_spec, MODELS[MODEL]['max_fhr']), command)
+        if POSTED_TO is not None:
+            hours2 = [h for h in hours2 if h <= POSTED_TO]
     except Exception:                                         # noqa: BLE001
         return None
     levels = [lv for (m, lv) in _TR_CACHE if m == MODEL]
+    hgt_levels = [lv for (m, lv) in _TR_CACHE_HGT
+                  if m == MODEL and (MODEL, lv) not in _TR_CACHE]
     # need_bounds series carry no window in their key (the whole posted axis
     # comes down once and is already on disk); the instantaneous ones do.
     series = [k for k in _S2D_CACHE if k[0] == MODEL and not k[3]]
@@ -3149,7 +3824,8 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
             ec = list(fb_ecmwf_open.REQUESTS)
         except Exception:                                     # noqa: BLE001
             ec = []
-    if not hours2 or not (levels or series or ec):
+    nm = _nomads_replay_plan()
+    if not hours2 or not (levels or hgt_levels or series or ec or nm):
         return None
     sys.stdout.flush()
     sys.stderr.flush()
@@ -3169,19 +3845,59 @@ def _start_next_piece_prefetch(next_spec, command, hour0):
         # Silent: the rota parses this process's output line by line.
         logging.disable(logging.CRITICAL)
         sys.stdout = open(os.devnull, 'w')
-        _prefetch_child(hours2, levels, series, ec, hour0)
+        _prefetch_child(hours2, levels, series, ec, hour0, nm,
+                        hgt_levels=hgt_levels)
     except BaseException:                                     # noqa: BLE001
         code = 1
     finally:
         os._exit(code)
 
 
-def _prefetch_child(hours2, levels, series, ec, hour0):
-    global HOURS_SPAN
-    if (levels or series) and len(hours2) > 1 and RUN_DT is not None:
+def _nomads_replay_hour(plan, h):
+    """Ask for every recorded request of the active model at hour h (and
+    the untagged ones: a plain list of records means every model)."""
+    for d, params, box in (plan.get(None, []) + plan.get(_model_tag(), [])):
+        fh = int(h) + int(d)
+        if fh < 0:
+            continue
+        try:
+            _nomads_grib_blob(_record_params_at(params, fh), fh, box=box)
+        except Exception:                                     # noqa: BLE001
+            pass
+
+
+def _prefetch_child(hours2, levels, series, ec, hour0, nm=(), hgt_levels=()):
+    global HOURS_SPAN, FHR, VALID_DT, GFS_HOURLY_ON
+    # The NOMADS frames first, in hour order: the next piece renders them in
+    # that order, and the child has the piece's render time plus 25 s. Each
+    # hour is set up the way the renderer's _set_hour does it -- under the
+    # Blend the road the GFS base takes is per hour -- and the tier's own
+    # requests are asked under the tier, which nothing did before: a Blend
+    # piece started with its RRFS cold.
+    plan = nm if isinstance(nm, dict) else {None: list(nm)}
+    save = (FHR, VALID_DT, GFS_HOURLY_ON)
+    try:
+        for h in hours2:
+            if FHR_UNIT != 'min':
+                FHR = int(h)
+                VALID_DT = (RUN_DT + timedelta(hours=int(h))) if RUN_DT else None
+                GFS_HOURLY_ON = _gfs_hourly_hour(h)
+            _nomads_replay_hour(plan, h)
+            tier = blend_tier()
+            if tier is not None and any(t for t in plan if t):
+                try:
+                    with _as_tier(tier) as on:
+                        if on:
+                            _nomads_replay_hour(plan, FHR)
+                except Exception:                             # noqa: BLE001
+                    pass
+    finally:
+        FHR, VALID_DT, GFS_HOURLY_ON = save
+    if (levels or hgt_levels or series) and len(hours2) > 1 and RUN_DT is not None:
         HOURS_SPAN = (RUN_DT + timedelta(hours=hours2[0]),
                       RUN_DT + timedelta(hours=hours2[-1]))
         _TR_CACHE.clear()
+        _TR_CACHE_HGT.clear()
         _S2D_CACHE.clear()
         # This child KNOWS the levels -- frame 0 read them. Said up front,
         # they come down side by side instead of one window at a time.
@@ -3192,6 +3908,18 @@ def _prefetch_child(hours2, levels, series, ec, hour0):
                 _thredds_load(lv)
             except Exception:                                 # noqa: BLE001
                 pass
+        if hgt_levels:
+            # the thickness lines' levels, heights alone, as frame 0 asked
+            wm.UA_WANT_FIELDS = ('hgt',)
+            try:
+                for lv in hgt_levels:
+                    try:
+                        _thredds_load(lv)
+                    except Exception:                         # noqa: BLE001
+                        pass
+            finally:
+                wm.UA_WANT_FIELDS = None
+        _series_prefetch([(list(v), st, vl) for (_m, v, st, _nb, vl) in series])
         for (_m, varnames, st, _nb, vlevel) in series:
             try:
                 _thredds_series(list(varnames), need_bounds=False,
@@ -3487,61 +4215,87 @@ def _find_var(available, options):
     return None
 
 
+# The fields the THREDDS surface charts read: the name each feed spells
+# them under, and the height each sits at. NCSS pins the height axis -- without
+# the pin the 10/80 m wind reply interleaves both heights into the time axis
+# (see _thredds_series). The MSLP has no height axis at all.
+_SFC_SERIES = (
+    ('t_k', ['Temperature_height_above_ground'], 2.0),
+    ('dp_k', ['Dewpoint_temperature_height_above_ground'], 2.0),
+    ('rh', ['Relative_humidity_height_above_ground'], 2.0),
+    ('u_ms', ['u-component_of_wind_height_above_ground'], 10.0),
+    ('v_ms', ['v-component_of_wind_height_above_ground'], 10.0),
+    ('p_pa', ['Pressure_reduced_to_MSL_msl', 'MSLP_Eta_model_reduction_msl',
+              'MSLP_MAPS_System_Reduction_msl'], None),
+)
+_SFC_CHECKED = set()    # catalogs whose variable list was re-read for this set
+
+
 def _thredds_surface(extent):
-    """Surface fields off the latest THREDDS run at VALID_DT. Candidate-name
-    lists absorb the GFS/NAM/HRRR MSLP naming differences."""
+    """Surface fields off the active THREDDS run at VALID_DT -- 2 m T/Td/RH,
+    10 m wind, MSLP -- each read as a WINDOWED SERIES through _thredds_series.
+
+    This was one NCSS request a frame for the whole CONUS BOX at the model's
+    native mesh: no stride, no window, no disk cache -- the one surface fetch
+    in this file still built that way. On the HRRR that request is 40 MB and
+    UCAR takes ~48 s to cut it (measured 2026-10-01), paid again by every
+    frame worker, so a sector fan lit one square every few minutes and the
+    Charts page read as "won't load" (Evan, same day). The same six fields
+    for one hour of the sector box at the model stride are 1.6 MB and 1.4 s;
+    one variable's whole 18-hour window is 2 MB and 3.5 s, pulled once per
+    piece, kept on disk and sliced by every frame after -- the road the rest
+    of this file's instantaneous fields already ride. The display regrid is
+    0.1 deg (_surface_to_display), so the stride loses nothing that was ever
+    drawn. The windows come down side by side (_series_prefetch), and the
+    next piece's child replays them while this one renders.
+
+    Candidate-name lists absorb the GFS/NAM/HRRR MSLP naming differences. A
+    field the feed does not post (the HRRR has no 2 m RH) is None, as
+    before; an hour the run does not reach raises the same 'skipping frame'
+    error a time-snapped reply used to."""
     md = _md()
-    ds = _retry(lambda: TDSCatalog(_active_catalog()).datasets[0].subset(),
-                f"{md['label']} catalog")
-    avail = set(ds.variables)
-    t_var = _find_var(avail, ['Temperature_height_above_ground'])
-    dp_var = _find_var(avail, ['Dewpoint_temperature_height_above_ground'])
-    rh_var = _find_var(avail, ['Relative_humidity_height_above_ground'])
-    u_var = _find_var(avail, ['u-component_of_wind_height_above_ground'])
-    v_var = _find_var(avail, ['v-component_of_wind_height_above_ground'])
-    p_var = _find_var(avail, ['Pressure_reduced_to_MSL_msl',
-                              'MSLP_Eta_model_reduction_msl',
-                              'MSLP_MAPS_System_Reduction_msl'])
-    query = ds.query()
-    query.lonlat_box(**BOX)
-    query.accept('netcdf4')
-    query.add_lonlat(True)
-    query.variables(*[x for x in (t_var, dp_var, rh_var, u_var, v_var, p_var) if x])
-    if VALID_DT is not None:
-        query.time(VALID_DT)
-    data = _retry(lambda: ds.get_data(query), f"{md['label']} surface NCSS")
-    actual = _log_actual_valid(data)
-    if (actual is not None and VALID_DT is not None
-            and abs((actual - VALID_DT).total_seconds()) > 5400):
-        # NCSS snapped to a different posted hour: refuse to render old-hour
-        # data under the requested F-label (same skip rule as the upper-air
-        # path in fetch_thredds_upper).
-        raise RuntimeError(
-            f"F{FHR:03d} (valid {VALID_DT:%d %b %HZ}) is not in this run — "
-            f"the server returned {actual:%d %b %HZ}; skipping frame")
-
-    def get(name):
-        if not name:
-            return None
-        v = data.variables[name][:].squeeze()
-        if v.ndim == 3:
-            v = v[0]
-        return _unmask(v)
-
-    t_k = get(t_var)
-    lon = get('lon') if 'lon' in data.variables else get('longitude')
-    lat = get('lat') if 'lat' in data.variables else get('latitude')
-    lon2d, lat2d = _meshgrid_coords(lon, lat, t_k.shape)
-    # GFS (global 0.25°) returns longitude in 0–360; the CONUS display grid in
-    # _surface_to_display is built in −180..180, so without this wrap the
-    # western-hemisphere source points (230–300°E) never match the −125..−66
-    # grid and the coverage mask NaNs the entire field (the 'GFS lon 0-360
-    # regrid' bug). The NOMADS/grib path already wraps in _grib_subset; the
-    # regional NAM/HRRR grids are already negative so np.where is a no-op there.
-    lon2d = np.where(lon2d > 180.0, lon2d - 360.0, lon2d)
-    return dict(t_k=t_k, dp_k=get(dp_var), rh=get(rh_var),
-                u_ms=get(u_var), v_ms=get(v_var), p_pa=get(p_var),
-                lon2d=lon2d, lat2d=lat2d)
+    names = _ds_variables()
+    cat = _active_catalog()
+    if (cat not in _SFC_CHECKED
+            and any(_find_var(names, c) is None for _k, c, _v in _SFC_SERIES)):
+        # Once per catalog per process: a kept list is re-read when it lacks
+        # a name (a cycle still posting grows variables) -- but not once a
+        # frame in every worker for a field this feed will never carry.
+        names = _ds_variables(fresh=True)
+        _SFC_CHECKED.add(cat)
+    present = [(k, c, v) for k, c, v in _SFC_SERIES if _find_var(names, c)]
+    _series_prefetch([(c, None, v) for _k, c, v in present])
+    out = {k: None for k, _c, _v in _SFC_SERIES}
+    out.update(lon2d=None, lat2d=None)
+    actual = None
+    for key, cands, vlevel in present:
+        entry = _thredds_series(cands, need_bounds=False, vlevel=vlevel)
+        if entry is None or not entry['times']:
+            continue
+        i = 0
+        if VALID_DT is not None:
+            diffs = [abs((t - VALID_DT).total_seconds()) for t in entry['times']]
+            i = int(np.argmin(diffs))
+            if diffs[i] > 5400:
+                # The run does not reach this hour: refuse to render another
+                # hour's data under the requested F-label (same skip rule as
+                # the upper-air path in fetch_thredds_upper).
+                if key == 't_k':
+                    raise RuntimeError(
+                        f"F{FHR:03d} (valid {VALID_DT:%d %b %HZ}) is not in "
+                        f"this run — the server returned "
+                        f"{entry['times'][i]:%d %b %HZ}; skipping frame")
+                continue
+        if actual is None:
+            actual = entry['times'][i]
+            logging.info(f"    {md['label']} surface fields valid "
+                         f"{actual:%Y-%m-%d %HZ}.")
+        out[key] = np.asarray(
+            entry['fields'][min(i, entry['fields'].shape[0] - 1)],
+            dtype='float64')
+        if out['lat2d'] is None:
+            out['lat2d'], out['lon2d'] = entry['lat2d'], entry['lon2d']
+    return out
 
 
 # ====================================================================
@@ -3678,8 +4432,11 @@ def run_mslp():
     run_date = VALID_DT or datetime.now(timezone.utc)
 
     # Room under the map for the surface key, same band the analysis plate
-    # reserves (wm.key_plate) — the two products are read side by side.
-    fig_size, map_rect = wm.key_plate(extent, rect=(0.085, 0.16, 0.855, 0.75))
+    # reserves (wm.key_plate) — the two products are read side by side. Four
+    # layer entries fill one row; the synthetic fronts' four more take a second.
+    _key_rows = 2 if DRAW_FRONTS else 1
+    fig_size, map_rect = wm.key_plate(extent, rect=(0.085, 0.16, 0.855, 0.75),
+                                      rows=_key_rows)
     fig = plt.figure(figsize=fig_size, facecolor=wm.FIG_BG_COLOR)
     ax = fig.add_axes(map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(extent, crs=ccrs.PlateCarree())
@@ -3721,12 +4478,12 @@ def run_mslp():
         wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=extent)
     wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap, norm, interval=5)
 
-    # One barb every 1.3 degrees is what the CONUS box wants, and it is what
-    # every frame got. On the whole-country overview -- twice CONUS wide --
-    # that is ninety barbs across and the map fills solid. A wider frame
-    # takes the same barb COUNT instead; a narrower one (any SPC sector)
-    # keeps the spacing it has always had, so no existing chart moves.
-    skip = max(13, int(round(grid_x.shape[1] / 45.0)))
+    # The surface analysis's barb count on every frame, whatever its width:
+    # twice the thickness chart's (wm.surface_barb_skip), about 34 across. A
+    # fixed 1.3 deg spacing put ninety barbs across the whole-country
+    # overview, and 45 across on every frame buried the isobars (Evan,
+    # 2026-09-27).
+    skip = wm.surface_barb_skip(grid_x, extent)
     wm.barb_style(ax.barbs(grid_x[::skip, ::skip], grid_y[::skip, ::skip],
                            g_u[::skip, ::skip], g_v[::skip, ::skip],
                            transform=ccrs.PlateCarree(), length=wm.BARB_LEN, linewidth=wm.BARB_LW, color='black', zorder=2.5), 'black')
@@ -3764,9 +4521,10 @@ def run_mslp():
                          f"stamped instead.")
         wm.stamp_temperatures(ax, grid_x, grid_y, g_temp, extent=extent, **_ink)
 
-    isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
-                                path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
-    handles = [isobar_line] if g_p is not None else []
+    # Every layer on the map gets its entry, not only the isobars: the H/L
+    # stamps, the isotherms hued off this fill, the barbs (wm.KeyGlyph).
+    handles = ([wm.isobar_key(4)] if g_p is not None else []) \
+        + wm.surface_layer_keys(cf_temp, centers=g_p is not None)
     if fronts:
         FRONT_LEGEND = {'cold': ('blue', 'Cold Front (synth)'),
                         'warm': ('red', 'Warm Front (synth)'),
@@ -3795,7 +4553,8 @@ def run_mslp():
 
     # The key goes in the band under the map \u2014 after the header, which is the
     # last thing that can move the map's bottom edge.
-    wm.draw_key_band(fig, ax, handles, "Surface Forecast", fontsize=10)
+    wm.draw_key_band(fig, ax, handles, "Surface Forecast", fontsize=10,
+                     rows=_key_rows)
 
     wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (\u00b0F)')
 
@@ -4087,6 +4846,81 @@ FRONT_EDGE_DEG = 0.7      # keep fronts this far off the display-extent frame
 FRONT_MAX_COUNT = 5       # busiest maps keep only the N with the strongest
                           # wind shift, weighted mildly by length
 
+# --- THE SCORED MODE: the jet and the tropopause help choose ------------
+# Evan, 2026-09-27, of the fronts no desk draws: "could you use this stuff to
+# draw the non desk sfc fronts better" -- the stuff being the jet classes off
+# the dynamic tropopause (weather_maps.STJ_THETA_DT_MIN_K). Doctrine ties the
+# surface front to the polar-front jet (the PFJ rides ~300 nm poleward of a
+# cold front, ~600 nm of a warm one) and says the STJ has no surface front
+# under it at all.
+#
+# MEASURED FIRST, and the obvious rules lost. Scored against 15 synoptic
+# hours of the coded bulletin (23-27 Sep 2026, 648 analyzed fronts in the
+# desk's own domain, 180W-Greenwich north of 10N): "a PFJ on the cold side"
+# is WORSE than useless -- the false candidates sit right UNDER the fastest
+# cores (the jet's own baroclinic zone reaching 850 mb), and the analysts'
+# cold fronts lie a median 2.4 deg equatorward of the nearest polar-jet axis,
+# not five, because a young wave's jet crosses its frontal system. Hard
+# gates on jet distance or tropopause theta traded a few points of precision
+# for as many of reach. What DOES work is using the jet to RANK: a front
+# stands nearer a polar-front jet axis than the junk does (median 4.9 vs 8.2
+# deg) -- the subtropical boundaries, the heat troughs, the lines under the
+# STJ with no polar jet for 25 deg. "Polar-front jet" meaning the traced PFJ
+# and superposed axes that stand under a POLAR tropopause (2 PVU theta below
+# STJ_THETA_DT_MIN_K), so a cyclonic tropical segment the curvature gate
+# files as PFJ never counts.
+#
+# THE SCORE is a logistic in the detector's own quantities plus that
+# distance, fitted on 9 of the 15 hours and tested on the other 6:
+#   vort      +0.1222 per 1e-5/s of cyclonic 850 shift (the old gate's own)
+#   tgrad     +0.0578 per K/100km of 850 gradient
+#   ln_anchor -0.0284 per ln(1 + km) from the nearer end to a closed low --
+#             nearly nothing once the jet is in: the jet already says what
+#             the anchor was reaching for, and the rule that dropped every
+#             line with no low within 1250 km was costing real fronts
+#   stationary -1.0512: a stationary line needs much more to be drawn
+#   jet_deg   -0.0796 per degree from the nearest polar-front jet axis
+# A 2 PVU theta term was fitted too and DROPPED: it took a positive sign
+# once jet distance was in (the univariate trend runs the other way, and it
+# reverses again within 3 deg of the jet), and a weight whose sign has no
+# physical reading does not go in a forecaster's tool for four fronts in 112.
+#
+# WHAT IT BUYS, measured END TO END through fb_sfc_analysis.detect_fronts
+# (its heat-low rule and seam handling included) on all 15 hours -- the
+# pool-level numbers flattered it, because that heat-low rule already lifts
+# the old gates a long way:
+#                             drawn  true  false  precision  reach
+#   old gates, 5 per box       180   120    60     66.7%     30.7%
+#   old gates, 6 per box       213   134    79     62.9%     33.2%
+#   old gates, 7 per box       245   150    95     61.2%     35.2%
+#   scored, 6 per box          240   160    80     66.7%     33.6%
+# At the old precision, a third more of the analysts' fronts drawn; at the
+# count of false lines the old gates make given the same room, about 25 more
+# real ones. A moderate gain, not a new detector. On the 6 hours held out of
+# the FIT it held (58.3% / 32.6% -> 63.2% / 34.4%); the 6-per-box operating
+# point itself was picked looking at all 15, so those 6 are not blind to it.
+# A "belongs to a
+# cyclone or the polar jet" gate was tried beside it and moved nothing: the
+# score already sinks a line far from both.
+#
+# So when the caller hands over the polar jet's axes (`upper=` in
+# _locate_fronts), the candidate pool opens (FRONT_SCORED_*: the gates the
+# score replaces are relaxed) and the best FRONT_SCORED_MAX_COUNT pieces
+# whose score reaches FRONT_SCORE_KEEP are drawn. Without it -- every
+# sector chart, every forecast frame -- nothing below runs and the detector
+# is exactly what it was.
+FRONT_SCORED_TGRAD = 0.5       # K/100km: the pool's zone and keep floor
+FRONT_SCORED_MIN_KM = 300.0    # km: the pool's minimum along-front length
+FRONT_JET_DIST_CAP_DEG = 30.0  # "no polar jet anywhere near" saturates here
+FRONT_SCORE_COEF = {'bias': 0.0083, 'vort': 0.1222, 'tgrad': 0.0578,
+                    'ln_anchor': -0.0284, 'stationary': -1.0512,
+                    'jet_deg': -0.0796}
+FRONT_SCORE_KEEP = 0.30        # the floor; the per-box count does the choosing
+FRONT_SCORED_MAX_COUNT = 6
+# Calibration hook: a list here receives every scored piece -- its features,
+# score, kind and vertices -- before the bar is applied.
+_FRONT_SCORE_SINK = None
+
 
 def _theta_e(t_k, rh, p_hpa):
     """Bolton (1980) equivalent potential temperature. NaN-hardened: regional
@@ -4133,8 +4967,45 @@ def _anchored(piece, lows, within_km=None):
     return False
 
 
+def _anchor_km(piece, lows):
+    """km from the nearer END of a piece to the nearest closed low (9999 with
+    no low at all) -- the anchor rule's own distance, kept as a number for
+    the scored mode instead of being cut at FRONT_LOW_ANCHOR_KM."""
+    best = 9999.0
+    for px, py in ((piece[0][0], piece[0][1]), (piece[-1][0], piece[-1][1])):
+        for lx, ly in lows:
+            best = min(best, float(np.hypot(
+                ((lx - px + 180.0) % 360.0 - 180.0) * 111.0
+                * np.cos(np.radians((ly + py) / 2.0)), (ly - py) * 111.0)))
+    return best
+
+
+def _jet_dist_deg(xs, ys, axes):
+    """Median distance, deg (longitude scaled by cos lat), from a front's
+    drawn vertices to the nearest point of a polar-jet axis; capped at
+    FRONT_JET_DIST_CAP_DEG, which is also the answer with no axis at all."""
+    if axes is None or len(axes) == 0:
+        return FRONT_JET_DIST_CAP_DEG
+    ax = np.asarray(axes, dtype='float64')
+    xs = np.asarray(xs, dtype='float64')
+    ys = np.asarray(ys, dtype='float64')
+    dl = ((xs[:, None] - ax[None, :, 0] + 180.0) % 360.0) - 180.0
+    d = np.hypot(dl * np.cos(np.radians(ys))[:, None],
+                 ys[:, None] - ax[None, :, 1]).min(axis=1)
+    return float(min(np.median(d), FRONT_JET_DIST_CAP_DEG))
+
+
+def _front_score(f):
+    """Probability that a scored-mode piece is a front an analyst draws,
+    from its FRONT_SCORE_COEF features (see the block above the FRONT_*
+    constants)."""
+    c = FRONT_SCORE_COEF
+    z = c['bias'] + sum(c[k] * f[k] for k in c if k != 'bias')
+    return float(1.0 / (1.0 + np.exp(-z)))
+
+
 def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
-                   cover=None, extent=None):
+                   cover=None, extent=None, upper=None):
     """Fronts in an 850 hPa field, as a list of (kind, xs, ys) with kind in
     cold / warm / stationary / occluded and the vertices ORIENTED so that the
     front symbols fall on the side they belong on.
@@ -4194,12 +5065,18 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
     engine's 850 blend extrapolates in streaks beyond a regional model's
     footprint (the parallel 'phantom fronts' seen off the NAM nest's SE
     corner), so detection is confined to genuinely covered cells.
+
+    ``upper`` switches on the SCORED MODE (see the block above
+    FRONT_SCORED_TGRAD): {'axes': (N, 2) lon/lat points of the polar-front
+    jet's axes, the ones under a polar tropopause}. The pool opens and
+    FRONT_SCORE_COEF chooses; without it nothing changes.
     """
     import contourpy
     from scipy.ndimage import gaussian_filter1d, uniform_filter1d
 
     grid_x = np.asarray(grid_x, dtype='float64')
     grid_y = np.asarray(grid_y, dtype='float64')
+    scored = upper is not None and FRONT_SCORE_COEF is not None
     # A mesh that runs north-to-south (the GFS's own order) is flipped here
     # once rather than trusted to every gradient sign and index below.
     if grid_y.shape[0] > 1 and grid_y[1, 0] < grid_y[0, 0]:
@@ -4210,6 +5087,12 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
         u850, v850, t850, rh850 = (flip(u850), flip(v850), flip(t850),
                                    flip(rh850))
         mslp, cover = flip(mslp), flip(cover)
+    # The scored mode's opened pool (FRONT_SCORED_*): the floors the score
+    # replaces come down, and the wind shift and the anchor stop being gates
+    # and become two of the numbers it weighs.
+    zone_floor = FRONT_SCORED_TGRAD if scored else FRONT_TGRAD_ZONE
+    keep_floor = FRONT_SCORED_TGRAD if scored else FRONT_TGRAD_KEEP
+    min_km = FRONT_SCORED_MIN_KM if scored else FRONT_MIN_KM
 
     # The 850 blend mesh is NOT always the 0.1 deg display mesh the MSLP /
     # cover fields ride (sector zooms use a finer blend grid), so derive the
@@ -4280,7 +5163,7 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
         vort = ((dvdx / (dx_km * 1000.0) - dudy / (dy_km * 1000.0)) * 1e5
                 * np.where(grid_y < 0.0, -1.0, 1.0))
 
-        zone = ((tmag100 >= FRONT_TGRAD_ZONE) & (tmag100 <= FRONT_TGRAD_JUNK)
+        zone = ((tmag100 >= zone_floor) & (tmag100 <= FRONT_TGRAD_JUNK)
                 & smooth_enough & (np.abs(grid_y) >= FRONT_LAT_MIN))
         if cover is not None:
             if cover.shape == zone.shape:
@@ -4431,7 +5314,7 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
             continue
         d = steps_km(seg)
         path_km = float(d.sum())
-        if path_km < FRONT_MIN_KM:
+        if path_km < min_km:
             continue
         # Straightness rejector: a long, dead-straight "front" is the
         # signature of an interpolation streak or grid artifact (chord/path
@@ -4443,10 +5326,11 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
         if path_km > 700.0 and chord_km / max(path_km, 1e-6) > FRONT_MAX_STRAIGHT:
             continue
         mean_g = float(np.nanmean(sample(tmag100, seg)))
-        if not np.isfinite(mean_g) or mean_g < FRONT_TGRAD_KEEP:
+        if not np.isfinite(mean_g) or mean_g < keep_floor:
             continue
         mean_vort = float(np.nanmean(sample(vort, seg)))
-        if not np.isfinite(mean_vort) or mean_vort < FRONT_VORT_MIN:
+        if not np.isfinite(mean_vort) or (not scored
+                                          and mean_vort < FRONT_VORT_MIN):
             continue                      # no wind shift: not a front
         a_all = sample(adv, seg)
         if not np.isfinite(a_all).any():
@@ -4481,7 +5365,7 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
             # A stationary zone has to be a decisively strong one, or every
             # weak boundary turns into red/blue spaghetti.
             pg = float(np.nanmean(sample(tmag100, piece)))
-            if kind == 'stationary' and pg < FRONT_TGRAD_KEEP + FRONT_STAT_EXTRA:
+            if kind == 'stationary' and pg < keep_floor + FRONT_STAT_EXTRA:
                 continue
             # Both signs still present after the split, wrapped close to a
             # closed low -> the occlusion. In KILOMETRES: this compared a
@@ -4502,7 +5386,7 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
             # and the ranking had no term that could tell the difference.
             # See anchor_applies above for the frames this is allowed to run
             # on, and _find_mslp_lows for what counts as a low.
-            if anchor_applies and not _anchored(piece, lows):
+            if not scored and anchor_applies and not _anchored(piece, lows):
                 continue
             xs = gaussian_filter1d(piece[:, 0], 5)[::3]
             ys = gaussian_filter1d(piece[:, 1], 5)[::3]
@@ -4510,10 +5394,25 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
                 continue
             xs, ys = oriented(kind, xs, ys)
             pv = float(np.nanmean(sample(vort, piece)))
-            fronts.append((pv * np.sqrt(pk), kind, xs, ys))
+            if not scored:
+                fronts.append((pv * np.sqrt(pk), kind, xs, ys))
+                continue
+            # The score: the detector's own quantities, and how far the piece
+            # stands from the polar-front jet.
+            feat = {'vort': pv, 'tgrad': pg,
+                    'ln_anchor': float(np.log1p(_anchor_km(piece, lows))),
+                    'stationary': float(kind == 'stationary'),
+                    'jet_deg': _jet_dist_deg(xs, ys, upper.get('axes'))}
+            p = _front_score(feat)
+            if _FRONT_SCORE_SINK is not None:
+                _FRONT_SCORE_SINK.append({'kind': kind, 'xs': xs, 'ys': ys,
+                                          'feat': feat, 'p': p})
+            if p >= FRONT_SCORE_KEEP:
+                fronts.append((p, kind, xs, ys))
 
     fronts.sort(key=lambda f: -f[0])
-    return [(k, xs, ys) for _, k, xs, ys in fronts[:FRONT_MAX_COUNT]]
+    cap = FRONT_SCORED_MAX_COUNT if scored else FRONT_MAX_COUNT
+    return [(k, xs, ys) for _, k, xs, ys in fronts[:cap]]
 
 
 def _draw_synth_fronts(ax, fronts):
@@ -4634,7 +5533,7 @@ _MSLP_CANDS = ['Pressure_reduced_to_MSL_msl', 'MSLP_Eta_model_reduction_msl',
                'MSLP_MAPS_System_Reduction_msl']
 
 _S2D_CACHE = {}    # (MODEL, cands, stride, need_bounds) -> _thredds_series entry
-_N3K_CACHE = {}    # ('apcp'|'ncpcp', fhr) -> (mm2d, lat2d, lon2d)
+_N3K_CACHE = {}    # (model tag, cycle, what, fhr) -> (mm2d, lat2d, lon2d)
 _EC_SFC_CACHE = {}  # (param, snapped_fhr) -> (field2d, lat2d, lon2d)
 
 
@@ -4687,6 +5586,96 @@ def _hi_res_stride():
     return ms
 
 
+# Bytes _series_prefetch already pulled, under _thredds_series' own key, for
+# that function to decode on the main thread (netCDF4 is not safe across
+# threads). Popped on use, so a later miss cannot serve a stale pull.
+_S2D_RAW = {}
+
+
+def _series_query(ds, var, st, vlevel, need_bounds, box):
+    """The NCSS query one _thredds_series request sends: the fetch box, the
+    stride, the pinned height, and the window -- the variable's whole posted
+    axis (need_bounds), the animation window (HOURS_SPAN), or one hour."""
+    q = ds.query()
+    q.lonlat_box(**box)
+    q.accept('netcdf4')
+    q.add_lonlat(True)
+    q.variables(var)
+    if vlevel is not None:
+        q.vertical_level([vlevel])
+    if st > 1:
+        q.add_query_parameter(horizStride=st)
+    if need_bounds:
+        q.all_times()
+    elif HOURS_SPAN:
+        q.time_range(HOURS_SPAN[0], HOURS_SPAN[1])
+    elif VALID_DT is not None:
+        q.time(VALID_DT)
+    return q
+
+
+def _series_ck(var, st, vlevel, need_bounds, box):
+    """Disk key for one _thredds_series reply. Unchanged from the 2026-09-19
+    key: a window already on disk must still be found."""
+    return _fc_cache().key(
+        _model_tag(), RUN_DT, 'ncss',
+        {'cat': _active_catalog(), 'var': var, 'stride': st, 'box': box,
+         'vlevel': vlevel, 'bounds': bool(need_bounds),
+         'span': ([HOURS_SPAN[0], HOURS_SPAN[1]] if HOURS_SPAN and not
+                  need_bounds else None),
+         'valid': (None if (need_bounds or HOURS_SPAN) else VALID_DT)},
+        ext='nc')
+
+
+def _series_prefetch(specs):
+    """Pull the instantaneous series a product is about to read SIDE BY SIDE.
+    ``specs`` is [(varnames, stride | None, vlevel), ...]; the bytes wait in
+    _S2D_RAW for _thredds_series, which decodes them on this thread and keeps
+    them on disk as if it had pulled them itself. Same shape as
+    _ncss_prefetch, for the same reason: UCAR serves three windows at once,
+    and a surface chart reads five or six one after another. Nothing is left
+    running when this returns -- the engine forks after frame 0."""
+    n = _ncss_parallel()
+    md = _md()
+    names = _ds_variables()
+    box = _fetch_box()
+    todo, seen = [], set()
+    for varnames, stride, vlevel in specs:
+        var = _find_var(names, varnames)
+        if var is None:
+            continue
+        st = int(stride if stride is not None else md.get('stride', 1))
+        key = (MODEL, tuple(varnames), st, False, vlevel)
+        if key in _S2D_CACHE or key in _S2D_RAW or key in seen:
+            continue
+        if _fc_cache().lookup(_series_ck(var, st, vlevel, False, box),
+                              min_bytes=1024) is not None:
+            continue
+        seen.add(key)
+        todo.append((key, var, st, vlevel))
+    if n <= 1 or len(todo) < 2:
+        return
+    logging.info(f"    {md['label']}: downloading {len(todo)} series side "
+                 f"by side.")
+
+    def one(job):
+        key, var, st, vlevel = job
+        try:
+            ds = TDSCatalog(_active_catalog()).datasets[0].subset()
+            q = _series_query(ds, var, st, vlevel, False, box)
+            return key, ds.get_data_raw(q), None
+        except Exception as e:                                 # noqa: BLE001
+            return key, None, e
+
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(n, len(todo))) as ex:
+        got = list(ex.map(one, todo))
+    for key, raw, _err in got:
+        if raw:
+            _S2D_RAW[key] = raw
+        # a miss is left to _thredds_series, which retries with pacing
+
+
 def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
     """Level-free 2-D variable series off the active THREDDS model.
     ``varnames`` is a candidate list (first present in the dataset wins).
@@ -4737,21 +5726,7 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
         if not _ds:
             _ds.append(TDSCatalog(_active_catalog()).datasets[0].subset())
         ds = _ds[0]
-        q = ds.query()
-        q.lonlat_box(**box)
-        q.accept('netcdf4')
-        q.add_lonlat(True)
-        q.variables(var)
-        if vlevel is not None:
-            q.vertical_level([vlevel])
-        if st > 1:
-            q.add_query_parameter(horizStride=st)
-        if need_bounds:
-            q.all_times()
-        elif HOURS_SPAN:
-            q.time_range(HOURS_SPAN[0], HOURS_SPAN[1])
-        elif VALID_DT is not None:
-            q.time(VALID_DT)
+        q = _series_query(ds, var, st, vlevel, need_bounds, box)
         return ds.get_data_raw(q)          # raw bytes, so they can be cached
 
     def decode(data):
@@ -4800,14 +5775,7 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
                 except OSError:
                     pass
 
-    ck = _fc_cache().key(
-        _model_tag(), RUN_DT, 'ncss',
-        {'cat': _active_catalog(), 'var': var, 'stride': st, 'box': box,
-         'vlevel': vlevel, 'bounds': bool(need_bounds),
-         'span': ([HOURS_SPAN[0], HOURS_SPAN[1]] if HOURS_SPAN and not
-                  need_bounds else None),
-         'valid': (None if (need_bounds or HOURS_SPAN) else VALID_DT)},
-        ext='nc')
+    ck = _series_ck(var, st, vlevel, need_bounds, box)
     entry = None
     raw = _fc_cache().lookup(ck, min_bytes=1024)
     if raw is not None:
@@ -4824,6 +5792,17 @@ def _thredds_series(varnames, need_bounds=False, stride=None, vlevel=None):
         else:
             logging.info(f"    Cached {md['label']} {var} was written before "
                          f"the run finished posting; downloading it again.")
+    pulled = _S2D_RAW.pop(key, None)
+    if entry is None and pulled is not None:
+        # _series_prefetch pulled these bytes a moment ago; asking again
+        # cannot grow the window, so they are decoded here and kept as if
+        # this call had pulled them.
+        try:
+            entry = decode_bytes(pulled)
+            _fc_cache().store(ck, pulled, min_bytes=1024)
+        except Exception as e:
+            logging.debug(f"fcst_cache: prefetched {var} unreadable ({e}).")
+            entry = None
     if entry is None:
         raw = _retry(go, f"{md['label']} {var} NCSS")
         entry = decode_bytes(raw)
@@ -5101,6 +6080,29 @@ def blend_tier():
     return BLEND_TIER_MODEL
 
 
+# The Blend's products whose GFS road is UCAR's and nowhere else: the winter
+# totals and the 24-h extremes walk every bucket of the run through THREDDS
+# (_winter_feed_ok), and the parcel family reads THREDDS's isobaric profile.
+# These stay on the GFS's 3-hour steps; frostbyte_gui.BLEND_3H mirrors it.
+_GFS_HOURLY_NO = frozenset(
+    {'sn6', 'sn12', 'sn24', 'sntot', 'snk6', 'snk12', 'snk24', 'snktot',
+     'fzra', 'snod', 'snowchg', 'tmax24', 'tmin24', 'hgtchg500'})
+
+
+def _gfs_hourly_hour(h):
+    """True when hour `h` of THIS chart is a Blend frame between UCAR's GFS
+    steps, whose base is read off NOMADS's hourly files (GFS_HOURLY).
+
+    Only under a tier, and only to the tier's horizon: the point is to keep
+    step with the RRFS, and a GFS alone has UCAR's ladder."""
+    h = int(h)
+    return (MODEL == 'gfs' and BLEND and blend_tier() is not None
+            and COMMAND not in _GFS_HOURLY_NO
+            and COMMAND not in _PROFILE_CMDS
+            and h % 3 != 0
+            and 0 < h <= min(GFS_HOURLY['max_fhr'], BLEND_TIER_MAX_FHR))
+
+
 _tier_run_cache = {}
 
 
@@ -5132,13 +6134,9 @@ def _tier_run_for(model, valid_dt):
             continue
         url = (md['pub'].format(ymd=cyc.strftime('%Y%m%d'), hh=cyc.hour)
                + tpl.format(hh=cyc.hour, fhr=fhr) + '.idx')
-        try:
-            if requests.head(url, timeout=20,
-                             allow_redirects=True).status_code == 200:
-                out = (cyc, fhr)
-                break
-        except Exception:
-            continue
+        if _nomads_posted(url, cyc, tries=1):
+            out = (cyc, fhr)
+            break
     _tier_run_cache[key] = out
     if out is None:
         logging.info(f"Blend: no {md['label']} run reaches "
@@ -5484,8 +6482,10 @@ def blend_label():
 def _nam3k_bucket(kind, fhr):
     """The nest's native precip bucket ENDING at ``fhr`` (mm since the last
     3-hourly reset). kind 'apcp'|'ncpcp'. Cached per hour — cumulative sums
-    and animations revisit the same boundary files repeatedly."""
-    ck = (kind, int(fhr))
+    and animations revisit the same boundary files repeatedly. Keyed by the
+    model and cycle too: under the Blend a frame reads two models' files on
+    this road at the same hour."""
+    ck = (_model_tag(), RUN_DT, kind, int(fhr))
     if ck in _N3K_CACHE:
         return _N3K_CACHE[ck]
     var = {'apcp': 'var_APCP', 'ncpcp': 'var_NCPCP'}[kind]
@@ -5513,15 +6513,19 @@ def _nam3k_cum(kind, h):
         # ("0-12 hour acc fcst" next to "11-12 hour acc fcst"), so hour h is
         # one message, not a walk -- and walking its files as if they were
         # the nest's 3-hour buckets summed totals on top of totals (the first
-        # chart read 27.7 inches in twelve hours). Only the TOTAL comes down
-        # this road: every model on it either resolves its convection or
-        # posts no ACPCP, and _cprecip_gap() turns a 'conv' request away
-        # before fetch_accum_precip ever calls this.
-        ck = ('cum', h)
+        # chart read 27.7 inches in twelve hours). The convective share
+        # comes down it only for the GFS's hourly road (GFS_HOURLY), whose
+        # file keeps ACPCP's run total beside APCP's; every other model on
+        # it resolves its convection or posts no ACPCP, and _cprecip_gap()
+        # turns their 'conv' request away before this is called.
+        conv = kind == 'conv'
+        ck = (_model_tag(), RUN_DT, 'cum-conv' if conv else 'cum', h)
         if ck not in _N3K_CACHE:
-            got = _nam3k_field({'lev_surface': 'on', 'var_APCP': 'on',
+            var = 'ACPCP' if conv else 'APCP'
+            got = _nam3k_field({'lev_surface': 'on', f'var_{var}': 'on',
                                 '_time_re': r'^0-\d+ (hour|day) acc'},
-                               ('tp', 'apcp'), fhr=h, what='APCP run total')
+                               ('acpcp',) if conv else ('tp', 'apcp'),
+                               fhr=h, what=f'{var} run total')
             if got is not None:
                 got = (np.clip(np.nan_to_num(got[0], nan=0.0), 0.0, None),
                        got[1], got[2])
@@ -5602,7 +6606,10 @@ def _snap_to_cadence():
     hour onto it (the _snap_ecmwf treatment, applied model-wide) and keep
     FHR / VALID_DT / titles / filenames consistent."""
     global FHR, VALID_DT
-    step = _accum_cadence()
+    # The GFS's hourly road (GFS_HOURLY) posts a run total every hour, so a
+    # Blend frame between UCAR's steps IS on its cadence: its window keeps
+    # the GFS's 3 hours (_accum_cadence), ending at the frame's own hour.
+    step = 1 if (MODEL == 'gfs' and GFS_HOURLY_ON) else _accum_cadence()
     F = min(int(round(FHR / float(step))) * step, _md()['max_fhr'])
     if F != FHR:
         logging.warning(f"{_md()['label']} precip is {step}-hourly here; "
@@ -5631,7 +6638,7 @@ def _hrrr_apcp_nomads(h0, h1):
             return 0.0, None, None
         if fhr in _HRRR_TOT_CACHE:
             return _HRRR_TOT_CACHE[fhr]
-        path = _nomads_grib({'var_APCP': 'on', 'lev_surface': 'on'}, fhr)
+        path = _nomads_grib({'var_APCP': 'on', 'lev_surface': 'on'}, fhr, box=_fetch_box())
         try:
             got = None
             try:
@@ -5964,7 +6971,7 @@ def _fetch_wind10():
         if md['kind'] == 'nomads_filter' and md.get('wind_sd'):
             # the NBM: speed and direction, turned into the u/v the arrows want
             path = _nomads_grib({'lev_10_m_above_ground': 'on',
-                                 'var_WIND': 'on', 'var_WDIR': 'on'}, FHR)
+                                 'var_WIND': 'on', 'var_WDIR': 'on'}, FHR, box=_fetch_box())
             try:
                 msgs = _read_grib_messages(path)
                 ms = next((msgs[n] for n in ('10si', 'ws') if n in msgs), None)
@@ -5984,7 +6991,7 @@ def _fetch_wind10():
                     pass
         if md['kind'] == 'nomads_filter':
             path = _nomads_grib({'lev_10_m_above_ground': 'on',
-                                 'var_UGRD': 'on', 'var_VGRD': 'on'}, FHR)
+                                 'var_UGRD': 'on', 'var_VGRD': 'on'}, FHR, box=_fetch_box())
             try:
                 msgs = _read_grib_messages(path)
                 mu = next((msgs[n] for n in ('10u', 'u10', 'u') if n in msgs), None)
@@ -6268,8 +7275,14 @@ def _overlay_thickness_lines(ax):
     if not _level_ok(50000, 100000):
         return False
     try:
-        gx, gy, h500 = wm.blend_upper_air_models(50000, wm.EXTENT)[:3]
-        h1000 = wm.blend_upper_air_models(100000, wm.EXTENT)[2]
+        # heights alone off both levels (wm.UA_WANT_FIELDS): nothing here
+        # reads the temperature, the winds or the humidity
+        wm.UA_WANT_FIELDS = ('hgt',)
+        try:
+            gx, gy, h500 = wm.blend_upper_air_models(50000, wm.EXTENT)[:3]
+            h1000 = wm.blend_upper_air_models(100000, wm.EXTENT)[2]
+        finally:
+            wm.UA_WANT_FIELDS = None
         if gx is None or h500 is None or h1000 is None:
             return False
         thk = gaussian_filter((np.asarray(h500) - np.asarray(h1000)) / 10.0, 1.5)
@@ -6391,10 +7404,13 @@ def _glass_cbar(fig, ax, mappable, label, ticks=None, ticklabels=None,
     return cb
 
 
-def _finish_chart(fig, ax, tray, title, file_tag, src_line=None):
+def _finish_chart(fig, ax, tray, title, file_tag, src_line=None,
+                  stamps=None):
     """Cities, source chip, glass header, save via wm.save_map_buf (side-crop
     + the GUI 'Saved:' line). Title passed RAW — draw_glass_map_header
-    sector_titles it itself."""
+    sector_titles it itself. `stamps`, if given, is _stamp_amounts' argument
+    tuple: the field's own values printed over it, placed LAST so they can
+    step around the city names and the chip."""
     wm.reset_label_anchors()
     wm.draw_major_cities(ax)
     if src_line:
@@ -6405,6 +7421,8 @@ def _finish_chart(fig, ax, tray, title, file_tag, src_line=None):
                                          pe.Normal()],
                 bbox=dict(facecolor=wm.LAND_COLOR, edgecolor='black',
                           boxstyle='round,pad=0.35', alpha=0.85))
+    if stamps is not None:
+        _stamp_amounts(ax, *stamps)
     valid = VALID_DT or datetime.now(timezone.utc)
     _banner_run_stamp()
     wm.draw_glass_map_header(fig, title, valid.strftime('%d %B %Y %H:%MZ'),
@@ -6487,6 +7505,8 @@ def run_slpprecip():
     mesh so HRRR/nest convective cells keep their texture."""
     F = _snap_to_cadence()
     step = _accum_cadence()
+    if MODEL == 'gfs' and GFS_HOURLY_ON and 0 < F < step:
+        step = F        # the Blend's F001/F002: all the run has, and titled so
     logging.info(f"CONUS MSLP/thickness/precip forecast "
                  f"({_md()['label']}, F{F:03d})...")
     precip = None
@@ -6623,6 +7643,8 @@ def run_cprecip():
     it rather than after."""
     F = _snap_to_cadence()
     step = _accum_cadence()
+    if MODEL == 'gfs' and GFS_HOURLY_ON and 0 < F < step:
+        step = F        # the Blend's F001/F002 (see run_slpprecip)
     logging.info(f"CONUS convective-precip forecast ({_md()['label']}, F{F:03d})...")
     if F < step:
         logging.error("Nothing has rained yet at forecast hour 0 — pick "
@@ -6686,6 +7708,14 @@ _WINDOW_FLOOR = {'p6': (6, '6-h accumulation'),
                  'probqpf05': (24, '24-h QPF probability'),
                  'probqpf1': (24, '24-h QPF probability'),
                  'probqpf2': (24, '24-h QPF probability')}
+
+# Run totals, F000 -> F: no frame at F000 itself, whatever the model's step
+# (so not a floor: the first frame is one step in, F001 on the HRRR, F006 on
+# the AIFS). Each run function says so and returns; main() also leaves F000
+# off any multi-hour ask, so ANIM_HOURS tells the fan rota the hour was
+# DECLINED rather than lost. Mirrored by frostbyte_gui.NO_F000.
+_NO_F000 = frozenset({'ptotal', 'cprecip', 'sntot', 'snktot', 'fzra',
+                      'snowchg', 'ensqpf'})
 
 
 # Products computed off the full isobaric T/RH profile stack — gated by
@@ -7079,6 +8109,60 @@ def _explain_window_floor(hours_back, menu_name):
         f"card; for this run's total so far, use ptotal.")
 
 
+class _Inches:
+    """Stamp format for an amount in inches: hundredths under an inch, where
+    0.25 and 0.30 are different stories, tenths above it, where they are not
+    -- and every number five glyphs or fewer, like "100°F"."""
+    def format(self, v):
+        return f'{v:.2f}"' if v < 1.0 else f'{v:.1f}"'
+
+
+STAMP_FLOOR_IN = 0.01      # below this the fill is blank, and so is the stamp
+
+
+def _stamp_amounts(ax, lo, la, inches, cmap, norm, floor=STAMP_FLOOR_IN):
+    """The amount the fill shows, printed at spots across the map -- each
+    number in its own band's color, wrapped in black: the temperature stamps
+    (fb_temp_stamps) on the precip charts (Evan, 2026-09-30, at Total Precip
+    Accumulation: "have something similar for precip charts"). Same lattice,
+    same collision rules; dry ground gets no number at all rather than a
+    field of 0.00s.
+
+    `lo`/`la`/`inches` are what was contoured. The lattice reads a REGULAR
+    lat/lon mesh, so a projected grid (the HRRR's and NAM's Lambert) or a
+    0-360 longitude axis is put onto a plain 0.05-degree one first, nearest
+    neighbour, which keeps every value one the fill actually drew. Never
+    raises: a precip chart with no numbers is still the chart."""
+    try:
+        v = np.ma.filled(np.ma.asarray(inches, dtype='float64'), np.nan)
+        v = np.where(v >= floor, v, np.nan)
+        lo = np.asarray(lo, dtype='float64')
+        la = np.asarray(la, dtype='float64')
+        if lo.ndim == 1 and la.ndim == 1:
+            lo, la = np.meshgrid(lo, la)
+        lo = ((lo + 180.0) % 360.0) - 180.0
+        if lo.shape != v.shape or la.shape != v.shape:
+            return 0
+        regular = (np.allclose(lo, lo[:1, :], equal_nan=True)
+                   and np.allclose(la, la[:, :1], equal_nan=True)
+                   and np.all(np.diff(lo[0]) > 0))
+        if not regular:
+            from scipy.interpolate import NearestNDInterpolator
+            x0, x1, y0, y1 = ax.get_extent(ccrs.PlateCarree())
+            ok = (np.isfinite(lo) & np.isfinite(la)
+                  & (lo > x0 - 1) & (lo < x1 + 1) & (la > y0 - 1) & (la < y1 + 1))
+            if not ok.any():
+                return 0
+            near = NearestNDInterpolator(np.column_stack([lo[ok], la[ok]]), v[ok])
+            gx, gy = np.meshgrid(np.arange(x0, x1, 0.05), np.arange(y0, y1, 0.05))
+            lo, la, v = gx, gy, near(gx, gy)
+        return wm.stamp_temperatures(ax, lo, la, v, cmap=cmap, norm=norm,
+                                     fmt=_Inches())
+    except Exception as e:                                # noqa: BLE001
+        logging.warning(f"Amount stamps skipped ({e})")
+        return 0
+
+
 def _run_accum_window(hours_back, tag, menu_name):
     """Shared body for p6/p12/p24: rolling accumulation ENDING at F, MRMS-QPE
     ramp so model QPF reads on the same scale as the radar module's QPE."""
@@ -7108,7 +8192,8 @@ def _run_accum_window(hours_back, tag, menu_name):
     _glass_cbar(fig, ax, pf, f'{hours_back}-h Precip Accumulation (in)',
                 ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0], extend='max')
     _finish_chart(fig, ax, tray, _title(f'{hours_back}-h Precip Accumulation'),
-                  f"fcst_{MODEL}_{tag}_f{F:03d}", src_line=src)
+                  f"fcst_{MODEL}_{tag}_f{F:03d}", src_line=src,
+                  stamps=(lo_s, la_s, inches, cmap, norm))
 
 
 def run_p6():
@@ -7179,7 +8264,8 @@ def run_ptotal():
                 ticks=[0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 10.0, 20.0], extend='max')
     _finish_chart(fig, ax, tray,
                   _title(f'Total Precip Accumulation (F000→F{F:03d})'),
-                  f"fcst_{MODEL}_ptotal_f{F:03d}", src_line=src)
+                  f"fcst_{MODEL}_ptotal_f{F:03d}", src_line=src,
+                  stamps=(lo_s, la_s, inches, cmap, norm))
 
 
 # ====================================================================
@@ -7346,7 +8432,8 @@ def _draw_inches(mm, la, lo, bounds, colors, cb_label, ticks, title, tag,
                      transform=ccrs.PlateCarree(), alpha=0.92, zorder=1.6,
                      extend='max')
     _glass_cbar(fig, ax, pf, cb_label, ticks=ticks, extend='max')
-    _finish_chart(fig, ax, tray, _title(title), tag, src_line=src)
+    _finish_chart(fig, ax, tray, _title(title), tag, src_line=src,
+                  stamps=(lo, la, inches, cmap, norm, bounds[0]))
 
 
 _FROZEN = {'ten': ('Snowfall (10:1)', '10:1 ratio', 'sn'),
@@ -7656,7 +8743,10 @@ def run_hgtchg500():
     cs = ax.contour(lo_s, la_s, z_s, levels=np.arange(480, 606, 6),
                     colors='white', linewidths=1.3,
                     transform=ccrs.PlateCarree(), zorder=2.2)
-    ax.clabel(cs, fmt='%d', fontsize=8, inline=True)
+    for lb in ax.clabel(cs, fmt='%d', fontsize=wm.CONTOUR_LABEL_FS, inline=True):
+        lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+        lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                           foreground='black'), pe.Normal()])
     _glass_cbar(fig, ax, pf, '500 mb Height Change, 12 h (dam)',
                 ticks=list(range(-24, 25, 6)), extend='both')
     _finish_chart(fig, ax, tray,
@@ -7756,10 +8846,12 @@ def _run_spread(kind):
         cs.set_path_effects(_halo)
     for c in getattr(cs, 'collections', []) or []:
         c.set_path_effects(_halo)
-    for t in ax.clabel(cs, fmt=sp['fmt'], fontsize=9, inline=True) or []:
+    for t in ax.clabel(cs, fmt=sp['fmt'], fontsize=wm.CONTOUR_LABEL_FS,
+                       inline=True) or []:
         t.set_color('#10141c')
-        t.set_fontweight('bold')
-        t.set_path_effects([pe.Stroke(linewidth=2.6, foreground='white'),
+        t.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+        t.set_path_effects([pe.Stroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                      foreground='white'),
                             pe.Normal()])
     _glass_cbar(fig, ax, pf, sp['label'], extend='max')
     _finish_chart(fig, ax, tray, _title(sp['title']),
@@ -7895,7 +8987,8 @@ def run_ensqpf():
                   f"fcst_{MODEL}_ensqpf_f{F:03d}",
                   src_line=f"{_label()} \u00b7 {len(mem)} members \u00b7 fill: "
                            f"mean \u00b7 black: wettest member 1 in (dashed) "
-                           f"and 3 in \u00b7 max {_frame_max(max_in, la, lo):.2f}\"")
+                           f"and 3 in \u00b7 max {_frame_max(max_in, la, lo):.2f}\"",
+                  stamps=(lo, la, mean_in, cmap, norm))
 
 
 def run_ensgust():
@@ -8515,10 +9608,12 @@ def _dark_lines(ax, cs, fmt):
         cs.set_path_effects(halo)
     for c in getattr(cs, 'collections', []) or []:
         c.set_path_effects(halo)
-    for t in ax.clabel(cs, fmt=fmt, fontsize=9, inline=True) or []:
+    for t in ax.clabel(cs, fmt=fmt, fontsize=wm.CONTOUR_LABEL_FS,
+                       inline=True) or []:
         t.set_color('#10141c')
-        t.set_fontweight('bold')
-        t.set_path_effects([pe.Stroke(linewidth=2.6, foreground='white'),
+        t.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+        t.set_path_effects([pe.Stroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                      foreground='white'),
                             pe.Normal()])
 
 
@@ -8555,6 +9650,7 @@ def run_spreadqpf():
                   _title(f'24-h QPF: Ensemble Mean & Spread '
                          f'(F{F - 24:03d}\u2192F{F:03d})'),
                   f"fcst_{MODEL}_spreadqpf_f{F:03d}",
+                  stamps=(lo_s, la_s, mm_s / 25.4, cmap, norm),
                   src_line=f"{_md()['label']} \u00b7 {red.n} members \u00b7 "
                            f"fill: mean \u00b7 lines: spread (1 std dev, in) "
                            f"\u00b7 max mean "
@@ -9274,7 +10370,7 @@ def _dust_fields(want_refc):
             if want_refc:
                 params['lev_entire_atmosphere_(considered_as_a_single_layer)'] = 'on'
                 params['var_REFC'] = 'on'
-            path = _nomads_grib(params, FHR)
+            path = _nomads_grib(params, FHR, box=_fetch_box())
             try:
                 msgs = _read_grib_messages(path)
 
@@ -9474,7 +10570,7 @@ def _fcst_smoke(kind):
                 'var_COLMD': 'on',
                 'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
                 'lev_entire_atmosphere_\\(considered_as_a_single_layer\\)': 'on'})
-        path = _nomads_grib(params, FHR)
+        path = _nomads_grib(params, FHR, box=_fetch_box())
         msgs = _read_grib_messages(path)
         wind_names = {'10u', 'u10', 'u', '10v', 'v10', 'v'}
         mu = next((msgs[n] for n in ('10u', 'u10', 'u') if n in msgs), None)
@@ -9567,14 +10663,14 @@ def run_geosaod(): _fcst_geos('geosaod', 'Dust Optical Depth')
 # The cost is one extra round trip per frame, and it is paid once per run:
 # terrain does not move, so the surface request is cached per (model, box) and
 # an animation's remaining frames reuse it.
-_TERRAIN_CACHE = {}      # (MODEL, box tuple) -> (field, lat2d, lon2d)
+_TERRAIN_CACHE = {}      # (model tag, box tuple) -> (field, lat2d, lon2d)
 
 
 def _nomads_terrain(box):
     """HGT:surface for the active model and box -> (field, lat2d, lon2d) or
     None. Cached: the ground is the same at every forecast hour, so a 48-frame
     animation fetches it once rather than 48 times."""
-    key = (MODEL, tuple(sorted(box.items())))
+    key = (_model_tag(), tuple(sorted(box.items())))
     if key not in _TERRAIN_CACHE:
         got = _nam3k_field({'lev_surface': 'on', 'var_HGT': 'on'},
                            ('gh', 'orog', 'hgt'), what='surface height')
@@ -9809,7 +10905,15 @@ def _fcst_precip_rate(extent):
     'true valid-time precip per model' follow-up run_thickness used to
     promise. Returns (lon2d, lat2d, rate) or None, like the engine's."""
     step = _accum_cadence()
-    if FHR < step or abs(FHR - round(FHR / float(step)) * step) > 1e-6:
+    # ...a window has to END on a posted run total: on the cadence for a
+    # bucket feed, at any hour on the GFS's hourly road (GFS_HOURLY), where
+    # F001/F002 have the run's first hours to give.
+    hourly = MODEL == 'gfs' and GFS_HOURLY_ON
+    if hourly and 0 < FHR < step:
+        step = FHR
+    on_cadence = (abs(FHR - round(FHR / float(step)) * step) <= 1e-6
+                  or hourly)
+    if FHR < step or not on_cadence:
         return None
     got = fetch_accum_precip('total', FHR - step, FHR)
     if got is None:
@@ -10270,7 +11374,7 @@ def run_pwat():
             # whole CGI request rather than being ignored.
             params = {'lev_entire_atmosphere_(considered_as_a_single_layer)': 'on',
                       'var_PWAT': 'on'}
-            path = _nomads_grib(params, FHR)
+            path = _nomads_grib(params, FHR, box=_fetch_box())
             try:
                 msgs = _read_grib_messages(path)
                 got = next((msgs[nm] for nm in ('pwat', 'tciwv', 'tcwv') if nm in msgs), None)
@@ -10968,10 +12072,26 @@ def _blend_upper_tier(level, _extent, dom=None):
             return None
 
 
+def _fan_dynamic_tropopause(grid_x, grid_y, valid_dt=None):
+    """The jet classes' 2 PVU theta for a fan frame (wm.fetch_dynamic_
+    tropopause): the GFS's own at the frame's valid time -- every hour of a
+    GFS fan, and another model's frame only to wm.DT_BORROW_MAX_LEAD_H,
+    past which that model's classes run on the thermal proxy."""
+    if MODEL != 'gfs' and FHR > wm.DT_BORROW_MAX_LEAD_H:
+        logging.info(f"2 PVU tropopause: {_md()['label']} F{FHR:03d} is past "
+                     f"the {wm.DT_BORROW_MAX_LEAD_H} h the GFS's may stand "
+                     f"in for another model -- jet classes on the thermal "
+                     f"proxy")
+        return None
+    return wm.fetch_dynamic_tropopause_theta(grid_x, grid_y,
+                                             valid_dt=VALID_DT or valid_dt)
+
+
 def _apply_model_patches():
     """Aim the wm engine's data source at the active forecast model.
     Everything else (CONUS extent, cities, interstates, styling) stays at
     weather_maps.py defaults."""
+    wm.fetch_dynamic_tropopause = _fan_dynamic_tropopause
     wm.fetch_upper_air_model = {
         'thredds': fetch_thredds_upper,
         'nomads_filter': fetch_nomads_upper,
@@ -11024,7 +12144,7 @@ def _apply_model_patches():
     wm.fetch_goes_wv_single = lambda *a, **k: None
 
 
-def _resolve_run(command=None, need_fhr=0):
+def _resolve_run(command=None, need_fhr=0, first_fhr=None):
     kind = _md()['kind']
     if RUN_PIN is not None:
         _apply_run_pin(command, need_fhr)
@@ -11037,7 +12157,7 @@ def _resolve_run(command=None, need_fhr=0):
     elif kind == 'ukmo':
         _ukmo_resolve_run(need_fhr)
     elif kind == 'nomads_filter':
-        _nomads_resolve_run(need_fhr)
+        _nomads_resolve_run(need_fhr, first_fhr=first_fhr)
     else:
         _ecmwf_resolve_run()
     if RUN_DT is not None:
@@ -11089,8 +12209,9 @@ def _feed_step(h):
         # 3-hourly to F384. UCAR's 0.25 deg collection once went 12-hourly
         # past F240, and snapping to that ladder now throws away three
         # hours in four that the feed carries: time1 on the 2026-09-16 18Z
-        # run is 129 points, 0-384 h at 3 h.
-        return 3
+        # run is 129 points, 0-384 h at 3 h. Under the Blend's tier the
+        # hours between are NOMADS's (GFS_HOURLY).
+        return 1 if _gfs_hourly_hour(h) else 3
     if MODEL == 'nam':
         return 1 if h <= 36 else 3
     if MODEL == 'nbm':
@@ -11628,16 +12749,43 @@ def main(argv=None):
         # the wire before it counts as posted.
         _resolve_run(args.command,
                      (subh_file_hour(max(hours)) if by_minute else max(hours))
-                     if hours else 0)
+                     if hours else 0,
+                     first_fhr=(None if (by_minute or not hours)
+                                else min(hours)))
     except Exception as e:
         logging.error(f"Couldn't work out which {_md()['label']} run to use: {e}")
         sys.exit(1)
 
     hours = (subh_minutes(hours) if by_minute
              else _preflight_hours(hours, args.command))
+    # The hours the cycle has not posted yet (a rota lane that took the
+    # newest cycle part-posted, see _nomads_resolve_run): not asked for, so
+    # no frame is lost on them, and said apart from the hours the model
+    # declines (ANIM_PENDING vs ANIM_HOURS) so the rota asks for them again.
+    pending = []
+    if POSTED_TO is not None and not by_minute:
+        pending = [h for h in hours if h > POSTED_TO]
+        hours = [h for h in hours if h <= POSTED_TO]
+        if pending:
+            logging.info(f"{_md()['label']} {RUN_DT:%HZ} has not posted "
+                         + ", ".join(f"hour {h}" for h in pending)
+                         + " yet; they will be asked for again.")
     if not hours:
         _explain_no_hours(args.command)
         sys.exit(1)
+
+    # A RUN TOTAL'S F000 IS NO FRAME. Asked for among other hours, it comes
+    # off the ladder here instead of being "tried" and coming back empty: the
+    # rota read that as a LOST hour, asked for it again alone (padded with
+    # F006, since --animate needs a range), got one frame, and the piece
+    # failed -- so the second loss that files an hour as declined was never
+    # counted, and a Total Precip fan stopped at F066 for good (Evan,
+    # 2026-09-27). Asked for alone, the run function says why.
+    if (args.command in _NO_F000 and not by_minute and len(hours) > 1
+            and hours[0] <= 0):
+        hours = [h for h in hours if h > 0]
+        logging.info("F000 left off: a run total has nothing accumulated "
+                     "at hour 0.")
 
     # Profile-stack products: say it ONCE up front, not once per frame.
     if args.command in _PROFILE_CMDS:
@@ -11776,7 +12924,9 @@ def main(argv=None):
         if args.command == 'all':
             logging.error("--animate needs a single product, not 'all'.")
             sys.exit(2)
-        if len(hours) < 2:
+        # ...a person's, that is. The rota's lane files hour by hour, and a
+        # run total's lone retry is one hour once its F000 is off the ladder.
+        if len(hours) < 2 and not os.environ.get("FB_FRAMES_LIVE"):
             logging.error("--animate needs a RANGE of hours, e.g. --fhr 0-72/6.")
             sys.exit(2)
         frames_dir = wm.new_frames_dir(
@@ -11799,7 +12949,12 @@ def main(argv=None):
     def _set_hour(h):
         """Per-frame state, installed by the renderer in whichever process
         draws the frame (this one, or a forked worker)."""
-        global FHR, VALID_DT, SUB_MIN
+        global FHR, VALID_DT, SUB_MIN, GFS_HOURLY_ON
+        # The road this frame's GFS comes down: UCAR's, or NOMADS's hourly
+        # files between UCAR's steps under the Blend (GFS_HOURLY). Set before
+        # anything reads _md(), and set every frame, so a worker that drew
+        # F007 does not carry the switch into F009.
+        GFS_HOURLY_ON = FHR_UNIT != 'min' and _gfs_hourly_hour(h)
         if FHR_UNIT == 'min':
             # h counts MINUTES: the file is the hour it ends in, the valid
             # time is to the minute, and the header says both
@@ -11834,10 +12989,16 @@ def main(argv=None):
     run_tag = f"{RUN_DT:%Y%m%d%H}" if (animate and RUN_DT is not None) else None
 
     def _live_frame(idx, h, names):
-        dst = _live_frame_move(frames_dir, idx, h, _out_for(idx), names,
-                               run=run_tag)
-        if dst:
-            live_moved[idx] = dst
+        # The move-and-announce is the rota's (live frames); the prefetch
+        # below is every animated run's, a hand run from a terminal or the
+        # page's Generate included (until 2026-10-02 the hook itself was
+        # only installed under FB_FRAMES_LIVE, so only a rota lane ever
+        # started the next piece's data).
+        if live:
+            dst = _live_frame_move(frames_dir, idx, h, _out_for(idx), names,
+                                   run=run_tag)
+            if dst:
+                live_moved[idx] = dst
         if idx == 0 and names:
             # Frame 0 has just shown what this product reads, and the pool
             # is about to take over the rendering: the moment to start on
@@ -11861,9 +13022,12 @@ def main(argv=None):
     # hour the model declined from one the render lost.
     if animate:
         print("ANIM_HOURS " + ",".join(str(int(h)) for h in hours), flush=True)
+        if pending:
+            print("ANIM_PENDING " + ",".join(str(int(h)) for h in pending),
+                  flush=True)
 
     made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label,
-                           on_frame=_live_frame if live else None)
+                           on_frame=_live_frame)
 
     if animate:
         # Assemble in HOUR order, never completion order. MOVE, not copy:
@@ -11912,6 +13076,13 @@ def main(argv=None):
         _finish_next_piece_prefetch()
         if len(frames) >= 2:
             print("PROGRESS 0.95 Encoding animation...", flush=True)
+            _finish_animation(frames_dir, frames, fps)
+        elif frames and live:
+            # A FAN PIECE OF ONE FRAME IS STILL A PIECE. The rota files hour
+            # by hour and plays nothing; a lone hour it asks for again comes
+            # padded with a built neighbour, and when the lone hour is lost
+            # a second time this is all that is left. Exit 1 here booked the
+            # whole fan a cooldown instead of filing that second loss.
             _finish_animation(frames_dir, frames, fps)
         else:
             logging.error("Animation produced fewer than 2 frames; nothing to play.")

@@ -106,10 +106,24 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #                          lose their stars, bare 60-75 kt maxima gain them);
 #                          no dateline double stars; the PFJ/STJ ordering
 #                          veto stays in its own hemisphere
+#              2026-09-27  the classes read the dynamic tropopause (GFS 2 PVU
+#                          theta >= 337.5 K is the STJ; the 40-deg cap only in
+#                          a hemisphere's summer), superposition is one
+#                          tropopause wall, and an axis no longer flips class
+#                          for under 2.5 deg -- the ridge-crest STJ at 46N
+#                          was PFJ, and a Labrador core was magenta
+#              2026-09-27b a core's tropopause is read across the flow, out
+#                          to 2.5 deg on its cyclonic side (THE FOLD): a
+#                          PFJ core on the warm lip of a fold beside a cold
+#                          low is seeded, not dropped as subtropical air,
+#                          and no STJ poleward of it vetoes it -- Helene's
+#                          26 Sep 2024 300 mb chart drew no jet at all
 #   wind500, wind700, wind850, wind925
 #              2026-09-21  a ramp of each level's own and the weak-wind fade
 #   jet300     2026-09-21  the polar discs' jet chart, same STJ floors
 #              2026-09-21b same relative jet max
+#              2026-09-27  same dynamic-tropopause classes and superposition
+#              2026-09-27b same fold-aware core read
 #   scp, scplm, sigtor, sigtorf
 #              2026-09-24  the shear each composite weighs rides as barbs
 #                          over its fill (EBWD; sfc-6 km for fixed STP)
@@ -118,24 +132,61 @@ _SAVED = (r'✅.*?Saved:\s*(\S+\.png)', r'✅\s*Generated\s+(\S+\.png)')
 #                          are folded in after the METARs, in every engine
 #                          that calls ingest_surface_obs; with station
 #                          models on, they plot in the METARs' gaps
+#   mslp, forecast_maps.py:mslp
+#              2026-09-27  the surface chart's barbs are the thickness chart's
+#                          count (weather_maps.standard_barb_skip) in every
+#                          engine: the US Overview had ninety across and no
+#                          isobar could be seen. anomaly_maps answers to
+#                          "mslp" too and did not change, so it keeps its mark
+#              2026-09-27b the surface chart doubles that: twice the
+#                          thickness chart's barbs (surface_barb_skip)
+#              2026-09-29  the key under every surface plate names every
+#                          layer on it -- H/L, isotherms, barbs -- not the
+#                          isobars alone (weather_maps.surface_layer_keys).
+#                          The round polar discs, ecmwf_od and deepmind_fgn
+#                          answer to "mslp" and were not touched, so they are
+#                          held at the mark they had
 #
 # A "script:subcommand" entry is ONE engine's chart and wins over the bare
 # subcommand for that engine. The bare word is every engine that answers to
 # it -- twelve of them answer to "mslp" -- and bumping it for a change to one
 # retires the other eleven's frames, which are already right, at up to an
 # hour and a half of rendering a fan.
-CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-24m",
+CHART_EPOCH = {"thickness": "2026-09-19c", "mslp": "2026-09-29",
+               "anomaly_maps.py:mslp": "2026-09-24m",
+               "arctic_polar.py:mslp": "2026-09-27b",
+               "antarctica_polar.py:mslp": "2026-09-27b",
+               "ecmwf_od.py:mslp": "2026-09-27b",
+               "deepmind_fgn.py:mslp": "2026-09-27b",
                "tempgrad": "2026-09-24m", "surfrh": "2026-09-24m",
                "surfdew": "2026-09-24m", "apptemp": "2026-09-24m",
-               "forecast_maps.py:mslp": "2026-09-19b",
+               "forecast_maps.py:mslp": "2026-09-29",
                "slpprecip": "2026-09-19", "cprecip": "2026-09-19",
                "ceil": "2026-09-19", "vis": "2026-09-19",
-               "wind300": "2026-09-21c", "wind200": "2026-09-21c",
-               "jet300": "2026-09-21b",
+               "wind300": "2026-09-27b", "wind200": "2026-09-27b",
+               "jet300": "2026-09-27b",
                "wind500": "2026-09-21", "wind700": "2026-09-21",
                "wind850": "2026-09-21", "wind925": "2026-09-21",
                "scp": "2026-09-24", "scplm": "2026-09-24",
-               "sigtor": "2026-09-24", "sigtorf": "2026-09-24"}
+               "sigtor": "2026-09-24", "sigtorf": "2026-09-24",
+               # the WV vorticity charts' isotherm numbers went house cyan
+               "500wv": "2026-10-02w", "500wvup": "2026-10-02w",
+               "500wvlo": "2026-10-02w"}
+
+# forecast_maps' precip and snow AMOUNT charts, 2026-09-30p: each prints its
+# own amount at spots across the map, in its band's color wrapped in black
+# (forecast_maps._stamp_amounts; Evan, at Total Precip Accumulation: "have
+# something similar for precip charts"). forecast_maps' own entries only --
+# no other engine draws these.
+for _sub in ("ptotal", "p6", "p12", "p24",
+             "sn6", "sn12", "sn24", "sntot", "snk6", "snk12", "snk24",
+             "snktot", "fzra", "snod", "snowchg",
+             "ensqpf", "spreadqpf",
+             "hrefpmm", "hrefpmm3", "hreflpmm", "hreflpmm3", "hrefavg",
+             "hrefavg3", "srefqpf3", "srefqpf6", "srefqpf12", "srefqpf24",
+             "srefqpfmax24", "srefsnow24"):
+    CHART_EPOCH[f"forecast_maps.py:{_sub}"] = "2026-09-30p"
+del _sub
 
 # ...AND THE CHANGE THAT IS ONE ENGINE'S WHOLE CATALOG.
 #
@@ -196,7 +247,28 @@ SCRIPT_EPOCH = {"weather_maps.py": "2026-09-19-rrfs",
 #
 #   2026-09-19 the forecast hour reads once, in the blue row (FHxxx), and no
 #              longer in the title beside it
-EPOCH_ALL = "2026-09-19"
+#   2026-09-28 the key stands down the right side of the map in the pane look
+#              (weather_maps._pane_key_right), and the band under the map it
+#              left is trimmed away -- every chart with a color key
+#   2026-09-30 the label type: contour numbers 10 pt bold in a 2.6 px casing
+#              (isotherm numbers white), city names FrostByte cyan, METAR
+#              plots 5 pt, and the save-time declutter that hides or re-places
+#              a number the frame cuts or a plot buries -- every chart (Evan:
+#              "yeah bump it")
+#   2026-10-01 city names ice #AEE6FF in black (weather_maps.CITY_STYLE), on
+#              every chart that names a city; and on every surface analysis
+#              drawn with station models, the gridded barbs, the lattice
+#              temperature stamps and the county lines stand down for them
+#              (weather_maps.stations_carry) -- Evan: "do 1 and 2 and bump
+#              the epoch"
+#   2026-10-01b counties leave the sector tier of every gridded chart,
+#              analysis and forecast; the hazard charts keep theirs
+#              (weather_maps._draw_us_counties subject=True). Minutes after
+#              the "a" bump, so the frames it retires are few.
+#   2026-10-02   every upper-air chart's key names each layer on it, the
+#                vort-max stamps are half the ink, and Evan asked for every
+#                chart to be done over ("all charts should be done over")
+EPOCH_ALL = "2026-10-02"
 
 
 def refresh_s(region_key):

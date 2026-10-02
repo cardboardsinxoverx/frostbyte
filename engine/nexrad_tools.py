@@ -271,6 +271,18 @@ _L2_NOTES = {
 }
 
 
+_NOTES["NOWC"] = (
+    "FrostByte Nowcast",
+    "The newest reflectivity scan carried forward, five minutes a frame to "
+    "an hour, on the motion the last five scans show (block-by-block phase "
+    "correlation, averaged, the newest pair counted twice). Advection only: "
+    "no growth, no decay, no model. It says where what is on the scope now "
+    "will be, and nothing about a cell that has not formed yet, or one "
+    "about to collapse. Each frame wears the warnings in effect at its "
+    "own time. Read it against the last hour's loop: where the "
+    "extrapolation and the trend disagree, trust the trend.")
+
+
 def _note_key(code):
     code = str(code or "").upper()
     if code in _NOTES:
@@ -850,6 +862,85 @@ def apply_floor(frame, floor):
     hide = floor_lut(table, floor)[idx]
     out[hide] = clear[hide]
     return out
+
+
+# --------------------------------------------------------------------------
+# The value under the cursor, for the scale's hover marker. The same index
+# layer the floor reads: its gray is the gate's value (radar_nexrad.
+# index_scale), so a pixel of the frame is a number without a render.
+# --------------------------------------------------------------------------
+_IDX = {}                       # idx path -> ((mtime_ns, size), uint8 array)
+_IDX_BYTES = 64 << 20
+
+
+def _index_layer(frame):
+    """The frame's index layer as an (H, W) uint8 array, or None. Held for
+    the next ask -- a hover asks on every mouse move, and a loop under a
+    resting cursor comes round again -- bounded in bytes."""
+    idx_p = layer_paths(frame)[1]
+    try:
+        st = os.stat(idx_p)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _IDX.pop(idx_p, None)
+    if hit is None or hit[0] != key:
+        import numpy as np
+        from PIL import Image
+        try:
+            with Image.open(idx_p) as im:
+                hit = (key, np.asarray(im.convert("L")))
+        except (OSError, ValueError):
+            return None
+    _IDX[idx_p] = hit                        # newest last
+    total = sum(v[1].nbytes for v in _IDX.values())
+    while total > _IDX_BYTES and len(_IDX) > 1:
+        old = _IDX.pop(next(iter(_IDX)))
+        total -= old[1].nbytes
+    return hit[1]
+
+
+def value_at(frame, fx, fy, floor=None):
+    """The gate value under frame point (fx, fy) -- 0..1 across the frame
+    -- as (value, over), or None where nothing is drawn: no echo, off the
+    frame, a frame with no index layer, or a gate the reader's `floor` took
+    off the picture. `over` is True past the top of the scale, where the
+    value is the scale's top edge."""
+    if not (0.0 <= fx < 1.0 and 0.0 <= fy < 1.0):
+        return None
+    table = frame_table(frame)
+    if table is None:
+        return None
+    idx = _index_layer(frame)
+    if idx is None:
+        return None
+    h, w = idx.shape[:2]
+    g = int(idx[min(h - 1, int(fy * h)), min(w - 1, int(fx * w))])
+    if g == 0:
+        return None
+    if floor is not None and floor_lut(table, floor)[g]:
+        return None
+    lo, step = float(table["lo"]), float(table["step"])
+    if g == 255:
+        return lo + 253.0 * step, True
+    return lo + (g - 0.5) * step, False
+
+
+def value_text(frame, value, over=False, unit=None):
+    """The marker's tag for `value` on `frame`'s scale: as many decimals as
+    one index step can tell apart, and `unit` (by default the one the
+    table names, if it does)."""
+    table = frame_table(frame) or {}
+    step = float(table.get("step") or 1.0)
+    places = 0 if step >= 0.9 else 1 if step >= 0.09 else \
+        2 if step >= 0.009 else 3
+    num = f"{value:.{places}f}"
+    if num.startswith("-") and float(num) == 0.0:
+        num = num[1:]
+    if unit is None:
+        unit = table.get("unit") or ""
+    text = f"≥{num}" if over else num
+    return f"{text} {unit}".strip()
 
 
 def floored_frames(paths, floor, tmpdir):

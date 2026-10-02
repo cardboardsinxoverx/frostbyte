@@ -16,8 +16,13 @@ Resources, which are the point of the design:
     shared with the pane), whole this time -- 5-15 MB for a stormy VCP 215;
   * one cut of one moment is decoded at a time and quantized straight to the
     cube's uint8 scale, so the decode never holds more than a sweep of floats;
-  * the grid is capped (MAX_VOXELS, 4 M by default, FB_VOL3D_MAX_VOXELS to
-    change it): 223 x 223 x 80 at the defaults, zlib-packed into the page;
+  * the grid is capped (MAX_VOXELS, 16 M by default, FB_VOL3D_MAX_VOXELS to
+    change it): about 450 x 450 x 78 -- 0.66 km columns in the 300 km box,
+    about a super-res radial's width at 75 km -- zlib-packed into the page
+    (~2.3 MB for a stormy volume). It was 4 M (1.33 km) until 2026-09-28;
+    the returns read blurred, and the max-pooled coarse grid also fattened
+    the cores (KBIS 00:41Z: 544 km3 at 50 dBZ against 328 on the fine grid,
+    the same 64-65 dBZ peak);
   * a baked page is cached per (volume, moment, radius) and reopened as is.
 
 Gridding. A voxel's center is turned into the radar's own coordinates -- slant
@@ -86,7 +91,7 @@ DEFAULT_RADIUS = 150
 TOP_KM = 20.0                     # the box's lid, km above sea level
 DZ_KM = 0.25
 MIN_DXY_KM = 0.25                 # finer than a gate buys nothing
-MAX_VOXELS = int(os.environ.get("FB_VOL3D_MAX_VOXELS", "4000000"))
+MAX_VOXELS = int(os.environ.get("FB_VOL3D_MAX_VOXELS", "16000000"))
 EARTH_KM = 6371.0
 AE_KM = EARTH_KM * 4.0 / 3.0      # the standard-refraction effective earth
 HALF_BEAM = 0.5                   # deg: the WSR-88D beam is ~0.95 wide
@@ -504,8 +509,9 @@ def _feature_lines(feat, lat0, lon0, radius_km):
 
 
 def _state_lines(lat0, lon0, radius_km):
-    """State outlines: cartopy's 10m STATES, which the pane draws (the baked
-    ne_10m_admin_1_lines leaves out the river borders -- MN/WI is one)."""
+    """State outlines: cartopy's 10m STATES, which the pane draws; the baked
+    ne_10m_admin_1_lines (shared polygon edges since 2026-10-02, river
+    borders included) is the fallback without cartopy."""
     try:
         import cartopy.feature as cfeature
         return _feature_lines(cfeature.STATES.with_scale("10m"),

@@ -615,7 +615,7 @@ def plot_season(basin, year, out_path, reflines=None):
                                       pe.Normal()])
         active = (now - s["fixes"][-1][0]).total_seconds() < 24 * 3600
         if active:
-            ax.scatter([ts[-1]], [ys[-1]], color="cyan", edgecolors="black",
+            ax.scatter([ts[-1]], [ys[-1]], color=hue, edgecolors="black",
                        s=70, zorder=10)
         disp = s["name"] or "INVEST"
         peak = f"{s['peak']:.0f} kt" if math.isfinite(s["peak"]) else "n/a"

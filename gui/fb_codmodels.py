@@ -111,6 +111,43 @@ MODEL_GROUPS = (
 # can offer them before the card is asked.
 STEPS = ("1", "3", "6", "12", "24")
 
+# THE TWO ENSEMBLES DRAWN FROM NCEP'S OWN PRODUCTS. The HREF's and the SREF's
+# charts are their published mean / PMM / probability files, so those charts
+# exist only for them and they draw nothing else (frostbyte_gui
+# .model_product_gap). Each has a product group of its own, named for it.
+# Evan, 2026-09-28: "why is HREF and SREF options in the left panel" -- they
+# were there on every model, as the only way IN: the model's own button was
+# dim unless one of its charts was already on screen. Now the group shows
+# only while its model is picked, the model's button always works (it lands
+# on the nearest chart of its own, _counterpart), and leaving it goes back to
+# the chart you were on.
+ENS_OWN = ("HREF", "SREF")
+
+# What a chart shows -> what to look for in an ensemble's own list, first
+# match wins: a reflectivity chart becomes the HREF's PMM reflectivity, a
+# precip total its PMM QPF, a 2 m temperature its mean 2 m temperature.
+_COUNTERPART_TOPICS = (
+    ("updraft helicity", "updraft helicity"), ("reflect", "reflect"),
+    ("helicity", "srh"), ("srh", "srh"), ("cape", "cape"),
+    ("lifted", "lifted"), ("dewpoint", "dewpoint"), ("2 m temp", "2 m temp"),
+    ("snow", "snow"), ("freezing", "freezing"), ("sleet", "sleet"),
+    ("qpf", "qpf"), ("precip", "qpf"), ("gust", "wind"), ("wind", "wind"),
+    ("visib", "visib"), ("ceiling", "ceiling"), ("lightning", "lightning"),
+    ("echo top", "echo top"), ("pwat", "pwat"), ("precipitable", "pwat"),
+)
+
+
+def _counterpart(label, items):
+    """The chart in `items` nearest what `label` shows; the first one when
+    nothing matches."""
+    text = str(label or "").lower()
+    for have, want in _COUNTERPART_TOPICS:
+        if have in text:
+            hit = next((i for i in items if want in i.lower()), None)
+            if hit:
+                return hit
+    return items[0] if items else None
+
 # How many frames one proxy lane takes: a landed piece is a dozen hours and
 # then two dozen (frostbyte_gui's FAN_CHUNK / FAN_CHUNK_LATER), so a piece is
 # one lane or two — which keeps the proxies a minute behind the frames rather
@@ -306,6 +343,9 @@ class ModelBrowser(QWidget):
         try:
             if self._mode == "Forecast":
                 groups = owner._fcst_groups(fcst)
+                model = self._model_now()
+                groups = {g: v for g, v in (groups or {}).items()
+                          if g not in ENS_OWN or g == model}
             else:
                 # The row's LIVE catalog, not the table of what it can hold:
                 # the United States row's list is the GFS adapter's shorter
@@ -317,6 +357,40 @@ class ModelBrowser(QWidget):
             return []
         return [{"group": g, "items": list(items)}
                 for g, items in (groups or {}).items()]
+
+    def _model_now(self):
+        cb = getattr(self._owner, "fcst_model", None)
+        return cb.currentText() if cb is not None else ""
+
+    def _ens_switch(self, name):
+        """(group, product) the card moves to when the model becomes `name`,
+        or None when the chart on screen stays. Into HREF / SREF: its own
+        chart nearest the one on screen. Out of one, while on its own chart:
+        the chart that was on screen before it was picked."""
+        owner = self._owner
+        if self._mode != "Forecast":
+            return None
+        group_cb, type_cb, _run = self._row()
+        if type_cb is None:
+            return None
+        now, cur = self._model_now(), type_cb.currentText()
+        try:
+            groups = owner._fcst_groups(self._region_spec()[2]) or {}
+        except Exception:                                     # noqa: BLE001
+            return None
+        if name in ENS_OWN and name != now:
+            own = list(groups.get(name) or [])
+            if own and cur not in own:
+                return name, _counterpart(cur, own)
+            return None
+        if now in ENS_OWN and name not in ENS_OWN and cur in (groups.get(now) or []):
+            back = getattr(self, "_before_ens", None)
+            if back and back[1] in (groups.get(back[0]) or []):
+                return back
+            first = next(((g, v[0]) for g, v in groups.items()
+                          if g not in ENS_OWN and v), None)
+            return first
+        return None
 
     def _row(self):
         """(group combo, product combo, handler) for the row this page is
@@ -397,6 +471,13 @@ class ModelBrowser(QWidget):
                 if isinstance(note, (tuple, list)):
                     note = " ".join(str(x) for x in note)
                 why = gap(name) if gap is not None else None
+                # A product gap the pick itself closes is no gap: HREF and
+                # SREF land on a chart of their own, and leaving one goes
+                # back to the chart before it (see _ens_switch).
+                if why:
+                    to = self._ens_switch(name)
+                    if to:
+                        why, note = None, f"Switches to {to[1]}."
                 out.append({"group": group, "name": name,
                             "note": (f"F{int(known.get(name, 384)):03d}"
                                      if known else ""),
@@ -1505,6 +1586,18 @@ class ModelBrowser(QWidget):
     def _pick_model(self, name):
         cb = getattr(self._owner, "fcst_model", None)
         if cb is not None and cb.isEnabled():
+            to = self._ens_switch(name)
+            if to:
+                group_cb, type_cb, _run = self._row()
+                if name in ENS_OWN and group_cb is not None and type_cb is not None:
+                    self._before_ens = (group_cb.currentText(), type_cb.currentText())
+                try:
+                    if group_cb is not None:
+                        group_cb.setCurrentText(to[0])
+                    if type_cb is not None:
+                        type_cb.setCurrentText(to[1])
+                except Exception:                             # noqa: BLE001
+                    pass
             cb.setCurrentText(name)
         self._runs_for = None        # a different model, a different cycle list
         self._aim()
@@ -1646,21 +1739,42 @@ class ModelBrowser(QWidget):
         if not cmd:
             return False
 
+        t0 = time.time()
+
+        def clock():
+            # The sentence keeps time while the lane is silent on a
+            # download. It used to promise "about 15 s" and then sit there
+            # for three minutes (a surface analysis behind two slow feeds,
+            # 2026-10-01); a number that is wrong is worse than a clock.
+            secs = int(time.time() - t0)
+            self._say(f"💾 Rendering {what} at full size to save it… "
+                      f"{secs // 60}:{secs % 60:02d}")
+            self.refresh()
+
         def done(dest, why):
+            timer = getattr(self, "_save_clock", None)
+            if timer is not None:
+                timer.stop()
+                self._save_clock = None
+            secs = int(time.time() - t0)
+            took = f"{secs // 60}:{secs % 60:02d}"
             if dest:
-                self._say(f"💾 Saved {what} at full size · "
+                self._say(f"💾 Saved {what} at full size in {took} · "
                           f"{os.path.dirname(dest)}")
                 pop = getattr(owner, "_open_product_popup", None)
                 if callable(pop):
                     pop([dest], f"Model Frame ({what})" if forecast
                         else "Analysis chart")
             else:
-                self._say(f"⚠ Could not save {what} — {why}.")
+                self._say(f"⚠ Could not save {what} — {why} (after {took}).")
             self.refresh()
 
         if full(cmd, done):
-            self._say(f"💾 Rendering {what} at full size to save it "
-                      f"(about 15 s)…")
+            self._say(f"💾 Rendering {what} at full size to save it…")
+            timer = self._save_clock = QTimer(self)
+            timer.setInterval(5000)
+            timer.timeout.connect(clock)
+            timer.start()
         else:
             self._say("💾 Still rendering the last save — one at a time.")
         self.refresh()

@@ -581,10 +581,23 @@ def _valid_label(init, L):
     return f"{int(L)} h\n{v:%a %HZ}"
 
 
+# An invest nobody has run a track for yet (no JTWC warning, no a-deck
+# tracker inside MAX_TRACK_AGE_H, no SHIPS) is a finished run with nothing to
+# make, not a failure: see tc_diagnostics.EXIT_NOTHING. The Tropical tab says
+# it in these words (fb_trop_auto.NOTHING_SAID["shearfcst"]).
+NOTHING_SAID = "no forecast track for it yet"
+
+
 def plot_shear_forecast(ids, out_path, now=None):
     now = now or datetime.now(UTC)
     ships = fetch_ships(ids)
     track = pick_track(ids, ships, now)
+    if track is None and tcd._is_invest(ids["atcf"]):
+        return tcd._nothing(
+            NOTHING_SAID,
+            f"No forecast track has been run for {ids['atcf']} yet (no "
+            f"warning, consensus or model tracker within {MAX_TRACK_AGE_H} h, "
+            f"and no SHIPS), so there is no shear forecast to draw.")
     if track is None:
         print(f"SCRIPT FAILED: no forecast track for {ids['atcf']} -- no official "
               f"forecast, consensus or model tracker within "
@@ -742,6 +755,8 @@ def _main(argv=None):
         return 1
     out = args.out or os.path.join(tcd.OUTPUT_DIR, f"tc_shearfcst_{ids['atcf']}.png")
     ok = plot_shear_forecast(ids, out)
+    if ok == tcd.NOTHING:
+        return tcd.EXIT_NOTHING
     if ok:
         print(f"Saved: {os.path.abspath(out)}")
     return 0 if ok else 1

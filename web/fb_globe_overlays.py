@@ -47,8 +47,9 @@ from:
     analysis    fb_sfc_analysis -- the WPC/OPC/NHC unified surface
                 analysis out of its own coded bulletin, plus TAFB's
                 tropical wave axes and ITCZ / monsoon trough read from
-                the Tropical Weather Discussions, in the drawn charts'
-                own front colors; and, over the basins no desk
+                the Tropical Weather Discussions, WFO Guam's west
+                Pacific monsoon trough read from its own, in the drawn
+                charts' own front colors; and, over the basins no desk
                 publishes, weather_maps.locate_itcz reading a global
                 GFS 850 hPa analysis -- the sector charts' own detector,
                 shipped apart from the hand analysis and labelled apart
@@ -67,13 +68,14 @@ Wire format
                "valid": "...", "extent": [...]},
      "sfc":   {"fronts": [{kind, pts:[[lon,lat]..]}], "centers": [...],
                "waves": [{lon, lat0, lat1, open}],
-               "itcz": [{kind, pts, src: "tafb"|"gfs",
+               "itcz": [{kind, pts, src: "tafb"|"guam"|"gfs",
                           anchors, fit: "gfs" -- an analyzed run drawn
                           between its own stated positions at the field's
                           resolution, `anchors` being what the desk wrote}],
                "storms": [...], "sym": {hu/ts/td: <b64 png>},
                "colors": {...}, "valid": "09Z 9 Sep",
-               "tafb": "06Z 9 Sep", "model": "06Z 9 Sep",
+               "tafb": "06Z 9 Sep", "guam": "00Z 9 Sep" (or ""),
+               "model": "06Z 9 Sep",
                "source": "..."},
      "built": "2026-09-05T20:44:00Z"}
 
@@ -305,10 +307,28 @@ def _imagery_resolve(product):
 # nearest_mrms_url exists for exactly this pairing and says so.
 #
 # Ten minutes because that is the full-disk scan cadence of the SLIDER
-# birds and the spacing of RainViewer's own past list. MSG's 15-minute
-# SEVIRI repeats a frame every third bucket, which is its real cadence and
-# not a defect.
+# birds and the spacing of RainViewer's own past list.
+#
+# ONE CLOCK PER LOOP, the flat map's rule (sector_map.loop_plan) on the
+# globe. Evan, 2026-09-29: "not all clouds in a satellite loop are animated
+# the same, some clouds move smoother than others." Measured on real world
+# sheets, a bird's share stood 100% still between frames while the rest
+# moved, three ways: Meteosat-9 scans every 15 minutes, so a 10-minute loop
+# held its Indian Ocean one bucket in three; CIRA's band_13 full-disk lists
+# miss about one slot in twenty per bird, and the bucket repeated that
+# bird's last scan; and the rota builds a bucket ten minutes after it opens,
+# before most birds have published it, then kept whatever was newest for
+# 48 hours. His call, put to him as a question:
+#   * a loop steps on the slowest PAINTING bird's cadence -- 30 minutes
+#     whenever Meteosat-9's share is in view, 10 otherwise (_loop_clock);
+#   * a bucket plays only when every bird painting the view has its OWN
+#     scan in it; one that does not is dropped, whether the scan never
+#     happened or is not out yet, and the loop reaches back past it rather
+#     than repeat a share (_imagery_frames).
 LOOP_STEP_MIN = 10
+# How near a bird's scan must sit to a bucket to be that bucket's own:
+# half a step, so the previous scan (a full step back) never passes.
+LOOP_OWN_SLACK_MIN = 5
 # A bucket in the past never changes, so built frames are CACHED per bucket
 # (see _frame_cache_read): a five-minute refresh rebuilds the bucket the
 # clock just opened, not fifty minutes of satellite. Three hours of keep is
@@ -327,6 +347,200 @@ def _loop_anchor():
     now = datetime.now(timezone.utc).replace(tzinfo=None, second=0,
                                              microsecond=0)
     return now - timedelta(minutes=now.minute % LOOP_STEP_MIN)
+
+
+def _scan_dt(ts):
+    """A scan stamp as naive UTC to the minute, or None. Takes the shapes
+    the feeds hand back: a datetime, a SLIDER slot int (20260929083020), or
+    a sheet stamp ("2026-09-29 08:30 UTC")."""
+    if ts is None:
+        return None
+    if isinstance(ts, datetime):
+        return ts.replace(tzinfo=None, second=0, microsecond=0)
+    s = str(ts).strip()
+    for fmt, n in (("%Y-%m-%d %H:%M", 16), ("%Y%m%d%H%M", 12)):
+        try:
+            return datetime.strptime(s[:n], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+# WHICH SCAN EACH BIRD PAINTED, beside the sheet rather than in the mosaic's
+# tuple -- _sheet_values_note's arrangement, for its reason: the tuple is the
+# shape a dozen callers and test doubles unpack. {sat id: scan datetime},
+# plus the Meteosats whose scan was their feed's newest when fetched (still
+# possibly ingesting; see _frame_scan_record).
+_SHEET_SCANS = {}
+
+
+def _sheet_scans_note(sheet, scans, fresh=()):
+    import weakref
+    key = id(sheet)
+
+    def _gone(_ref, key=key):
+        _SHEET_SCANS.pop(key, None)
+    _SHEET_SCANS[key] = (weakref.ref(sheet, _gone), dict(scans),
+                         sorted(fresh))
+
+
+def _sheet_scans(sheet, got=(), stamps=()):
+    """({sat id: scan}, [fresh ids]) for a mosaic's sheet. A mosaic that
+    noted nothing (a test double) is read off its own got/stamps, which
+    pair one to one whenever every bird stamped."""
+    hit = _SHEET_SCANS.get(id(sheet))
+    if hit is not None and hit[0]() is sheet:
+        return hit[1], hit[2]
+    if len(got) == len(stamps):
+        return {g: _scan_dt(s) for g, s in zip(got, stamps)}, []
+    return {}, []
+
+
+def _frame_scan_record(scans, fresh, at):
+    """What rides a cached frame so a later pass can judge it: each bird's
+    scan, which of them are this bucket's OWN, and which were a feed's
+    newest when fetched -- those play, and are rebuilt once the feed has
+    moved past them, so a raster fetched mid-ingest cannot stand for the
+    frame's 48 hours."""
+    own = sorted(b for b, t in scans.items()
+                 if t is not None
+                 and abs((t - at).total_seconds()) < LOOP_OWN_SLACK_MIN * 60)
+    return {"scans": {b: (t.strftime("%Y%m%d%H%M") if t else None)
+                      for b, t in sorted(scans.items())},
+            "own": own, "fresh": sorted(fresh)}
+
+
+def _bird_cadence(SM, sat_id, product):
+    """Minutes between one bird's scans on the feed this product reads: a
+    SLIDER full disk is 10; a Meteosat is its layer table's slot minutes."""
+    cfg = _met_cfg(SM, sat_id, product)
+    if cfg is not None:
+        try:
+            return max(1, int(cfg[4]))
+        except (TypeError, ValueError, IndexError):
+            pass
+    return LOOP_STEP_MIN
+
+
+def _met_cfg(SM, sat_id, product):
+    """The EUMETView cfg a Meteosat is read with for `product` --
+    _imagery_mosaic's own routing -- or None for a SLIDER bird."""
+    layers = getattr(SM, "_EUMETVIEW_LAYERS", {}) or {}
+    cfg = layers.get(sat_id)
+    if cfg is None:
+        return None
+    sandwich = (product == getattr(SM, "_SLIDER_SANDWICH", "fb_sandwich"))
+    router = getattr(SM, "_eumetview_cfg_for", None)
+    if not sandwich and router is not None:
+        try:
+            routed, _u = router(sat_id, product)
+        except Exception:                                      # noqa: BLE001
+            routed = None
+        if routed is not None:
+            cfg = routed
+    return cfg
+
+
+def _loop_clock(painting, product):
+    """The loop's step in minutes: the least common multiple of the painting
+    birds' cadences and LOOP_STEP_MIN -- 30 whenever Meteosat-9 (15) paints,
+    10 otherwise. Every painting bird has a scan of its own on each tick."""
+    import sector_map as SM
+    step = LOOP_STEP_MIN
+    for sid in painting or ():
+        step = math.lcm(step, _bird_cadence(SM, sid, product))
+    return step
+
+
+def _loop_painting(view, birds):
+    """The birds whose share of the picture the reader is looking at: the
+    feathered merge's own question (_birds_needed) over the page's view box,
+    or every bird when there is no box to ask about."""
+    birds = list(birds or ())
+    if not view:
+        return birds
+    try:
+        need = _birds_needed(list(view)[:4], birds)
+    except Exception:                                          # noqa: BLE001
+        need = []
+    return need or birds
+
+
+def _met_layers(SM, sat_id, product):
+    """Every EUMETView layer a Meteosat's share of a frame is drawn from."""
+    cfg = _met_cfg(SM, sat_id, product)
+    if cfg is None:
+        return []
+    out = [cfg[0]] + ([cfg[1]] if cfg[1] else [])
+    if product == getattr(SM, "_SLIDER_SANDWICH", "fb_sandwich"):
+        ir = _met_ir_birds().get(sat_id)
+        if ir:
+            out.append(ir[0])
+    return out
+
+
+def _met_newest(SM, sat_id, product):
+    """The OLDEST of the newest-ingested times across the layers a Meteosat's
+    share is drawn from (every one of them has to have the scan), or None
+    when EUMETView cannot say."""
+    look = getattr(SM, "_eumetview_newest", None)
+    if look is None:
+        return None
+    newest = None
+    for layer in _met_layers(SM, sat_id, product):
+        try:
+            t = look(layer)
+        except Exception:                                      # noqa: BLE001
+            t = None
+        if t is None:
+            return None
+        newest = t if newest is None or t < newest else newest
+    return newest
+
+
+def _scan_published(SM, sat_id, product, at):
+    """Has `sat_id` published its OWN scan for bucket `at` on the feed this
+    product reads? True, False, or None when the feed cannot say (a slot
+    list that did not answer, EUMETView's capabilities unreachable) -- which
+    the caller builds anyway and lets the frame's own record decide.
+
+    SLIDER: the slot list has a slot within LOOP_OWN_SLACK_MIN of the
+    bucket; the Sandwich needs its GeoColor base's slot as well as the IR
+    one, because the base is aged onto the IR and a base a scan behind
+    leaves most of the share standing still under a moving tint. Meteosat:
+    the bucket is on the bird's own cadence and its layers have ingested
+    it -- asked of the capabilities, because the WMS answers a time it does
+    not have with the scan before it."""
+    cfg = _met_cfg(SM, sat_id, product)
+    if cfg is not None:
+        step = _bird_cadence(SM, sat_id, product)
+        if (at.hour * 60 + at.minute) % step:
+            return False
+        newest = _met_newest(SM, sat_id, product)
+        return None if newest is None else at <= newest
+    sandwich = (product == getattr(SM, "_SLIDER_SANDWICH", "fb_sandwich"))
+    resolve = getattr(SM, "_slider_product_for", None)
+    pid = (product if sandwich or resolve is None
+           else resolve(sat_id, product)[0])
+    lists = [pid]
+    parts = (getattr(SM, "_SANDWICH_PARTS", {}) or {}).get(sat_id)
+    if sandwich and parts:
+        lists.append(parts[0])
+    latest = getattr(SM, "_slider_latest_ts", None)
+    if latest is None:
+        return None
+    for p in lists:
+        try:
+            slots = latest(sat_id, product=p, sector="full_disk")
+        except Exception:                                      # noqa: BLE001
+            slots = None
+        if not slots:
+            return None
+        if not any(t is not None and abs((t - at).total_seconds())
+                   < LOOP_OWN_SLACK_MIN * 60
+                   for t in (_scan_dt(s) for s in slots)):
+            return False
+    return True
 
 
 def _frame_cache_read(cache_dir, name, extent, ppd):
@@ -530,9 +744,131 @@ def _cov_unpack(rec):
 TILE_CACHE_MAX_AGE_S = 6 * 3600
 
 
-def _tile_newest(cache_dir, tag, z, tx, ty, box, ppd):
+def _birds_needed(box, birds, step=2.0):
+    """Which of `birds` (the world's answered set) a tile over `box` NEEDS:
+    the ones the feathered merge would give weight to somewhere in it.
+
+    Not "whose disk reaches the box". A disk reaches 81 degrees from its
+    nadir and the merge stops listening long before that: past
+    LIMB_FADE_DEG the picture is faded out, and behind the closest bird
+    by more than FEATHER_DEG its weight is nil (_imagery_mosaic). So MTG
+    at 0E "sees" the South Atlantic tile at 120W-60W and contributes not
+    one pixel to it, and a tile without it is whole. Asking the merge's
+    own question -- on a coarse grid, the same great-circle distance
+    _nadir_score uses -- is what keeps this from refusing tiles over a
+    bird's dead fringe, and from ever letting one through that is missing
+    a bird the reader would have seen."""
+    if not birds:
+        return []
+    try:
+        import sector_map as SM
+        geo = getattr(SM, "_SLIDER_GEO", {}) or {}
+    except Exception:                                          # noqa: BLE001
+        return []
+    lons_s = {}
+    for sid in birds:
+        try:
+            lons_s[sid] = float(geo[sid]["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not lons_s:
+        return []
+    b = [float(v) for v in box[:4]]
+    nx = max(2, int(math.ceil((b[1] - b[0]) / step)) + 1)
+    ny = max(2, int(math.ceil((b[3] - b[2]) / step)) + 1)
+    lons = np.linspace(b[0], b[1], nx)[None, :]
+    lats = np.linspace(b[3], b[2], ny)[:, None]
+    coslat = np.cos(np.radians(lats))
+    dist = {}
+    for sid, lon_s in lons_s.items():
+        dlon = np.abs(((lons - lon_s + 180.0) % 360.0) - 180.0)
+        c = coslat * np.cos(np.radians(dlon))
+        dist[sid] = np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+    best = np.minimum.reduce([np.where(d < LIMB_FADE_DEG[1], d, 1e9)
+                              for d in dist.values()])
+    out = []
+    for sid in birds:
+        d = dist.get(sid)
+        if d is None:
+            continue
+        if bool(np.any((d < LIMB_FADE_DEG[1]) & (d <= best + FEATHER_DEG))):
+            out.append(sid)
+    return out
+
+
+def _tile_birds(rec):
+    """The birds a cached tile record was built from, or None when the
+    record is too old to say. New records carry `birds` outright; older
+    ones are read off the sheet's own source line, which has always named
+    them."""
+    birds = rec.get("birds") if isinstance(rec, dict) else None
+    if isinstance(birds, (list, tuple)):
+        return {str(b) for b in birds}
+    sheets = (rec.get("sheets") or []) if isinstance(rec, dict) else []
+    src = str((sheets[0] if sheets else {}).get("source") or "")
+    if not src:
+        return None
+    known = set()
+    try:
+        import sector_map as SM
+        known |= set(getattr(SM, "_SLIDER_GEO", {}).keys())
+        known |= set(getattr(SM, "_EUMETVIEW_LAYERS", {}).keys())
+    except Exception:                                          # noqa: BLE001
+        pass
+    return {sid for sid in known if sid in src}
+
+
+def _tile_stands(rec, box, birds, cov=None, ext=None):
+    """Is this cached tile still a picture of the world it would sit on?
+
+    THE OUTAGE TILE. EUMETView went down for an hour on 2026-09-25; the
+    world sheet and the warm's tiles built in that hour carried the SLIDER
+    birds alone, honestly. When the Meteosats came back the next world
+    sheet had them -- and the warm, judging its tiles by AGE, called the
+    outage-era ones fresh for another half hour (two hours over
+    Meteosat-only ground) and kept shipping them over a world that now
+    knew better. On the page a tile wins over the world sheet wherever
+    it has pixels, so the reader saw GOES-19's limb-tapered picture
+    ending in a hard line against the world's Meteosat rendering, and
+    then watched the view sharpen on top of it.
+
+    So a tile is judged against the world it is about to be drawn on:
+    every bird the world answered with whose disk reaches this box must
+    be among the birds the tile was built from, and -- when both sides
+    can say -- the tile must cover the box as fully as the world does
+    (the build-time guard, re-asked at read time against TODAY'S world).
+    A tile that fails is not shipped and is not fresh, which is the same
+    as it never having been built: the world sheet shows through until
+    the warm rebuilds it, and the warm rebuilds it next."""
+    if not birds or not isinstance(rec, dict):
+        return True
+    need = _birds_needed(box, birds)
+    if not need:
+        return True
+    have = _tile_birds(rec)
+    if have is None:
+        return True                 # too old to say; the age rule stands
+    if any(b not in have for b in need):
+        return False
+    cover = rec.get("cover")
+    if cover is not None and cov is not None and ext is not None:
+        try:
+            if float(cover) + FOCUS_COVER_SLACK < _plane_cover(
+                    cov, ext, list(box)):
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def _tile_newest(cache_dir, tag, z, tx, ty, box, ppd, birds=None, cov=None,
+                 ext=None):
     """The newest cached tile for one place on the lattice, WHATEVER SCAN
     BUCKET it came from, or None.
+
+    `birds` (the world's answered set, with its `cov` and `ext`) turns on
+    _tile_stands: a tile missing a bird the world has is skipped, and an
+    older complete one behind it is taken instead.
 
     This is what lets the globe be sharp everywhere. A tile is pinned to a
     ten-minute bucket because that is when the imagery changes, and if
@@ -558,6 +894,8 @@ def _tile_newest(cache_dir, tag, z, tx, ty, box, ppd):
         stem = os.path.basename(path)[:-len(".json")]
         rec = _frame_cache_read(cache_dir, stem, box, ppd)
         if rec is not None:
+            if not _tile_stands(rec, box, birds, cov, ext):
+                continue
             sh = (rec.get("sheets") or [None])[0]
             if sh is not None:
                 # WHICH SCAN THIS IS, said out loud. The bucket lives in the
@@ -729,8 +1067,116 @@ def _sheet(arr, extent, valid="", source="", quantize=False, gray=False,
     img = _png_b64(arr, quantize, gray, photo)
     if img is None:
         return None
-    return {"img": img, "extent": [round(float(v), 4) for v in extent],
-            "valid": str(valid or ""), "source": str(source or "")}
+    out = {"img": img, "extent": [round(float(v), 4) for v in extent],
+           "valid": str(valid or ""), "source": str(source or "")}
+    val = _val_b64(_sheet_values(arr))
+    if val is not None:
+        out["val"] = val
+    return out
+
+
+# THE NUMBERS BEHIND A SATELLITE SHEET, for the colorbar's hover marker.
+#
+# The imagery ships as lossy photographs, and the IR table repeats its
+# colors (white at -110 C and again at -15, black at -75 and +26), so the
+# page cannot read a temperature back out of a pixel. A sheet whose colors
+# stand for one measured number -- a thermal band, the Sandwich's tint --
+# therefore carries that number beside the picture as `val`: the
+# brightness temperature as a GVAR count (the 8 bits SLIDER itself ships,
+# _counts_from_bt) in grey, alpha where there is a number, as lossless
+# grey+alpha PNG.
+#
+# AT HALF RESOLUTION, every second pixel each way (Evan, 2026-09-28,
+# choosing between half and full: "do the half resolution one"). A
+# quarter of the pixels is about 40% of the photograph's bytes on the wire
+# where full resolution was the photograph's size again; the marker is a
+# reading, and a reading a pixel over at 2 km is still the top under the
+# cursor.
+#
+# The mosaic hands the numbers over beside the array it returns rather
+# than in its tuple (_sheet_values_note): every caller already passes that
+# array straight to _sheet, and the tuple is the shape a dozen callers and
+# test doubles unpack.
+SAT_VALUE_STEP = 2
+_SHEET_VALUES = {}
+
+
+def _sheet_values_note(sheet, bt_c):
+    """Remember `bt_c` (H, W float32 C, NaN where nothing was measured) as
+    the numbers behind the picture `sheet`, for as long as it lives."""
+    import weakref
+    key = id(sheet)
+
+    def _gone(_ref, key=key):
+        _SHEET_VALUES.pop(key, None)
+    _SHEET_VALUES[key] = (weakref.ref(sheet, _gone), bt_c)
+
+
+def _sheet_values(arr):
+    hit = _SHEET_VALUES.get(id(arr))
+    if hit is None or hit[0]() is not arr:
+        return None
+    return hit[1]
+
+
+def _val_b64(bt_c):
+    """The `val` layer for a sheet's numbers, or None when there are none."""
+    if bt_c is None:
+        return None
+    sub = np.asarray(bt_c, dtype="float32")[::SAT_VALUE_STEP,
+                                            ::SAT_VALUE_STEP]
+    ok = np.isfinite(sub)
+    if not ok.any():
+        return None
+    counts = np.round(_counts_from_bt(np.where(ok, sub, 0.0) + 273.15))
+    a = np.zeros(sub.shape + (4,), dtype="uint8")
+    a[..., 0] = a[..., 1] = a[..., 2] = counts.astype("uint8")
+    a[..., 3] = np.where(ok, 255, 0).astype("uint8")
+    return _png_b64(np.ascontiguousarray(a), gray=True)
+
+
+def _product_has_values(product):
+    """Do this imagery product's sheets carry `val` layers: the Sandwich
+    (its tint is the window channel's) and the thermal bands."""
+    if product == "fb_sandwich":
+        return True
+    try:
+        import sector_map as SM
+        return (SM._slider_product_for("goes-19", product)[0]
+                in SM._SLIDER_THERMAL)
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def _bird_values(SM, sat_id, pid, win, wpx, hpx, max_tiles, ts_try,
+                 ts_str):
+    """(brightness temperature C, measured) behind a SLIDER bird's picture
+    of a thermal band over this window, or None: the counts its palette
+    index carries, which is exactly what sector_map._thermal_lut drew the
+    picture from. Pinned to the slot the picture came from, so a scan
+    published between the two reads cannot put one moment's numbers under
+    another's colors."""
+    if pid not in getattr(SM, "_SLIDER_THERMAL", ()):
+        return None
+    if (sat_id, pid, "full_disk") in getattr(SM, "_slider_unpaletted", ()):
+        return None                     # CIRA's picture: no counts under it
+    try:
+        slot = ts_try
+        if slot is None and ts_str:
+            slot = SM._slider_nearest_ts(sat_id, pid, SM._slot_of(ts_str),
+                                         sector="full_disk")
+        got = SM._slider_warp_counts(sat_id, win, wpx, hpx,
+                                     max_tiles=max_tiles, product=pid,
+                                     ts_override=slot, sector="full_disk")
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("imagery: %s counts for the colorbar unavailable (%s)",
+                    sat_id, e)
+        return None
+    if got is None:
+        return None
+    counts, ok, _ts = got
+    return ((np.asarray(SM._ir_bt_from_counts(counts)) - 273.15
+             ).astype("float32"), np.asarray(ok, dtype=bool))
 
 
 # HOW SHARP THE PHOTOGRAPHIC SHEETS MAY BE, AND WHAT PAYS FOR IT.
@@ -1793,8 +2239,15 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
     ppd_x = W / float(ext[1] - ext[0])
     ppd_y = H / float(ext[3] - ext[2])
     got, stamps, made, placed = [], [], {}, []
+    scans, fresh = {}, set()
 
-    def _place(sat_id, rgba, ts, win, wpx, hpx):
+    def _place(sat_id, rgba, ts, win, wpx, hpx, vals=None, scan=None):
+        """`vals`: (brightness temperature C, measured) on the window's
+        grid -- the numbers behind this bird's share of the picture, when
+        its colors have one (see _sheet_values). `scan`: the scan this
+        share really is when the stamp alone would overstate it (a tint
+        that fell back a scan); the stamp's own minute otherwise."""
+        scans[sat_id] = scan if scan is not None else _scan_dt(ts)
         nadir = _nadir_score(win, wpx, hpx, SM._SLIDER_GEO[sat_id]["lon"])
         ok = rgba[..., 3] > 0
         # The same limb fade the cloud layer wears, for the same reason:
@@ -1803,7 +2256,7 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
         rgba = rgba.copy()
         rgba[..., 3] = (rgba[..., 3].astype("float32")
                         * _limb_taper(nadir)).astype("uint8")
-        placed.append((rgba, nadir.astype("float32"), win))
+        placed.append((rgba, nadir.astype("float32"), win, vals))
         _wrap_plane(cov, ext, np.ones(ok.shape, dtype="float32"), ok, win)
         got.append(sat_id)
         if ts:
@@ -1900,7 +2353,10 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                                         "fb_sandwich"))):
             rgba = _star_overlay(SM, sat_id, rgba, win, wpx, hpx,
                                  product, at, max_tiles)
-        _place(sat_id, rgba, ts, win, wpx, hpx)
+        vals = None
+        if bt_plane is None:
+            vals = _bird_values(SM, sat_id, slider_pid, win, wpx, hpx,
+                                max_tiles, ts_try, ts)
         if bt_plane is not None and sat_id in SM._SANDWICH_PARTS:
             # Keep what this bird MEASURED alongside what it drew: the
             # sandwich's own IR counts, refetched off the disk-cached
@@ -1918,9 +2374,13 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                             "plane (%s)", sat_id, e)
             if got3 is not None:
                 counts, cok, _cts = got3
-                _wrap_plane(bt_plane, ext,
-                            SM._ir_bt_from_counts(counts) - 273.15,
-                            np.asarray(cok, dtype=bool), win)
+                bt_c = SM._ir_bt_from_counts(counts) - 273.15
+                cok = np.asarray(cok, dtype=bool)
+                _wrap_plane(bt_plane, ext, bt_c, cok, win)
+                # ...and it is the very number the tint was drawn from:
+                # what the colorbar's marker reads back
+                vals = (np.asarray(bt_c, dtype="float32"), cok)
+        _place(sat_id, rgba, ts, win, wpx, hpx, vals=vals)
 
     # ---- the Meteosats: each bird's own full-color view ----------------
     for sat_id, cfg in SM._EUMETVIEW_LAYERS.items():
@@ -1963,11 +2423,23 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
             rgba = SM.resample_rgba_to_extent(rgba, lo, la, win, wpx, hpx)
             if rgba is None:
                 continue
+        met_vals, ir_scan = {}, {}
         if sandwich:
             rgba = _met_sandwich(SM, sat_id, rgba, win, wpx, hpx,
-                                 bt_plane, ext, fits, made, at)
+                                 bt_plane, ext, fits, made, at,
+                                 vals_out=met_vals, scan_out=ir_scan)
+        # The share is as old as the older of its two halves: a tint read
+        # off the scan before is a share that did not move.
+        scan = _scan_dt(when)
+        tint = _scan_dt(ir_scan.get(sat_id))
+        if scan is not None and tint is not None and tint < scan:
+            scan = tint
+        if at is not None and scan is not None:
+            newest = _met_newest(SM, sat_id, product)
+            if newest is not None and scan >= newest:
+                fresh.add(sat_id)
         _place(sat_id, rgba, when.strftime("%Y-%m-%d %H:%M UTC"),
-               win, wpx, hpx)
+               win, wpx, hpx, vals=met_vals.get(sat_id), scan=scan)
 
     # ---- the feathered merge -------------------------------------------
     # Two reductions over the placed windows: first the closest claimed
@@ -1976,12 +2448,16 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
     # reproduces the old winner-take-all to the pixel.
     if placed:
         best = np.full((H, W), 1e9, dtype="float32")
-        for rgba, nadir, win in placed:
+        for rgba, nadir, win, _v in placed:
             eff = np.where(rgba[..., 3] > 0, nadir, np.float32(1e9))
             _wrap_plane(best, ext, eff, None, win, op="min")
         rgb_sum = np.zeros((H, W, 3), dtype="float32")
         w_sum = np.zeros((H, W), dtype="float32")
-        for rgba, nadir, win in placed:
+        numbered = any(v is not None for _r, _n, _w, v in placed)
+        if numbered:
+            v_sum = np.zeros((H, W), dtype="float32")
+            v_w = np.zeros((H, W), dtype="float32")
+        for rgba, nadir, win, vals in placed:
             a = rgba[..., 3].astype("float32") / 255.0
             bw = _wrap_gather(best, ext, nadir.shape, win)
             u = np.clip((bw + FEATHER_DEG - nadir) / FEATHER_DEG,
@@ -1990,6 +2466,15 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                         rgba[..., :3].astype("float32") * u[..., None],
                         None, win, op="add")
             _wrap_plane(w_sum, ext, u, None, win, op="add")
+            if numbered and vals is not None \
+                    and vals[0].shape == u.shape:
+                # the SAME weight the color got, so through a seam the
+                # number crossfades exactly as the picture does
+                uv = u * vals[1]
+                _wrap_plane(v_sum, ext,
+                            np.where(vals[1], vals[0], 0.0) * uv,
+                            None, win, op="add")
+                _wrap_plane(v_w, ext, uv, None, win, op="add")
         live = w_sum > 1e-4
         sheet[..., :3] = np.where(
             live[..., None],
@@ -1998,12 +2483,23 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
         sheet[..., 3] = np.where(
             live, np.clip(w_sum, 0.0, 1.0) * 255.0 + 0.5, 0.0
         ).astype("uint8")
+        if numbered:
+            # A pixel reads a number only where MOST of its color came
+            # from birds with numbers behind them: where a picture-only
+            # bird (a Meteosat's own rendering of a band) carries the
+            # blend, the colorbar says nothing rather than quote the
+            # other bird's temperature for somebody else's pixel.
+            measured = live & (v_w >= 0.5 * w_sum) & (v_w > 1e-4)
+            _sheet_values_note(sheet, np.where(
+                measured, v_sum / np.maximum(v_w, 1e-6),
+                np.nan).astype("float32"))
 
+    _sheet_scans_note(sheet, scans, fresh)
     return sheet, got, stamps, made, cov
 
 
 def _met_sandwich(SM, sat_id, rgba, win, wpx, hpx, bt_plane, ext, fits,
-                  made, at):
+                  made, at, vals_out=None, scan_out=None):
     """One Meteosat's color view, sandwiched -- or returned untouched when
     the tint cannot be honestly made.
 
@@ -2028,6 +2524,8 @@ def _met_sandwich(SM, sat_id, rgba, win, wpx, hpx, bt_plane, ext, fits,
                     "sandwich stays plain there", sat_id)
         return rgba
     luma, ok, _ts = out
+    if scan_out is not None:
+        scan_out[sat_id] = _ts          # which scan the tint was read off
     fit = None
     if bt_plane is not None:
         ref = _wrap_gather(bt_plane, ext, luma.shape, win)
@@ -2046,12 +2544,19 @@ def _met_sandwich(SM, sat_id, rgba, win, wpx, hpx, bt_plane, ext, fits,
             return rgba
     a, c = fit
     bt_k = a * luma.astype("float64") + c + 273.15
-    blended = SM._sandwich_blend(rgba, _counts_from_bt(bt_k), ok)
+    counts = _counts_from_bt(bt_k)
+    blended = SM._sandwich_blend(rgba, counts, ok)
+    if blended is not None and vals_out is not None:
+        # the fitted temperature the tint was drawn from, back through the
+        # same GVAR curve the tint read it with -- what the marker says
+        vals_out[sat_id] = (
+            (np.asarray(SM._ir_bt_from_counts(counts)) - 273.15
+             ).astype("float32"), np.asarray(ok, dtype=bool))
     return rgba if blended is None else blended
 
 
 def _build_focus_tile(name, box, ppd, mosaic, fits, cov, ext, cache_dir,
-                      src_of, imagery, max_tiles):
+                      src_of, imagery, max_tiles, birds=None):
     """One pyramid tile: built, checked against the world's coverage, and
     cached under its own place on the lattice. None when it could not be
     built or should not be trusted.
@@ -2076,6 +2581,18 @@ def _build_focus_tile(name, box, ppd, mosaic, fits, cov, ext, cache_dir,
                     "— a bird is missing from it, so it is dropped rather "
                     "than drawn as clear sky", name, have * 100, want * 100)
         return None
+    # ...and BY NAME, not only by area: a bird the world answered with
+    # whose disk reaches this box has to be in the tile, or the tile is
+    # a picture of an outage and must not be cached as if it were the
+    # sky (see _tile_stands). Coverage alone let a GOES-19-only tile
+    # through wherever the missing Meteosat's ground was mostly under
+    # GOES-19's own disk.
+    missing = [b for b in _birds_needed(box, birds) if b not in got]
+    if missing:
+        log.warning("focus tile %s is missing %s, which the world has; "
+                    "dropped rather than cached as the sky",
+                    name, ", ".join(missing))
+        return None
     sh = _sheet(sheet, box, max(stamps) if stamps else "", src_of(got),
                 gray=not imagery, photo=imagery)
     if sh is None:
@@ -2085,8 +2602,11 @@ def _build_focus_tile(name, box, ppd, mosaic, fits, cov, ext, cache_dir,
     # -- see _tile_newest, which stamps the cached ones off the same
     # trailing field for the same reason.
     sh["bucket"] = name.rsplit("_", 1)[-1]
+    # The record says WHAT IT WAS BUILT FROM and how much of its box that
+    # covered, so the next world sheet can judge it (_tile_stands).
     _frame_cache_write(cache_dir, name, box, ppd,
-                       {"valid": sh.get("valid", ""), "sheets": [sh]})
+                       {"valid": sh.get("valid", ""), "sheets": [sh],
+                        "birds": list(got), "cover": round(have, 4)})
     return sh
 
 
@@ -2155,9 +2675,11 @@ def recode_cache(cache_dir, progress=None):
     return hit, saved
 
 
-def _world_lattice(ext, cache_dir, tag, level=WORLD_BASE_LEVEL):
+def _world_lattice(ext, cache_dir, tag, level=WORLD_BASE_LEVEL, birds=None,
+                   cov=None):
     """Every level-`level` tile of the whole world that is already built,
-    newest scan first, as wire sheets. Never builds one.
+    newest scan first, as wire sheets. Never builds one. See _world_base
+    for the same read with its census.
 
     Read-only on purpose. This runs inside the reader's own fetch, and the
     thing it must not do is turn "draw the globe" into "go and mosaic the
@@ -2167,25 +2689,47 @@ def _world_lattice(ext, cache_dir, tag, level=WORLD_BASE_LEVEL):
 
     Clipped to `ext` so a caller working a sub-window of the planet still
     gets tiles that line up with its own sheet."""
-    out = []
-    if not cache_dir:
-        return out
+    return _world_base(ext, cache_dir, tag, birds, cov, level)[0]
+
+
+def _world_base(ext, cache_dir, tag, birds=None, cov=None,
+                level=WORLD_BASE_LEVEL):
+    """The world's base tiles, with the census the panel holds the
+    sharpening on: (sheets, have, want).
+
+    `want` is every lattice tile some bird the world answered with can
+    see; `have` is how many of those are on disk AND still stand against
+    that world (_tile_stands). "The full globe has loaded" means the two
+    are equal -- Evan: "DO NOT SHARPEN IMAGES UNTIL THE FULL GLOBE HAS
+    LOADED" -- and until they are, the builder says so in `sat.base` and
+    the panel builds the base rather than the view."""
+    out, have, want = [], 0, 0
     for tx, ty in _focus_tiles_for(list(WORLD_EXTENT), level):
         box = _focus_tile_box(level, tx, ty)
         box = [max(box[0], ext[0]), min(box[1], ext[1]),
                max(box[2], ext[2]), min(box[3], ext[3])]
         if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
             continue
+        if min(abs(box[2]), abs(box[3])) > PREWARM_MAX_LAT:
+            continue                          # the warm never builds it
+        wanted = bool(_birds_needed(box, birds)) if birds else False
+        if wanted:
+            want += 1
+        if not cache_dir:
+            continue
         sh = _tile_newest(cache_dir, tag, level, tx, ty, box,
-                          _focus_level_ppd(level))
+                          _focus_level_ppd(level), birds=birds, cov=cov,
+                          ext=ext)
         if sh is not None:
             out.append(sh)
-    return out
+            if wanted:
+                have += 1
+    return out, have, want
 
 
 def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
                    tag, max_tiles=SAT_FOCUS_TILES, max_level=None,
-                   cached_only=False):
+                   cached_only=False, birds=None):
     """The focus, as tiles off a fixed lattice rather than one bespoke
     sheet. Returns [sheet, ...] finest-last, or [] when the view does not
     earn any.
@@ -2239,13 +2783,17 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
                 continue
             name = "tile_%s_%d_%d_%d_%s" % (tag, level, tx, ty, bucket)
             if any_bucket:
-                sh = _tile_newest(cache_dir, tag, level, tx, ty, box, lppd)
+                sh = _tile_newest(cache_dir, tag, level, tx, ty, box, lppd,
+                                  birds=birds, cov=cov, ext=ext)
                 if sh is not None:
                     have.append(sh)
                     continue
                 need.append((name, box))
                 continue
             hit = _frame_cache_read(cache_dir, name, box, lppd)
+            if hit is not None and not _tile_stands(hit, box, birds, cov,
+                                                    ext):
+                hit = None              # an outage tile: rebuilt, not read
             if hit is not None:
                 sh = (hit.get("sheets") or [None])[0]
                 if sh is not None:
@@ -2281,7 +2829,7 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
             name, box, ppd, lambda b, p, t: mosaic(b, p, t), None, cov, ext,
             cache_dir,
             _imagery_source if tag.startswith("img") else _sat_source,
-            tag.startswith("img"), max_tiles)
+            tag.startswith("img"), max_tiles, birds=birds)
 
     # IN PARALLEL, because the cost is latency and not arithmetic: a tile
     # is a handful of HTTPS round trips to CIRA and then a warp that takes
@@ -2456,17 +3004,47 @@ def _radar_colorbar():
         return None
 
 
+# How many times one bucket is built in all. A frame is rebuilt when a
+# bird now painting the view lacked its own scan and that scan is out
+# (frames built for one view carry the other birds' newest-at-the-time,
+# and Meteosat-9 runs ~85 minutes behind the clock), and once when a
+# provisional Meteosat raster's final one lands -- build, final, a view
+# change or two. Past this a slot that stays torn stops costing a mosaic
+# every pass. A scan that never happened is not retried at all: its slot
+# list says so (_scan_published).
+FRAME_REBUILD_TRIES = 4
+# How many times one pass plans again after built buckets came back held
+# (see _imagery_frames' rounds). Each round is a wait on the network, and
+# a hole is rare -- one bucket in nine on a Sandwich loop at worst.
+FRAME_PLAN_ROUNDS = 3
+
+
 def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
                     product=IMAGERY_PRODUCT, cache_dir=None, tag="img",
                     focus=None, focus_ppd=None, focus_tiles=SAT_FOCUS_TILES,
-                    cov=None, fits=None, stride=1):
+                    cov=None, fits=None, stride=1, painting=None, clock=None):
     """The imagery sheets BEHIND the live one, oldest first: one world
-    mosaic per LOOP_STEP_MIN bucket, each bird pinned to its own newest
-    slot at or before that bucket (see _imagery_mosaic's `at`). Cached per
-    bucket -- a bucket in the past never changes, so a refresh only ever
-    builds the one the clock just opened. A bucket that fails or has no
-    published imagery is simply absent: a shorter loop beats an invented
-    frame.
+    mosaic per bucket on the loop's CLOCK (`clock` minutes, LOOP_STEP_MIN
+    unless the caller's _loop_clock says 30), each bird pinned to its own
+    newest slot at or before that bucket (see _imagery_mosaic's `at`).
+    Cached per bucket -- a bucket in the past never changes, so a refresh
+    only ever builds the one the clock just opened. A bucket that fails or
+    has no published imagery is simply absent: a shorter loop beats an
+    invented frame.
+
+    ONE CLOCK, EVERY SHARE MOVING (see LOOP_STEP_MIN). `painting` is the
+    birds whose share the reader is looking at (_loop_painting); a bucket
+    PLAYS only when each of them painted its OWN scan into it, which every
+    frame records beside its sheets (_frame_scan_record). One that did not
+    is HELD: never shown, and the walk reaches one step further back
+    instead, so the loop keeps its length and takes a longer step where a
+    feed has a hole -- the flat map's own answer to CIRA's missing slots.
+    A held bucket is not built at all while a painting bird's slot list or
+    EUMETView's capabilities say its scan is not out (_scan_published); a
+    frame that was built short is rebuilt, up to FRAME_REBUILD_TRIES builds
+    in all, once the scan it lacked is out; a Meteosat raster that was its
+    feed's newest when fetched plays, and is rebuilt once the feed has
+    moved past it. `painting` None asks every bird in the frame.
 
     `focus` (+ `focus_ppd`) rides a FINE sheet on each frame over just that
     box, pinned to the same bucket -- the loop's answer to "it's able to
@@ -2477,12 +3055,14 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
     guard is what retires it when the view moves. It is gated on `cov`
     exactly as the live focus sheets are: a frame that lost a bird over
     the box would play its ground as CLEAR SKY over the world sheet, so
-    that frame stays world-only instead.
+    that frame stays world-only instead. A fine half is also only worn
+    when its birds painted the same scans the world sheet did.
 
-    `stride` spaces the buckets -- NEXLAB's frame interval, in scans:
-    2 is every second ten-minute bucket, and a 96-frame 2n loop is 32
-    hours of sky. Bucket names stay TRUE to the bucket, so an All loop
-    and a 2n loop share every frame they have in common.
+    `stride` spaces the buckets -- NEXLAB's frame interval, in steps of
+    the clock: 2 is every second one, and a 96-frame 2n loop on the
+    ten-minute clock is 32 hours of sky. Bucket names stay TRUE to the
+    bucket, so an All loop, a 2n loop and a 30-minute loop share every
+    frame they have in common.
 
     A LONG loop is not built in one sitting. At most FRAME_BUILD_BUDGET
     uncached buckets are built per call, NEWEST first (the frames closest
@@ -2498,41 +3078,140 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
     the panel needs all three to know whether to chain another pass, sit
     still because the feed has no more to give, or start playing.
     """
+    import sector_map as SM
     anchor = _loop_anchor()
     stride = max(1, int(stride or 1))
-    targets = [anchor - timedelta(minutes=LOOP_STEP_MIN * stride * i)
-               for i in range(n_back, 0, -1)]        # oldest first
+    clock = max(1, int(clock or LOOP_STEP_MIN))
+    step = clock * stride
+    # the newest tick of the clock strictly before the live anchor, then a
+    # whole step back from the anchor as the ten-minute loop always was
+    since = anchor.hour * 60 + anchor.minute
+    first = anchor - timedelta(minutes=(since % clock or clock)
+                               + clock * (stride - 1))
     want_fine = focus is not None and bool(focus_ppd)
+    paint = None if painting is None else list(painting)
+    fine_paint = (None if paint is None or not want_fine
+                  else (_birds_needed(focus, paint) or paint))
 
-    # THE PLAN FIRST, in one thread: which buckets are already whole, and
-    # which the budget is spent on -- NEWEST first, world sheets before fine
-    # halves, because a loop with every frame soft plays and a loop with
-    # four sharp frames and nothing behind them does not. Deciding here
-    # rather than in the workers is what keeps the budget a number instead
-    # of a race.
-    frames, jobs, built = {}, [], 0
-    for target in reversed(targets):                 # newest first
-        bucket = target.strftime("%Y%m%d%H%M")
-        frame = _frame_cache_read(cache_dir, "sat_%s_%s" % (tag, bucket),
-                                  extent, ppd)
-        if frame is not None:
-            frames[bucket] = {"world": frame, "fine": None}
-        elif built < FRAME_BUILD_BUDGET:
-            built += 1
-            jobs.append((target, bucket, True, want_fine))
-    if want_fine:
-        for target in reversed(targets):
-            bucket = target.strftime("%Y%m%d%H%M")
-            rec = frames.get(bucket)
-            if rec is None:
+    def _plays(rec, need):
+        """Did every bird in `need` (every bird in the frame, for None)
+        paint its own scan into the frame this record describes?"""
+        if not isinstance(rec, dict):
+            return False
+        own = set(rec.get("own") or ())
+        need = need if need is not None else list(rec.get("scans") or ())
+        return all(b in own for b in need)
+
+    published = {}
+
+    def _ready(t, need):
+        """No painting bird is KNOWN not to have its own scan out yet --
+        an unanswered list is not a no; the frame's record will say."""
+        for b in (need if need is not None else ()):
+            if (b, t) not in published:
+                try:
+                    published[(b, t)] = _scan_published(SM, b, product, t)
+                except Exception:                              # noqa: BLE001
+                    published[(b, t)] = None
+            if published[(b, t)] is False:
+                return False
+        return True
+
+    def _moved_on(rec, need):
+        """A painting Meteosat's raster was its feed's newest when fetched
+        and the feed has since ingested past it: rebuild off the final."""
+        scans = rec.get("scans") or {}
+        for b in rec.get("fresh") or ():
+            if need is not None and b not in need:
                 continue
-            rec["fine"] = _frame_cache_read(
-                cache_dir, "satf_%s_%s" % (tag, bucket), focus, focus_ppd)
-            if rec["fine"] is None and built < FRAME_BUILD_BUDGET:
-                # an already-cached world may spend budget on its missing
-                # fine half; past the budget the frame plays world-only
+            newest = _met_newest(SM, b, product)
+            scan = _scan_dt(scans.get(b))
+            if newest is not None and scan is not None and newest > scan:
+                return True
+        return False
+
+    def _tries(frame):
+        try:
+            return int(((frame or {}).get("scan") or {}).get("tries") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    # THE PLAN FIRST, in one thread: which buckets play as they are, which
+    # the budget is spent on -- NEWEST first, world sheets before fine
+    # halves, because a loop with every frame soft plays and a loop with
+    # four sharp frames and nothing behind them does not -- and which are
+    # held. Deciding here rather than in the workers is what keeps the
+    # budget a number instead of a race.
+    frames, built, slots, olds = {}, 0, [], {}
+    # how far back the walk may reach past held buckets: the newest few
+    # wait on the slowest feed's publishing, and a Sandwich loses about
+    # one bucket in nine to CIRA's missing band_13 slots
+    reach = n_back + 8 + n_back // 4
+    i = claimed = 0
+
+    def _walk():
+        """Plan onward from where the walk stopped until the dial's places
+        are claimed or the reach runs out; the jobs it bought."""
+        nonlocal i, built, claimed
+        bought = []
+        while i < reach and claimed < n_back:
+            target = first - timedelta(minutes=step * i)
+            i += 1
+            bucket = target.strftime("%Y%m%d%H%M")
+            frame = _frame_cache_read(
+                cache_dir, "sat_%s_%s" % (tag, bucket), extent, ppd)
+            rec = frame.get("scan") if frame is not None else None
+            plays = _plays(rec, paint)
+            # `claims`: does this bucket take one of the dial's places? One
+            # that plays does, and so -- on the feeds' word that its scans
+            # are out -- does one about to be built, never built or built
+            # short. A build that comes back held gives its place back, and
+            # the next round reaches past it.
+            claims = plays
+            if frame is None or rec is None:
+                # never built -- or built before frames said which scans
+                # they hold, so it cannot say whether it plays: built when
+                # it can be
+                redo = claims = _ready(target, paint)
+            elif _tries(frame) >= FRAME_REBUILD_TRIES:
+                redo = False
+            elif not plays:
+                redo = claims = _ready(target, paint)
+            else:
+                redo = _moved_on(rec, paint)
+            if plays:
+                frames[bucket] = {"world": frame, "fine": None}
+            if redo and built < FRAME_BUILD_BUDGET:
                 built += 1
-                jobs.append((target, bucket, False, True))
+                bought.append((target, bucket, True, want_fine))
+                olds[bucket] = frame
+            if claims:
+                # ...including a bucket the budget ran out on: it keeps its
+                # place in the loop and the next pass builds it, as it
+                # always has
+                claimed += 1
+            if claims or redo:
+                slots.append(target)
+            # else HELD: a painting bird has no scan of its own here (not
+            # out yet, or never made) -- the loop steps past it
+        return bought
+
+    def _fine_for(target, rec, jobs):
+        """The cached fine half that matches this world frame, else -- when
+        the budget allows -- a job to build one."""
+        nonlocal built
+        bucket = target.strftime("%Y%m%d%H%M")
+        fine = _frame_cache_read(
+            cache_dir, "satf_%s_%s" % (tag, bucket), focus, focus_ppd)
+        if fine is not None and not _fine_matches(fine, rec["world"],
+                                                  fine_paint):
+            fine = None
+        rec["fine"] = fine
+        if fine is None and built < FRAME_BUILD_BUDGET:
+            # an already-cached world may spend budget on its missing fine
+            # half; past the budget the frame plays world-only
+            built += 1
+            jobs.append((target, bucket, False, True))
 
     def _job(target, bucket, need_world, need_fine):
         rec = frames.get(bucket) or {"world": None, "fine": None}
@@ -2551,8 +3230,27 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
                         _imagery_source(got), photo=True)
             if sh is None:
                 return
-            rec["world"] = {"valid": sh["valid"], "sheets": [sh]}
-            _frame_cache_write(cache_dir, name, extent, ppd, rec["world"])
+            scans, fresh = _sheet_scans(sheet, got, stamps)
+            srec = _frame_scan_record(scans, fresh, target)
+            old = olds.get(bucket)
+            srec["tries"] = _tries(old) + 1
+            world = {"valid": sh["valid"], "sheets": [sh], "scan": srec}
+            if (old is not None and _plays(old.get("scan"), paint)
+                    and not _plays(srec, paint)):
+                # the rebuild came back short where the frame it was
+                # replacing played: keep that one, and count the attempt
+                world = dict(old, scan=dict(old["scan"],
+                                            tries=srec["tries"]))
+            _frame_cache_write(cache_dir, name, extent, ppd, world)
+            if not _plays(world.get("scan"), paint):
+                held = sorted(set(paint if paint is not None
+                                  else scans) - set(world["scan"]["own"]))
+                log.info("imagery frames: bucket %s held -- %s painted no "
+                         "scan of its own into it", bucket,
+                         ", ".join(held) or "a bird")
+                frames.pop(bucket, None)
+                return
+            rec = {"world": world, "fine": None}
             frames[bucket] = rec
             # said BEFORE the fine half is attempted: the world sheet is a
             # playable frame by itself, and the fine half is another
@@ -2560,14 +3258,18 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
             _announce_frame("sat", bucket)
         if need_fine and rec["world"] is not None:
             ffr = _focus_frame(focus, focus_ppd, target, birds,
-                               focus_tiles, product, cov, extent, fits=fits)
-            if ffr is not None:
+                               focus_tiles, product, cov, extent, fits=fits,
+                               need=fine_paint)
+            if ffr is not None and _fine_matches(ffr, rec["world"],
+                                                 fine_paint):
                 _frame_cache_write(cache_dir, "satf_%s_%s" % (tag, bucket),
                                    focus, focus_ppd, ffr)
                 rec["fine"] = ffr
                 _announce_frame("sat", bucket)
 
-    if jobs:
+    def _run(jobs):
+        if not jobs:
+            return
         import threading
         queue = list(jobs)                           # newest first
         lock = threading.Lock()
@@ -2591,9 +3293,36 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
         for t in threads:
             t.join()
 
+    # IN ROUNDS. A bucket the feeds said was out can still come back HELD
+    # (a torn slot walked back a scan), and its place in the dial goes
+    # back: while the budget lasts the walk carries on past it and builds
+    # the next one, so the loop keeps its length on the pass that found
+    # the hole rather than the one after.
+    for _round in range(FRAME_PLAN_ROUNDS):
+        start = len(slots)
+        jobs = _walk()
+        if want_fine:
+            rebuilding = {b for _t, b, w, _f in jobs if w}
+            for target in slots[start:]:
+                bucket = target.strftime("%Y%m%d%H%M")
+                if bucket in frames and bucket not in rebuilding:
+                    _fine_for(target, frames[bucket], jobs)
+        _run(jobs)
+        playing = sum(1 for t in slots if t.strftime("%Y%m%d%H%M") in frames)
+        if (playing >= n_back or i >= reach or not jobs
+                or built >= FRAME_BUILD_BUDGET):
+            break
+        claimed = playing           # the held ones gave their places back
+
+    # ...and a retry that came good may have made one too many: the newest
+    # n_back that play are the loop
+    slots.sort(reverse=True)
+    keep = {t.strftime("%Y%m%d%H%M") for t in
+            [t for t in slots if t.strftime("%Y%m%d%H%M") in frames]
+            [:n_back]}
     for bucket, rec in list(frames.items()):
         world, fine = rec.get("world"), rec.get("fine")
-        if world is None:
+        if world is None or bucket not in keep:
             del frames[bucket]
             continue
         # A FRAME IS ITS BUCKET, not its valid stamp. The stamp is whatever
@@ -2603,8 +3332,10 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
         # by that identity: keyed on the stamp, one of a matching pair
         # silently vanished from the loop. Stamped from the plan rather
         # than read back off the record, because a bucket cached before
-        # any of this exists has nothing in it to read.
-        frame = dict(world, bucket=bucket)
+        # any of this exists has nothing in it to read. The scan record
+        # stays in the cache: it is the builder's to judge, not the page's.
+        frame = {k: v for k, v in world.items() if k != "scan"}
+        frame["bucket"] = bucket
         if fine is not None:
             # ...and WHICH BOX the fine half was built over. A frame
             # carrying only the world sheet matches no view in particular
@@ -2618,11 +3349,12 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
                      "focus": [round(float(v), 3) for v in focus],
                      "sheets": list(world["sheets"]) + fine["sheets"]}
         frames[bucket] = frame
-    out = [frames[t.strftime("%Y%m%d%H%M")] for t in targets
+    out = [frames[t.strftime("%Y%m%d%H%M")] for t in reversed(slots)
            if t.strftime("%Y%m%d%H%M") in frames]
-    if len(out) < len(targets):
-        log.info("imagery frames: %d of %d buckets ready; the rest build "
-                 "across the coming refreshes", len(out), len(targets))
+    if len(out) < n_back:
+        log.info("imagery frames: %d of %d buckets ready on the %d-minute "
+                 "clock; the rest build across the coming refreshes",
+                 len(out), n_back, clock)
     _frame_cache_prune(cache_dir)
     # `sharp`: how many of them carry a fine half for the box asked for --
     # None when no box was, so "nothing to sharpen" and "nothing sharpened
@@ -2630,8 +3362,23 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
     # sheets first, so `have` reaching `want` is no longer the end of the
     # work, and the panel chains sharpening passes off this number.
     sharp = (sum(1 for f in out if f.get("focus")) if want_fine else None)
-    return out, {"want": len(targets), "have": len(out), "built": built,
+    return out, {"want": n_back, "have": len(out), "built": built,
                  "sharp": sharp}
+
+
+def _fine_matches(fine, world, need):
+    """Does a fine half show the same minute of sky as its world sheet --
+    the birds painting the box on the very scans the world frame holds?
+    A half from before frames kept scan records cannot say, and is built
+    again rather than guessed at."""
+    fs = (fine or {}).get("scan")
+    ws = (world or {}).get("scan")
+    if not isinstance(fs, dict) or not isinstance(ws, dict):
+        return False
+    need = need if need is not None else list(fs.get("scans") or ())
+    own = set(fs.get("own") or ())
+    fsc, wsc = fs.get("scans") or {}, ws.get("scans") or {}
+    return all(b in own and fsc.get(b) == wsc.get(b) for b in need)
 
 
 def frame_focus_ppd(box, ppd=SAT_PPD):
@@ -2661,9 +3408,11 @@ def frame_focus_ppd(box, ppd=SAT_PPD):
 
 
 def _focus_frame(focus, focus_ppd, target, birds, max_tiles, product,
-                 cov, ext, fits=None):
+                 cov, ext, fits=None, need=None):
     """One loop bucket's fine sheet over the focus box, or None -- split
-    out so the cache read above stays the fast path."""
+    out so the cache read above stays the fast path. `need`: the birds
+    painting the box, each of which must have painted its own scan (see
+    _imagery_frames); None asks every bird in the sheet."""
     try:
         fsheet, fgot, fstamps, _f, fcov = _imagery_mosaic(
             focus, focus_ppd, max_tiles=max_tiles, birds=birds,
@@ -2687,7 +3436,16 @@ def _focus_frame(focus, focus_ppd, target, birds, max_tiles, product,
                  _imagery_source(fgot), photo=True)
     if fsh is None:
         return None
-    return {"valid": fsh["valid"], "sheets": [fsh]}
+    scans, fresh = _sheet_scans(fsheet, fgot, fstamps)
+    srec = _frame_scan_record(scans, fresh, target)
+    held = [b for b in (need if need is not None else scans)
+            if b not in srec["own"]]
+    if held:
+        log.info("imagery frames: bucket %s's fine half held -- %s painted "
+                 "no scan of its own over the box", target.strftime("%H%M"),
+                 ", ".join(held))
+        return None
+    return {"valid": fsh["valid"], "sheets": [fsh], "scan": srec}
 
 
 def _sat_source(got):
@@ -2758,11 +3516,17 @@ PREWARM_FRESH_S = 30 * 60
 PREWARM_MET_FRESH_S = 2 * 3600
 
 
-def _tile_is_fresh(cache_dir, tag, z, tx, ty, within=PREWARM_FRESH_S):
+def _tile_is_fresh(cache_dir, tag, z, tx, ty, within=PREWARM_FRESH_S,
+                   box=None, birds=None, cov=None, ext=None):
     """Does this place on the lattice already hold a tile younger than
     `within`? Read off the BUCKET in the filename rather than the file's
     mtime: the bucket is the minute of sky the tile shows, which is the
-    thing the warm is deciding about."""
+    thing the warm is deciding about.
+
+    ...and one that STANDS against the world (`box`, `birds`, `cov`,
+    `ext` given): a young tile built through a bird's outage is not fresh
+    once the bird is back, however young it is -- see _tile_stands. That
+    is what turns the warm into the thing that repairs the base."""
     if not cache_dir:
         return False
     import glob
@@ -2779,13 +3543,73 @@ def _tile_is_fresh(cache_dir, tag, z, tx, ty, within=PREWARM_FRESH_S):
         when = datetime.strptime(newest, "%Y%m%d%H%M")
     except ValueError:
         return False
-    return (_loop_anchor() - when).total_seconds() < within
+    if (_loop_anchor() - when).total_seconds() >= within:
+        return False
+    if box is not None and birds:
+        rec = _frame_cache_read(cache_dir,
+                                "tile_%s_%d_%d_%d_%s" % (tag, z, tx, ty,
+                                                         newest),
+                                box, _focus_level_ppd(z))
+        if rec is not None and not _tile_stands(rec, box, birds, cov, ext):
+            log.info("prewarm: tile z%d %d/%d is missing a bird the world "
+                     "has; rebuilding it", z, tx, ty)
+            return False
+    return True
+
+
+# How long ONE warm tile may wait on EUMETView. The builder's process-wide
+# budget (--eumetview-budget, 30 s) is a reader's clock: a pane is waiting
+# on that pass. The warm is nobody's wait, and under a single 30 s clock
+# for a sweep of hundreds of tiles every Meteosat read after the first
+# few timed out -- so every Meteosat-ground tile the sweep built after
+# that came out with the bird missing, and stayed cached that way for two
+# hours (PREWARM_MET_FRESH_S). Each tile gets its own clock instead: two
+# birds, two pictures each under the Sandwich, at ~9 s a picture.
+PREWARM_EUMET_TILE_S = 90.0
+
+# WHAT A LAUNCH WILL OPEN ON. The splash holds for the world base (level 1,
+# eighteen tiles), and the warm judged it by the rota's clock -- thirty
+# minutes -- so every relaunch more than half an hour after the last warm
+# rebuilt most of the base under the splash: 119 s of a 231 s launch on
+# 2026-09-28, between relaunches ten and twenty minutes apart. What the
+# splash is FOR is a globe that is whole ("DO NOT SHARPEN IMAGES UNTIL THE
+# FULL GLOBE HAS LOADED"), and a complete base an hour old is whole; the
+# current scan is the warm's job, and it carries on doing it behind the open
+# window. So a launch opens on a base whose every tile STANDS (_tile_stands:
+# every bird the world has) and is younger than this -- twice it over the
+# Meteosat-only ground, whose rota clock is already four times longer. A
+# first launch of the day, a missing tile or a tile short of a bird still
+# waits under the splash as before.
+PREWARM_BOOT_FRESH_S = 2 * 3600
+
+
+def _base_will_do(cache_dir, tag, cells, within_of, got, cov, ext):
+    """(True, oldest age in s) when every level-1 cell in `cells` -- (tx, ty,
+    box) -- holds a standing tile younger than within_of(box); else (False,
+    None)."""
+    import glob
+    oldest = 0.0
+    for tx, ty, box in cells:
+        if not _tile_is_fresh(cache_dir, tag, WORLD_BASE_LEVEL, tx, ty,
+                              within=within_of(box), box=box, birds=got,
+                              cov=cov, ext=ext):
+            return False, None
+        names = glob.glob(os.path.join(
+            cache_dir, "tile_%s_%d_%d_%d_*.json" % (tag, WORLD_BASE_LEVEL,
+                                                    tx, ty)))
+        newest = max(os.path.basename(n)[:-len(".json")].rsplit("_", 1)[-1]
+                     for n in names)
+        age = (_loop_anchor()
+               - datetime.strptime(newest, "%Y%m%d%H%M")).total_seconds()
+        oldest = max(oldest, age)
+    return True, oldest
 
 
 def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
             cache_dir=None, product=SAT_DEFAULT_PRODUCT, birds=None,
             max_tiles=SAT_FOCUS_TILES, stop=None, progress=None,
-            first=None, level_done=None):
+            first=None, level_done=None, eumet_tile_s=None,
+            boot_fresh=None, base_ok=None):
     """Build the pyramid over the WHOLE GLOBE, into the cache.
 
     The focus pyramid only ever built the ground someone was looking at,
@@ -2828,11 +3652,6 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
                              fits=fits)
 
     ext = list(extent or WORLD_EXTENT)
-    world, got, _stamps, fits, cov = _world_pass(
-        ext, ppd, _mosaic, src_of, imagery, cache_dir, 12, tag=tag)
-    if not got or cov is None:
-        log.warning("prewarm: no world pass to measure coverage against")
-        return 0
     import sector_map as SM
 
     def _slider_sees(box):
@@ -2845,8 +3664,54 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
                 return True
         return False
 
+    # A LAUNCH may open on the base already on disk (PREWARM_BOOT_FRESH_S),
+    # judged against the newest world on disk too -- which birds it had and
+    # where each one reaches -- so the answer costs no network at all: the
+    # live world pass below was 25 s of a launch on its own. Nothing cached
+    # (a first launch) is simply no answer, and the walk below is the wait.
+    if boot_fresh and level_done is not None:
+        _w, c_got, _st, _f, c_cov = _world_pass(
+            ext, ppd, _mosaic, src_of, imagery, cache_dir, 12,
+            any_bucket=True, tag=tag)
+        if c_got and c_cov is not None:
+            d = FOCUS_L0_DEG / (2 ** WORLD_BASE_LEVEL)
+            base = []
+            for ty in range(int(math.ceil(180.0 / d))):
+                for tx in range(int(round(360.0 / d))):
+                    b = _focus_tile_box(WORLD_BASE_LEVEL, tx, ty)
+                    if min(abs(b[2]), abs(b[3])) > PREWARM_MAX_LAT:
+                        continue
+                    b = [max(b[0], ext[0]), min(b[1], ext[1]),
+                         max(b[2], ext[2]), min(b[3], ext[3])]
+                    # ground no bird gives the merge any weight has no
+                    # tile to wait for -- the warm builds nothing there
+                    if (b[1] - b[0] >= 0.25 and b[3] - b[2] >= 0.25
+                            and _birds_needed(b, c_got)):
+                        base.append((tx, ty, b))
+            ok, oldest = _base_will_do(
+                cache_dir, tag, base,
+                lambda b: (boot_fresh if _slider_sees(b) else 2 * boot_fresh),
+                c_got, c_cov, ext)
+            if ok:
+                log.info("prewarm: the base on disk will do to open on "
+                         "(oldest tile %.0f min); refreshing it behind the "
+                         "window", oldest / 60.0)
+                if base_ok:
+                    base_ok(oldest)
+                level_done(WORLD_BASE_LEVEL, 0)
+
+    world, got, _stamps, fits, cov = _world_pass(
+        ext, ppd, _mosaic, src_of, imagery, cache_dir, 12, tag=tag)
+    if not got or cov is None:
+        log.warning("prewarm: no world pass to measure coverage against")
+        return 0
+
     bucket = _loop_anchor().strftime("%Y%m%d%H%M")
     built = 0
+    # The per-tile EUMETView clock (see PREWARM_EUMET_TILE_S); None when
+    # the caller set no budget at all, which is the products' own patience.
+    reclock = getattr(SM, "eumetview_budget_process", None) \
+        if eumet_tile_s else None
     for z in range(0, int(levels) + 1):
         if _focus_level_ppd(z) <= SAT_PPD * 1.5:
             continue               # no sharper than the world sheet already
@@ -2888,12 +3753,19 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
             name = "tile_%s_%d_%d_%d_%s" % (tag, z, tx, ty, bucket)
             within = (PREWARM_FRESH_S if _slider_sees(box)
                       else PREWARM_MET_FRESH_S)
-            if _tile_is_fresh(cache_dir, tag, z, tx, ty, within=within):
+            if _tile_is_fresh(cache_dir, tag, z, tx, ty, within=within,
+                              box=box, birds=got, cov=cov, ext=ext):
                 continue
+            if reclock is not None:
+                try:
+                    reclock(float(eumet_tile_s))
+                except Exception:                              # noqa: BLE001
+                    reclock = None
             sh = _build_focus_tile(
                 name, box, _focus_level_ppd(z),
                 lambda b, p, t: _mosaic(b, p, t, fits=fits),
-                fits, cov, ext, cache_dir, src_of, imagery, max_tiles)
+                fits, cov, ext, cache_dir, src_of, imagery, max_tiles,
+                birds=got)
             if sh is not None:
                 built += 1
                 n += 1
@@ -3070,8 +3942,11 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
     # viewer resolves smallest-sheet-wins, so these sit under every focus
     # tile and over the coarse world sheet without anything having to say
     # so. See WORLD_BASE_LEVEL.
+    base_have = base_want = 0
     if imagery:
-        sheets.extend(_world_lattice(ext, frame_cache, tag))
+        lattice, base_have, base_want = _world_base(ext, frame_cache, tag,
+                                                    got, cov)
+        sheets.extend(lattice)
     fx = _clip_focus(focus, ext) if focus is not None else None
     if focus is not None:
         # Each reading against ITS OWN feed's ceiling: the cloud veil is
@@ -3126,7 +4001,7 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                     _loop_anchor().strftime("%Y%m%d%H%M"),
                     tag, focus_tiles,
                     max_level=focus_max_level,
-                    cached_only=focus_cached_only):
+                    cached_only=focus_cached_only, birds=got):
                 sheets.append(sh)
                 if sh.get("valid"):
                     stamps.append(sh["valid"])
@@ -3141,7 +4016,11 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                # picture is the product here, not a veil over one -- and
                # the token the panel reads back to know WHICH imagery the
                # bundle wears, so a style change registers as stale.
-               "mode": SAT_MODE_IMAGERY, "opaque": True, "product": token}
+               "mode": SAT_MODE_IMAGERY, "opaque": True, "product": token,
+               # THE BASE CENSUS: how many world-base tiles this world
+               # wants and how many stand. The panel sharpens nothing
+               # until they agree (SatRadGlobePanel._base_complete).
+               "base": {"want": int(base_want), "have": int(base_have)}}
         if product == "fb_sandwich":
             key = _sandwich_colorbar()
             if key:
@@ -3155,6 +4034,10 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
             key = _flat_colorbar_key(product, label)
             if key:
                 out["key"] = key
+        if out.get("key") and _product_has_values(product):
+            # the sheets' `val` layers are GVAR counts: how the page turns
+            # one back into the temperature the bar is marked in
+            out["key"]["decode"] = "gvar"
         if frames and int(frames) > 1 and not focus_cached_only:
             # ...but NEVER ON THE CACHE-ONLY PASS. That stage's whole job is
             # to be on screen in well under a second out of tiles already on
@@ -3168,6 +4051,12 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
             # over the focus box too, at the frame budget's own resolution,
             # skipped when the view barely outzooms the world frame anyway.
             fppd = frame_focus_ppd(fx, ppd)
+            # ONE CLOCK FOR WHAT IS ON SCREEN. The page's view box as it
+            # came, not the clipped focus -- a wide view has no fine sheet
+            # but still shows somebody's share -- decides which birds paint
+            # and so how fast the loop may step (see LOOP_STEP_MIN).
+            paint = _loop_painting(focus, got)
+            clock = _loop_clock(paint, product)
             back, report = _imagery_frames(
                 ext, ppd, int(frames) - 1, birds=birds,
                 max_tiles=max_tiles, product=product,
@@ -3175,7 +4064,8 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                 focus=fx if fppd else None,
                 focus_ppd=fppd,
                 focus_tiles=focus_tiles, cov=cov,
-                fits=fits, stride=frame_stride)
+                fits=fits, stride=frame_stride, painting=paint,
+                clock=clock)
             if back:
                 # A LONG loop does not all ride the bundle: the newest
                 # FRAME_EMBED_MAX come here and the panel streams the
@@ -3194,6 +4084,14 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
             # as the newest frame, because that is what the page plays them
             # as; `focus` is the box the fine halves were built over, or
             # None when the frames are world-only and match no view.
+            #
+            # `buckets` is the loop, exactly: every bucket that plays for
+            # this view, oldest first, embedded or not. The panel streams
+            # those and no others, and the page drops any frame it is
+            # holding that is not among them -- the frames of a ten-minute
+            # loop once the view has turned to Meteosat-9's thirty, a
+            # bucket a newly painting bird has no scan in. `clock` is the
+            # step in minutes, before the stride.
             out["loop"] = {
                 "want": int(frames),
                 "have": report["have"] + 1,
@@ -3202,6 +4100,8 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                           if report.get("sharp") is not None else None),
                 "anchor": _loop_anchor().strftime("%Y%m%d%H%M"),
                 "stride": max(1, int(frame_stride or 1)),
+                "clock": clock,
+                "buckets": [f["bucket"] for f in back],
                 "focus": ([round(float(v), 3) for v in fx]
                           if fppd else None)}
         return out
@@ -3430,13 +4330,19 @@ def _mrms_frame_sheets(extent, when, ppd=MRMS_PPD):
 
 
 def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
-                  cache_dir=None, stride=1):
+                  cache_dir=None, stride=1, buckets=None):
     """The radar sheets behind the live ones, oldest first, TIME-MATCHED
     to the same LOOP_STEP_MIN buckets the imagery frames use -- so frame
     -3's echoes and frame -3's cloud are the same minute of sky. Cached
     per bucket like the imagery's. A bucket where neither half answered is
     absent rather than empty: "no data for that minute" must not read as
     "clear worldwide".
+
+    `buckets` ("YYYYmmddHHMM", oldest first) is the sky's own loop when the
+    same bundle carries one (sat.loop.buckets): the page pairs the layers
+    by bucket, and a sky stepping on thirty minutes, or past a bucket it
+    held, would otherwise find echoes for only some of its frames. Without
+    it the radar counts its own ten-minute buckets back from the anchor.
 
     Budgeted exactly as the imagery frames are: at most FRAME_BUILD_BUDGET
     uncached buckets per call, and the ones it spends that budget on are
@@ -3467,6 +4373,14 @@ def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
     stride = max(1, int(stride or 1))
     targets = [anchor - timedelta(minutes=LOOP_STEP_MIN * stride * i)
                for i in range(n_back, 0, -1)]        # oldest first
+    if buckets is not None:
+        told = []
+        for b in buckets:
+            try:
+                told.append(datetime.strptime(str(b), "%Y%m%d%H%M"))
+            except ValueError:
+                continue
+        targets = sorted(told)[-n_back:] if n_back > 0 else []
     frames, todo = {}, []
     for target in reversed(targets):                 # newest first
         bucket = target.strftime("%Y%m%d%H%M")
@@ -3558,13 +4472,14 @@ def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
 
 def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
           mrms_ppd=MRMS_PPD, focus=None, frames=1, frame_cache=None,
-          frame_stride=1):
+          frame_stride=1, buckets=None):
     """Where it is raining, as a coarse worldwide sheet plus the US mosaics
     at their own resolution over their own boxes.
 
     `frames` > 1 adds `frames - 1` back frames (`radar.frames`, oldest
     first), time-matched to the imagery loop's buckets -- see
-    _radar_frames. The live sheets stay the newest frame.
+    _radar_frames, which `buckets` (the sky's sat.loop.buckets) hands the
+    sky's own list. The live sheets stay the newest frame.
 
     Both halves wear the SAME colortable -- RainViewer is decoded back to dBZ
     and re-coloured through radar_mrms.colorize_field -- so a 50 dBZ core is
@@ -3636,7 +4551,7 @@ def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
     if frames and int(frames) > 1:
         back = _radar_frames(ext, ppd, mrms_ppd, int(frames) - 1,
                              world=world, mrms=mrms, cache_dir=frame_cache,
-                             stride=frame_stride)
+                             stride=frame_stride, buckets=buckets)
         if back:
             # CAPPED LIKE THE SATELLITE'S, and for a reason that only shows
             # up when the two disagree. The viewer aligns radar from the END
@@ -3995,9 +4910,12 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
             # _mrms_sheets). The focus buys the worldwide composite a finer
             # zoom over the ground in view, which is the only radar there is
             # outside the five domains.
+            # ...on the SKY's buckets when this bundle has a sky loop: the
+            # page pairs the two by bucket (see _radar_frames)
+            sky = ((out.get("sat") or {}).get("loop") or {}).get("buckets")
             out["radar"] = radar(extent, ppd=radar_ppd, focus=focus,
                                  frames=frames, frame_cache=frame_cache,
-                                 frame_stride=frame_stride)
+                                 frame_stride=frame_stride, buckets=sky)
         except Exception as e:                                 # noqa: BLE001
             log.warning("overlay: radar failed (%s)", e)
             out["radar"] = None
@@ -4051,6 +4969,13 @@ def main(argv=None):
                     metavar=("LON", "LAT"),
                     help="fill outward from this point, so a warm cut short "
                          "has sharpened the ground the session opens facing")
+    ap.add_argument("--prewarm-boot-fresh", type=float, default=None,
+                    metavar="SECONDS",
+                    help="with --prewarm: say the world base is ready at once "
+                         "(WARM_BASE_OK, WARM_LEVEL) when every level-1 tile "
+                         "on disk stands and is younger than this (twice it "
+                         "over Meteosat-only ground), then refresh it anyway "
+                         "-- what a launch opens on; see PREWARM_BOOT_FRESH_S")
     ap.add_argument("--prewarm", type=int, default=None, metavar="LEVEL",
                     help="build the pyramid over the WHOLE GLOBE up to this "
                          "level, into --frame-cache, and write no bundle: "
@@ -4121,10 +5046,16 @@ def main(argv=None):
         def _level(z, built):
             print("WARM_LEVEL %d %d" % (z, built), flush=True)
 
+        def _base_ok(oldest_s):
+            print("WARM_BASE_OK %d" % int(round(oldest_s / 60.0)), flush=True)
+
         n = prewarm(extent=a.extent, mode=a.sat_mode, ppd=a.sat_ppd,
                     levels=a.prewarm, cache_dir=a.frame_cache,
                     product=a.sat_product, first=a.prewarm_first,
-                    progress=_say, level_done=_level)
+                    progress=_say, level_done=_level,
+                    boot_fresh=a.prewarm_boot_fresh, base_ok=_base_ok,
+                    eumet_tile_s=(PREWARM_EUMET_TILE_S
+                                  if a.eumetview_budget > 0 else None))
         print("WARM_DONE %d" % n, flush=True)
         log.info("prewarm: %d new tiles", n)
         # ...and, ONCE per cache, convert whatever the old PNG encoder left

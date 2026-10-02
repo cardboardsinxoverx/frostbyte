@@ -50,6 +50,8 @@ import cartopy.crs as ccrs
 import matplotlib.patheffects as pe
 import numpy as np
 
+import fb_pane
+
 
 # Roughly how many numbers across the frame. 12 puts a CONUS chart on a
 # 7.5-degree lattice, which is where the columns stop reading as a grid of
@@ -173,6 +175,12 @@ STAMP_STROKE_LW = 2.6
 # preview figure, a state map's smaller canvas), clamped either side. What
 # changes with the zoom is HOW MANY fit, which is the packing's job -- see
 # _obs_cols.
+#
+# "The plate" is the PRODUCT's plate. The Charts pane draws the same 18-inch
+# product on 0.7 of the inches with every point size held (fb_pane), and this
+# was reading the shrunken width as a smaller canvas: the stamps came out 7 pt
+# in the one place Evan reads them, beside 8-10 pt type they were meant to
+# match. fb_pane.type_boost() undoes the pane's scale and nothing else.
 STAMP_PT_AT_18IN = 10.0
 STAMP_PT_MIN, STAMP_PT_MAX = 7.0, 11.0
 
@@ -182,7 +190,8 @@ def _type_size(ax, fontsize=None):
     if fontsize is not None:
         return float(fontsize)
     try:
-        fig_w = float(ax.get_figure().get_size_inches()[0])
+        fig_w = (float(ax.get_figure().get_size_inches()[0])
+                 * fb_pane.type_boost())
     except Exception:                                         # noqa: BLE001
         return STAMP_PT_AT_18IN
     return float(min(STAMP_PT_MAX,
@@ -246,6 +255,45 @@ def _obs_footprint(ax, fontsize, cols):
     return max(want_w, glyph_w), max(want_w * OBS_ROW_FRAC, glyph_h)
 
 
+def _collection_boxes(t, rend):
+    """Display boxes of a metpy TextCollection, one per string -- a station
+    plot draws each corner of every model as ONE such artist, whose own
+    get_text() is empty, so the text test used to see no station plots at all
+    and stamped numbers straight onto them. Laid out the way its draw() does.
+    [] for any ordinary Text."""
+    strings = getattr(t, 'text', None)
+    if isinstance(strings, str) or not hasattr(t, 'x') or not hasattr(t, 'offset'):
+        return []
+    import matplotlib.transforms as mtransforms
+    xs = np.asarray(t.convert_xunits(t.x), dtype=float).ravel()
+    ys = np.asarray(t.convert_yunits(t.y), dtype=float).ravel()
+    strings = list(strings)
+    if not len(xs) or not strings:
+        return []
+    trans = t.get_transform()
+    if tuple(t.offset) != (0, 0):
+        scale = t.axes.figure.dpi / 72.0
+        trans = trans + mtransforms.Affine2D().translate(scale * t.offset[0],
+                                                         scale * t.offset[1])
+    pts = trans.transform(np.column_stack([xs, ys]))
+    keep, layouts, out = t._text, {}, []
+    try:
+        for i, (px, py) in enumerate(pts):
+            s = strings[i % len(strings)]
+            if not s or not (np.isfinite(px) and np.isfinite(py)):
+                continue
+            if s not in layouts:
+                t._text = s
+                layouts[s] = t._get_layout(rend)[0]
+            bb = layouts[s]
+            out.append((bb.x0 + px, bb.x1 + px, bb.y0 + py, bb.y1 + py))
+    except Exception:                                         # noqa: BLE001
+        return []
+    finally:
+        t._text = keep
+    return out
+
+
 def _text_boxes(ax, pad_x_pt=TEXT_PAD_PT, pad_y_pt=TEXT_PAD_PT):
     """Display-space boxes of every Text already on the axes, padded.
 
@@ -262,7 +310,14 @@ def _text_boxes(ax, pad_x_pt=TEXT_PAD_PT, pad_y_pt=TEXT_PAD_PT):
         py_pad = pad_y_pt * fig.dpi / 72.0
         out = []
         for t in list(ax.texts):
-            if not t.get_visible() or not (t.get_text() or '').strip():
+            if not t.get_visible():
+                continue
+            coll = _collection_boxes(t, rend)
+            if coll:
+                out.extend((x0 - px_pad, x1 + px_pad, y0 - py_pad, y1 + py_pad)
+                           for x0, x1, y0, y1 in coll)
+                continue
+            if not (t.get_text() or '').strip():
                 continue
             try:
                 bb = t.get_window_extent(renderer=rend)

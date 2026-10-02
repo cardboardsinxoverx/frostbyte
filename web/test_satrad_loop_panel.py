@@ -1006,3 +1006,50 @@ def test_a_whole_loop_chains_sharpening_passes_until_one_gains_nothing(
         panel._fetch_done(panel.wanted(), 0, box, 12, "sandwich", 1)
     assert len(fired) == 1, \
         "a sharpening pass that gained nothing was chained again: %r" % fired
+
+
+def test_the_tail_is_the_loop_the_builder_named(panel, sent, tmp_path,
+                                                monkeypatch, quiet):
+    """ONE CLOCK PER LOOP. With Meteosat-9's share in view the builder
+    steps on thirty minutes, and it steps past a bucket a painting bird
+    has no scan of its own in -- so the tail is no longer "every ten
+    minutes back from the anchor", and counting it that way streamed the
+    page frames from a different loop (or a frozen share) off the cache.
+    The panel streams exactly the buckets `sat.loop.buckets` named, oldest
+    first, past the newest FRAME_EMBED_MAX the bundle already carried."""
+    anchor = datetime(2026, 9, 6, 12, 0)
+    monkeypatch.setattr(GO, "_loop_anchor", lambda: anchor)
+    _looping(panel, 12)
+    tag = GO._imagery_resolve(panel.product_wanted())[3]
+    # eleven back buckets on the half hour, reaching past a held 10:30
+    named = [(anchor - timedelta(minutes=30 * i)).strftime("%Y%m%d%H%M")
+             for i in range(12, 0, -1) if i != 3]
+    # ...and the ten-minute tail the old arithmetic would have read, all
+    # cached too, so streaming the wrong one would find frames to send
+    ten = _tail_cache(tmp_path, tag, anchor, 12)
+    for bucket in named:
+        GO._frame_cache_write(
+            str(tmp_path), "sat_%s_%s" % (tag, bucket),
+            [-180, 180, -85, 85], 6.0,
+            {"valid": bucket,
+             "sheets": [{"img": "AAAA", "extent": [-180, 180, -85, 85],
+                         "valid": bucket}]})
+    _bundle(tmp_path, panel, monkeypatch,
+            loop={"want": 12, "have": 12, "built": 0, "clock": 30,
+                  "buckets": named})
+    _shots(monkeypatch)
+    panel._fetch_done(panel.wanted(), 0, None, 12, panel.product_wanted(), 1)
+    panel._ready, panel._aim_hot = True, False
+    panel._blob, panel._stamp, panel._more_sig = _page(), None, None
+    panel._push_bundle()
+    del sent[:]
+    panel._push_more_frames()
+    frames = []
+    for js in [j for j in sent if "FB_FRAMES_MORE" in j]:
+        frames += json.loads(js[js.index("("):].split("'sat', ", 1)[1]
+                             .rsplit(");", 1)[0])
+    got = [f["bucket"] for f in frames]
+    assert got == named[:len(named) - GO.FRAME_EMBED_MAX], \
+        "the tail was not the named loop: %r" % got
+    assert not set(got) & (set(ten) - set(named)), \
+        "a ten-minute frame was streamed into a thirty-minute loop"

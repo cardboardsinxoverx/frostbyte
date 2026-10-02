@@ -248,6 +248,7 @@ def fetch_composite_ir(extent, timeout=420):
         logging.info(f"Composite IR: unreadable grid cache ({e}); refetching.")
 
     prog = (
+        _fb_sources.C_PRELUDE +
         "import sys, json, logging; logging.disable(logging.CRITICAL);"
         "import numpy as np, sat;"
         "ext = json.loads(sys.argv[1]); out = sys.argv[2];"

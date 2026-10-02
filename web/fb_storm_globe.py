@@ -290,6 +290,19 @@ def _unwrap(pts):
 # feed uses for live invests, not a death certificate.
 NOT_WARNED_CLS = ("DB", "LO", "EX", "DS")
 
+# A system or forecast point that is no longer a tropical cyclone: the ATCF storm
+# types tropical_core.POST_TROPICAL_TYPES names (mirrored, not imported -- that module
+# drags cartopy in), plus NHC's CurrentStorms class for a post-tropical advisory
+# ("PTC": Gonzalo AL072026's final advisory came through as PTC 35 kt). The globe
+# draws them the way the cone charts and NHC's own map do: hollow -- white, with
+# the category color on the rim.
+POST_TROP_TYPES = frozenset({"EX", "ET", "PT", "LO", "WV", "DB", "IN", "DS", "MD"})
+POST_TROP_CLS = frozenset({"PTC", "PT", "EX", "LO", "DS"})
+# Subtropical: ATCF SD/SS, NHC's STD/STS. Drawn half-filled -- a hybrid, between
+# the solid tropical stamp and the hollow post-tropical one.
+SUBTROP_TYPES = frozenset({"SD", "SS"})
+SUBTROP_CLS = frozenset({"STD", "STS", "SD", "SS"})
+
 
 def is_advised(system):
     """Is any agency still warning on this system?
@@ -402,6 +415,9 @@ def active_systems(timeout=25, advised_only=True):
                        type(e).__name__, e)
     for s in out:
         s["advised"] = is_advised(s)
+        # post-tropical NOW (the advisory's class) -> the glyph draws hollow
+        s["pt"] = (not s.get("invest")) and (s.get("cls") or "").upper() in POST_TROP_CLS
+        s["st"] = (not s.get("invest")) and (s.get("cls") or "").upper() in SUBTROP_CLS
     if not advised_only:
         return out
     kept = [s for s in out if s["advised"]]
@@ -682,15 +698,34 @@ def _forecast_track(adeck_rows):
     NHC's basins carry OFCL in the interagency deck. Walks back through
     cycles because the newest cycle in an a-deck is routinely a model-only
     line posted before the official forecast lands.
+
+    AN OFCI-ONLY CYCLE IS THAT CASE TOO, and it is skipped for the newest
+    OFCL. OFCI is the PREVIOUS OFCL interpolated onto the new synoptic hour
+    for the consensus aids (see tc_discussion.official_forecast): it posts an
+    hour or two after 00/06/12/18Z and the OFCL for that hour only lands with
+    the next full advisory, three hours later. Drawn in that gap it was a
+    second, rougher copy of the forecast still in effect: it runs one
+    interpolation step shorter, it carries no forecast wind radii past 72 h
+    where OFCL runs them to 120, and NHC's cone is still the older OFCL's.
+    Seen 2026-09-29 12-15Z. POLO's line stopped at 29.9N on the cone's left
+    wall, 2 degrees short of the cone's tip, and NOLO's day-4 and day-5
+    points had no rings. Both came back when OFCL landed, so every six hours
+    they came and went. The older OFCL is the forecast the advisory in
+    effect published, and _anchor_at_fix starts it from the newer fix.
+    OFCI is kept only as a last resort, for a deck with no OFCL in reach.
     """
     import tc_discussion
     cycles = sorted({r["cycle"] for r in adeck_rows
-                     if r["tech"] in ("OFCL", "OFCI")}, reverse=True)
-    for cyc in cycles[:4]:
-        pts = tc_discussion.official_forecast(adeck_rows, cyc)
-        pts = [p for p in pts if p["tau_h"] <= FORECAST_H]
-        if len(pts) >= 2:
-            return pts, cyc
+                     if r["tech"] in ("OFCL", "OFCI")}, reverse=True)[:4]
+    has_ofcl = {r["cycle"] for r in adeck_rows if r["tech"] == "OFCL"}
+    for need_ofcl in (True, False):
+        for cyc in cycles:
+            if need_ofcl and cyc not in has_ofcl:
+                continue
+            pts = tc_discussion.official_forecast(adeck_rows, cyc)
+            pts = [p for p in pts if p["tau_h"] <= FORECAST_H]
+            if len(pts) >= 2:
+                return pts, cyc
     return [], None
 
 
@@ -1091,7 +1126,24 @@ def _dtg_age_h(dtg):
     return max(0.0, (now - t).total_seconds() / 3600.0)
 
 
-def _forecast_is_current(fcst, age_h, lat, lon):
+def _track_at(fcst, tau):
+    """(lat, lon) on the forecast line at `tau` hours, linear between taus
+    and held at either end. Longitude is taken across the short way, so a
+    dateline crosser is not interpolated round the world."""
+    pts = sorted(fcst, key=lambda p: p["tau_h"])
+    if tau <= pts[0]["tau_h"]:
+        return pts[0]["lat"], pts[0]["lon"]
+    for a, b in zip(pts, pts[1:]):
+        if tau <= b["tau_h"]:
+            f = (tau - a["tau_h"]) / float(b["tau_h"] - a["tau_h"])
+            dlon = b["lon"] - a["lon"]
+            dlon -= 360.0 * round(dlon / 360.0)
+            return (a["lat"] + f * (b["lat"] - a["lat"]),
+                    a["lon"] + f * dlon)
+    return pts[-1]["lat"], pts[-1]["lon"]
+
+
+def _forecast_is_current(fcst, age_h, lat, lon, lead_h=0.0):
     """(ok, why) for an official forecast that is about to be drawn.
 
     Two independent tests, because they fail in different ways. The CLOCK
@@ -1100,6 +1152,14 @@ def _forecast_is_current(fcst, age_h, lat, lon):
     ANCHOR catches everything else: a forecast whose hour-0 position is not
     where the storm is cannot be describing this storm's future, whatever
     its header claims.
+
+    `lead_h` is how many hours the fix is NEWER than the forecast's hour 0,
+    and the anchor is measured where the forecast put the storm at that
+    hour. Between a synoptic hour and its OFCL the track drawn is the older
+    cycle's (see _forecast_track) and the fix is the intermediate
+    advisory's, six hours on. Against hour 0 itself a storm moving over 30
+    kt was already past the 180 nm bar, and would have lost its line for
+    the length of every gap.
     """
     if not fcst:
         return False, ""
@@ -1110,7 +1170,8 @@ def _forecast_is_current(fcst, age_h, lat, lon):
     p0 = min(fcst, key=lambda p: p["tau_h"])
     if p0["tau_h"] > 6:
         return True, ""            # no hour-0 row to anchor against
-    d = _haversine_nm(lat, lon, p0["lat"], p0["lon"])
+    alat, alon = _track_at(fcst, max(0.0, lead_h or 0.0))
+    d = _haversine_nm(lat, lon, alat, alon)
     if d > FORECAST_ANCHOR_NM:
         return False, f"forecast starts {d:.0f} nm from the current fix"
     return True, ""
@@ -1369,13 +1430,21 @@ def _cone_local_nm(cone, lon, lat):
     and for the same reason: a nominal error table is what you use when the
     agency has not published a cone, and their actual one is what you use
     when they have. Returns 0.0 with no polygon, which leaves the table.
+
+    The longitude gap is taken THE SHORT WAY. CPHC's cone package writes
+    east of the dateline as 0-360 (NOLO, 2026-09-29: cone 179.5..196.3,
+    track -164..-178), so the raw difference put every vertex 360 degrees
+    away -- 21,600 nm of "cone width", a 34 kt envelope with latitudes of
+    +-500, and the viewer drew those as dashed chords across the whole
+    Pacific.
     """
     if not cone:
         return 0.0
     clat = max(0.2, math.cos(math.radians(lat)))
     best = None
     for x, y in cone:
-        d = math.hypot((x - lon) * clat, y - lat)
+        dx = (x - lon + 180.0) % 360.0 - 180.0
+        d = math.hypot(dx * clat, y - lat)
         if best is None or d < best:
             best = d
     return 0.0 if best is None else best * 60.0
@@ -1702,7 +1771,7 @@ def storm_layers(sys_):
             have = {_key(r) for r in arows}
             arows = arows + [r for r in tc_discussion.parse_atcf(spliced[0])
                              if _key(r) not in have]
-        fcst, age_h, fr34 = [], None, {}
+        fcst, age_h, fr34, fcyc = [], None, {}, None
         # The whole forecast wind field, not just its 34 kt edge. The
         # envelope only ever needed the outer threshold; drawing the RINGS
         # tau by tau is the advisory's own picture of how the damaging wind
@@ -1710,6 +1779,7 @@ def storm_layers(sys_):
         fr_all = {}
         if arows:
             fcst, cyc = _forecast_track(arows)
+            fcyc = cyc if fcst else None
             age_h = _hours_since(cyc)
             if cyc is not None:
                 fr34 = _ofcl_radii(arows, cyc, 34)
@@ -1740,8 +1810,16 @@ def storm_layers(sys_):
                                             if gage is not None else None)
         if not fcst:
             fcst, age_h = _jtwc_forecast(sid, sys_["basin"])
+        # How far the fix has moved on from the forecast's hour 0: an
+        # intermediate advisory is measured against the forecast's own
+        # position for its hour, not against where the storm was at the
+        # synoptic time (see _forecast_is_current).
+        lead_h = 0.0
+        ft = _iso_utc(sys_.get("fix_t"))
+        if fcyc is not None and ft is not None:
+            lead_h = max(0.0, (ft - fcyc).total_seconds() / 3600.0)
         ok, why = _forecast_is_current(fcst, age_h, sys_.get("lat"),
-                                       sys_.get("lon"))
+                                       sys_.get("lon"), lead_h)
         if not ok:
             if fcst:
                 # The reader gets told, on the storm, why the line they
@@ -1761,6 +1839,22 @@ def storm_layers(sys_):
             logger.info("storm globe: %s hour 0 moved to the current fix; "
                         "%d forecast point(s) already passed", sid,
                         n0 - len(fcst))
+        # ...and hour 0's wind field moves with it. When the fix is newer
+        # than the forecast's cycle, the OFCL hour-0 radii are the older
+        # synoptic hour's analysis, and the deck's own analysis at the fix
+        # is the one that belongs under the storm. Only the thresholds the
+        # analysis has: a storm that has lost its 64 kt wind has no ring.
+        if fcyc is not None and lead_h > 0 and any(
+                sys_["radii"].get(k) for k in ("34", "50", "64")):
+            for key in ("34", "50", "64"):
+                tbl = fr_all.setdefault(key, {})
+                q = sys_["radii"].get(key)
+                if q and any(q):
+                    tbl[0] = [(x or 0.0) for x in q]
+                else:
+                    tbl.pop(0, None)
+            if fr34:
+                fr34 = dict(fr_all["34"])
         # Each forecast point carries the wind field NHC forecast FOR it.
         # Only the thresholds that tau actually has: an absent 64 kt row is
         # "no hurricane-force wind forecast then", which is a real answer
@@ -1774,7 +1868,9 @@ def storm_layers(sys_):
             return out
         sys_["fcst"] = [{"tau": p["tau_h"], "lon": _f(p["lon"]),
                          "lat": _f(p["lat"]), "vmax": _f(p["vmax_kt"], 0),
-                         "radii": _fr_at(p["tau_h"])}
+                         "radii": _fr_at(p["tau_h"]),
+                         "pt": (p.get("type") or "") in POST_TROP_TYPES,
+                         "st": (p.get("type") or "") in SUBTROP_TYPES}
                         for p in fcst]
         if fcst:
             # The cone rides the forecast it belongs to: with no current

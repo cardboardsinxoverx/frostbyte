@@ -24,6 +24,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import frostbyte_gui as G                                      # noqa: E402
 from PyQt6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
+from PyQt6.QtCore import Qt                                    # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -198,10 +199,9 @@ def test_hide_map_never_blanks_the_model_page_half(win):
         assert _on_screen(mb, page), "the model page did not come back"
         assert win._mb_on_page
         assert win._meso_grid_cols == 1, "the rows restacked behind the page"
-        pressable = [b for b in page.findChildren(QPushButton)
-                     if _on_screen(b, page)]
+        # the two sides and ⚙ Rows ride the sub-tab strip (2026-09-28)
         for b in (win._mb_ana_btn, win._mb_fcst_btn, win._mb_rows_btn):
-            assert b in pressable, f"{b.text()!r} went off screen"
+            assert _on_screen(b, win.meso_subtabs), f"{b.text()!r} went off screen"
 
         # ...and the map is one press away again, its way back and all.
         mb.apply_event({"kind": "map"})
@@ -211,6 +211,29 @@ def test_hide_map_never_blanks_the_model_page_half(win):
     finally:
         win._show_model_browser(True)
         QApplication.processEvents()
+
+
+def test_the_mode_row_rides_the_sub_tab_strip_on_products_only(win):
+    """2026-09-28: Analysis | Forecast, the Saved look and ⚙ Rows were a band
+    of their own over the Charts page, ~38 px of height a chart fit by height
+    never got. They stand on the sub-tab strip now, beside Pick a point, and
+    only while Products is in front -- every one of them is the page's."""
+    if getattr(win, "model_browser", None) is None:
+        pytest.skip("fb_codmodels not importable in this environment")
+    sub = win.meso_subtabs
+    row = win._mb_mode_row
+    assert row.parentWidget() is sub.cornerWidget(Qt.Corner.TopRightCorner)
+    assert not win._meso_map_host.isAncestorOf(win._mb_ana_btn), \
+        "the band over the page is still there"
+    names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
+    try:
+        sub.setCurrentIndex(names.index("Global Analysis"))
+        QApplication.processEvents()
+        assert not _on_screen(row, sub), "the Charts page's row stood over the globe"
+        assert _on_screen(win.locator_btn, sub)
+    finally:
+        _products(win)
+    assert _on_screen(row, sub) and _on_screen(win.locator_btn, sub)
 
 
 def test_the_region_picker_describes_the_model_page_it_serves(win):
@@ -811,6 +834,12 @@ def fan(win, monkeypatch, tmp_path):
     # own (test_fan_idle_fill.py, and the Blend twin further down).
     monkeypatch.setattr(win, "_fan_blend_twin", lambda: None, raising=False)
     monkeypatch.setattr(win, "_fan_recent_list", [], raising=False)
+    # ...and the keep-warm list, the product on screen on the GFS and the
+    # ECMWF too (_fan_note_warm).
+    monkeypatch.setattr(win, "_fan_warm_twins", lambda: {}, raising=False)
+    monkeypatch.setattr(win, "_fan_warm_list", [], raising=False)
+    # A loop on the Satellite or Radar page holds idle time; none here.
+    monkeypatch.setattr(GG, "_imagery_in_flight", lambda _o: "")
     win._fan_later = []
     win._fan_parked = {}
     win.fan_prebuild_enabled = True
@@ -973,6 +1002,46 @@ def test_idle_time_builds_the_blend_of_the_product_on_screen(fan, tmp_path,
             "the Blend was built under a key the page never asks for"
     finally:
         win.fcst_model.setCurrentText(was)
+
+
+def test_the_product_on_screen_is_kept_warm_on_the_gfs_and_ecmwf(
+        fan, tmp_path, monkeypatch):
+    """The keep-warm list (Evan, 2026-09-27: not every model in idle time,
+    the products he reads on the models he compares them on). Each twin is
+    read off the card, and has to be the recipe the page asks for the
+    moment that model is picked -- a fan under any other key is one nothing
+    ever shows. The card is left where it was."""
+    win, built = fan
+    monkeypatch.delattr(win, "_fan_warm_twins")          # the real one
+    blend = win._FCST_BLEND_LABEL
+    win.fcst_model.setCurrentText("GFS")
+    _build_fan(win, tmp_path, len(win._fcst_anim_spec()[0]["hours"]),
+               name="anim_whole_gfs")
+    _settle(win)
+    win._fan_tick()
+    assert win.fcst_model.currentText() == "GFS", "the card's model moved"
+    fans = win._fan_warm_list[0]["fans"]
+    assert [f["model"] for f in fans] == [blend, "GFS", "ECMWF"]
+    assert built and built[0]["model"] == blend, \
+        "idle time still builds the Blend first"
+    card = {f["model"]: f for f in fans}.pop("GFS")
+    assert card["key"] == win._fcst_anim_spec()[0]["key"], \
+        "the card's own model is kept as the card's own recipe"
+    # A pick moves Step to the model's own cadence (_follow_fcst_step), so
+    # coming back to the GFS is not the card this test set up; the twins go
+    # last, and only they are held to the hours their pick lands on.
+    for f in fans:
+        if f is card:
+            continue
+        win.fcst_model.setCurrentText(f["model"])
+        try:
+            spec = win._fcst_anim_spec()[0]
+            assert f["key"] == spec["key"], \
+                f"{f['model']} was kept under a key the page never asks for"
+            assert f["hours"] == spec["hours"], \
+                f"{f['model']}'s hours are not the ones its pick lands on"
+        finally:
+            win.fcst_model.setCurrentText("GFS")
 
 
 def test_saving_a_fan_built_in_pieces_keeps_every_frame(fan, tmp_path,
@@ -1258,7 +1327,14 @@ def test_the_payload_is_the_fan_and_says_what_is_built(page, tmp_path):
          "ECMWF Ensemble",
          "ECMWF AIFS", "AIGFS", "AIGEFS", "ECMWF AIFS Ensemble",
          "CFS", "NBM", "FrostByte Blend"]
-    assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("CONUS"))
+    # The card's own catalog -- less the HREF's and the SREF's groups while
+    # they are not the model (2026-09-28: their charts are theirs alone, and
+    # their buttons are how in; fb_codmodels.ENS_OWN).
+    import fb_codmodels                                          # noqa: PLC0415
+    model = win.fcst_model.currentText()
+    assert [c["group"] for c in st["catalog"]] == [
+        g for g in win._fcst_groups("CONUS")
+        if g not in fb_codmodels.ENS_OWN or g == model]
     assert st["window"] == [0, 48] and st["step"] == "6"
     assert [s["label"] for s in st["sectors"]][:2] == \
         ["CONUS", "Pacific Northwest"]
@@ -2509,10 +2585,10 @@ def test_the_saved_look_stands_in_the_row_above_the_page(page):
     alike."""
     from PyQt6.QtWidgets import QComboBox                        # noqa: PLC0415
     win, _mb = page
-    products = win._meso_products_page
-    host = win._meso_map_host
+    _products(win)
+    row = win._mb_mode_row
     on_row = [cb for cb in win._saved_look_combos
-              if host.isAncestorOf(cb) and _on_screen(cb, products)]
+              if row.isAncestorOf(cb) and _on_screen(cb, win.meso_subtabs)]
     assert on_row, "the Saved-look choice is not on the Charts page's row"
     assert len(on_row) == 1, f"{len(on_row)} Saved-look combos on one row"
     cb = on_row[0]

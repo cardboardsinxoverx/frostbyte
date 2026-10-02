@@ -694,6 +694,11 @@ def _sky_stub(bundle_path):
         _built_have=None,            # the progressive loop's depth ledger
         _loop_key=nothing, loop_expect=nothing, _push_bundle=nothing,
         _push_layers=nothing, _push_more_frames=nothing,
+        _note_base=nothing, _base_want=0, _base_have=0, _base_warms=0,
+        _base_complete=lambda: True, BASE_WARM_GIVEUP=3,   # the full globe is up
+        _loop_buckets=None, _loop_cap=None, _product_have=None,
+        _sharp_have=None, _sharpen_due=nothing, _settle=nothing,
+        _settle_box=nothing, _focus=None, _have=(), _stride_have=1, wake=nothing,
         sw_loop=QCheckBox(), status=QLabel())
 
 

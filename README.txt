@@ -1,6 +1,6 @@
 ===============================================================================
                     FrostByte  —  Weather Visualization Suite
-                              Version 0.6.0 (Beta)
+                              Version 0.6.4 (Beta)
                                   README.txt
 ===============================================================================
 
@@ -8,8 +8,8 @@ Thank you for installing FrostByte. Please read this file BEFORE first use.
 FrostByte is a desktop application that renders live meteorological, oceanic,
 tropical-cyclone, aviation, radar/satellite, and space-weather graphics from
 official public data sources. A full illustrated overview and how-to is the
-User Guide, which the app opens from the Reference group of the ribbon at the
-top of the window, on any tab (button "User Guide"); on disk it is
+User Guide, which the app opens from the "?" menu at the right end of the
+header row, on any tab ("User Guide", or F2); on disk it is
 docs/userguide/frostbyte_userguide.pdf.
 
 
@@ -31,8 +31,10 @@ docs/userguide/frostbyte_userguide.pdf.
     animation loops is demanding, and the app also builds some products in
     the background (the globe, the tropical products). On Linux desktops
     running systemd, render jobs run at lower priority inside a hard memory
-    and CPU ceiling, so one runaway render is stopped before it takes the
-    desktop down; Windows has no such ceiling yet. Either way, several heavy
+    and CPU ceiling, sized to what the machine has free when the job starts,
+    so one runaway render is stopped before it takes the desktop down;
+    Windows has no such ceiling yet. A local AI model's server is stopped
+    after five idle minutes and reloaded on the next request. Either way, several heavy
     jobs at once will load the system. A modern multi-core CPU and at least
     16 GB of RAM are needed; 32 GB is recommended (see Section 2).
 
@@ -77,12 +79,26 @@ docs/userguide/frostbyte_userguide.pdf.
   Linux   : Launch "FrostByte" from your applications menu, or run the
             "frostbyte" command that the installer places on your PATH.
 
-  The main window opens on MESOANALYSIS > Browse: a globe you can spin and
-  click, showing the current analysis. To make a product, go to the tab it
-  lives on (or find it with the search bar at the top, Ctrl+K), set its
-  pickers, press Generate, and watch its progress in the Jobs panel below the
-  tabs. When it finishes, the image (or animation) appears on the PREVIEW tab,
-  which comes to the front by itself.
+  The main window opens on MESOANALYSIS > Global Analysis: a globe you can
+  spin and click, showing the current analysis. To make a product, go to the
+  tab it lives on (or find it with the search bar at the top, Ctrl+K), set its
+  pickers, press Generate, and watch its progress in the Jobs dock at the
+  bottom of the window. When it finishes, the image (or animation) appears on
+  the PREVIEW tab, which comes to the front by itself.
+
+  The loading window stays up while the app builds the globe's world
+  satellite imagery and lays the live sky over it: about three to four
+  minutes on a first launch, or the first of the day, with the line under
+  the bar counting the world's tiles in. Let it finish; closing it cancels
+  the launch.
+
+  A relaunch is quicker than the first launch: when the world satellite
+  imagery the last session left on disk is still whole and under two hours
+  old, the app opens on it and refreshes it behind the window.
+
+  The very first time, a short tour walks around the window, one control at
+  a time (Next / Back, Esc to leave it). "Take the tour" on the ? menu brings
+  it back.
 
   IMPORTANT: allow the first render to finish. Because it is downloading data,
   it may sit for a while before the progress bar moves. This is expected.
@@ -92,10 +108,13 @@ docs/userguide/frostbyte_userguide.pdf.
 4. WHAT'S INSIDE  (tour of the interface)
 -------------------------------------------------------------------------------
 
-  Across the top of the window, the search bar (Ctrl+K) finds any product by
-  keyword, and the ribbon under it holds your Recent products, the output
-  Folders, "Pick a point", the Reference documents ("User Guide",
-  "Theory & Math", "Shortcuts") and the Jobs panel toggle.
+  One header row runs across the top of the window, the same on every tab:
+  the search bar (Ctrl+K) finds any product by keyword; chips beside it
+  reopen your Recent products; "Folders" opens the product's own folder or
+  the whole output tree; "Presets" saves and restores whole setups;
+  "Products" brings your last results back up; "Jobs" folds the Jobs dock
+  and counts what is running; and the "?" menu holds the keyboard shortcuts,
+  the FrostByte School course, the User Guide and "Theory & Math".
 
   Below that, the window is organized into eight tabs, left to right:
 
@@ -106,15 +125,23 @@ docs/userguide/frostbyte_userguide.pdf.
                   territory with NWS climate (CLI) sites.
 
   MESOANALYSIS    Two sub-tabs:
-                    - Browse : the globe the app opens on. Every analysis
-                      parameter is one click away; a time rail steps back
-                      through archived analyses to now, and right-clicking a
-                      point opens its menu.
+                    - Global Analysis : the globe the app opens on. Every
+                      analysis parameter is one click away; a time rail
+                      steps back through archived analyses to now, and
+                      right-clicking a point opens its menu. Its surface
+                      analysis draws the desks' own fronts, tropical waves
+                      and ITCZ / monsoon trough (TAFB, and WFO Guam for the
+                      west Pacific), and detects the rest from the GFS.
                     - Products : where maps are made (formerly the Regional
-                      Maps tab). It opens on the model page: Analysis or
-                      Forecast, the region, the model and run, a parameter,
-                      and the forecast hours as a grid you slide through;
-                      a lit hour is one already built in the background.
+                      Maps tab). It opens on the Charts page: Analysis or
+                      Forecast (on the sub-tab strip), the region, the model
+                      and run, a parameter, and the forecast hours on a
+                      timer bar you slide through; a lit hour is one
+                      already built in the background, and idle time keeps
+                      your last few products built on the Blend, GFS and
+                      ECMWF. Every chart prints its contour numbers in
+                      bold, stamps the fill's own values across the map,
+                      and names each layer it draws in the key.
                       Analysis maps cover CONUS (with SPC sector zooms and an
                       archive), the Atlantic, East and Central Pacific,
                       Europe, the Middle East, West Pacific, Australia, the
@@ -136,14 +163,23 @@ docs/userguide/frostbyte_userguide.pdf.
                       Meteosat 0° and IODC imagery, cross-satellite
                       composites, storm floaters, loops, and passive-
                       microwave passes over tropical cyclones (FrostByte's
-                      own renders beside NRL's gallery).
+                      own renders beside NRL's gallery). The legends mark
+                      the value under the cursor, on the maps, the radar
+                      pane and the globe.
                     - Radar : NEXRAD single-site dual-pol scans, Level III
                       and Level II at every tilt, with dealiased and
                       storm-relative velocity, column products, cross-
-                      sections, a 3D volume, GLM lightning, storm
-                      attributes and GR placefiles on the pane; US and
-                      world mosaics (NOAA MRMS inside the US, severe-weather
-                      products included) one mode button away.
+                      sections, a 3D volume, a data probe, a nowcast, GLM
+                      lightning, GR placefiles and a Smooth switch on the
+                      pane. Warnings trail the loop, each scan wearing the
+                      alerts in effect at its own time. The Storms layer
+                      carries the radar's storm attributes and FrostByte's
+                      own tornado vortex, rotation and debris detections
+                      off Level II, with timing zones, rotation and hail
+                      swaths, cell trends and alerts on your saved places.
+                      US and world mosaics (NOAA MRMS inside the US,
+                      severe-weather products included) are one mode
+                      button away.
 
   SPECIALTY PLOTS Seven sub-tabs:
                     - Tropical : the storm tracker (spaghetti tracks, which
@@ -160,8 +196,9 @@ docs/userguide/frostbyte_userguide.pdf.
                       forecast), cross-sections along a route you type or
                       draw on a map, the AIRMET/SIGMET hazard map, and one
                       station along the clock -- observed and forecast
-                      meteograms, the GEFS and ECMWF ensemble plumes, and
-                      wind roses.
+                      meteograms, MOS guidance, the GEFS and ECMWF ensemble
+                      plumes, and wind roses; the map carries the world's
+                      airports, and a right-click reads a field's reports.
                     - Space & Astro : the live sky over any place
                       (Astronomy), a picture of the day there (Sky Poster),
                       the world daylight map (Sun Map), aurora, the
@@ -215,8 +252,10 @@ docs/userguide/frostbyte_userguide.pdf.
       polar-orbiter microwave from NOAA's open buckets, NASA PPS and NRL
     - NOAA MRMS radar mosaics; NEXRAD Level II and Level III
     - Surface observations: METARs, IEM mesonets, and CoCoRaHS gauges
-    - NWS/SPC/CPC/WPC outlooks, watches, warnings, and advisories
-    - NHC / CPHC / JTWC tropical-cyclone products and aircraft recon
+    - NWS/SPC/CPC/WPC outlooks, watches, warnings, and advisories; the
+      unified surface analysis; TAFB's and WFO Guam's tropical discussions
+    - NHC / CPHC / JTWC tropical-cyclone products and aircraft recon (the
+      newest recon messages via Iowa State's IEM mirror)
     - NOAA SWPC space-weather data
     - NOAA RTOFS / OISST ocean data; NDBC buoys and METAR observations
 
@@ -226,8 +265,8 @@ docs/userguide/frostbyte_userguide.pdf.
   Himawari, and the rest of the app are unaffected. The EUMETSAT Data Store
   panel on the app's Settings > Keys & AI tab says where to get the free key;
   paste your Consumer Key and Consumer Secret there and press "Save". The
-  Settings chapter of the User Guide (ribbon > Reference > "User Guide") covers
-  the panel too. The same key also gets ASCAT winds at 12.5 km instead of the
+  Settings chapter of the User Guide ("?" menu > "User Guide") covers the
+  panel too. The same key also gets ASCAT winds at 12.5 km instead of the
   keyless ~37 km grid.
 
   A free NASA PPS registration (also OPTIONAL, same tab) lets FrostByte
@@ -253,9 +292,9 @@ docs/userguide/frostbyte_userguide.pdf.
     the switch off to send every render straight to the output folder.
 
   * The output folder is Documents/FrostByte unless you choose another under
-    Settings > General ("Save maps to"). In the ribbon's Folders group,
-    "This product" opens the folder for the product on screen and
-    "Output tree" opens the whole output folder.
+    Settings > General ("Save maps to"). The "Folders" menu on the header
+    row has "This product's folder" (Ctrl+Shift+O), the folder for the
+    product on screen, and "The whole output tree" (Ctrl+O).
 
   * Downloaded raw data is kept in a local cache to speed up repeat renders.
     The cache is pruned automatically once per system reboot, and
@@ -268,6 +307,16 @@ docs/userguide/frostbyte_userguide.pdf.
 -------------------------------------------------------------------------------
 7. TROUBLESHOOTING
 -------------------------------------------------------------------------------
+
+  FrostByte closes while the loading screen is up
+      - Start it again. The next launch notices, says where the last one
+        stopped, and offers "Save a Diagnostics File..." before it gets that
+        far itself. Send that zip with your report: it holds how far the
+        launch got, this computer's processor, memory and graphics, what
+        Windows recorded about the crash, and the app's own log.
+      - The same files are on disk if the box never appears:
+            Windows : %APPDATA%\frostbyte\logs and ...\frostbyte\crash-reports
+            Linux   : ~/.config/frostbyte/logs and .../frostbyte/crash-reports
 
   A render fails or times out
       - Confirm you are online. Try the product again in a few minutes; the
@@ -283,12 +332,19 @@ docs/userguide/frostbyte_userguide.pdf.
         simultaneously. On Linux each job is capped (see Section 1); on
         Windows it is not.
       - Background building adds to the load. Three switches stop it: "Auto"
-        on Mesoanalysis > Browse (the globes), "Auto" on the Tropical tab,
-        and "Auto-update" in the model page's Feature settings on
-        Mesoanalysis > Products (the forecast hours).
+        on Mesoanalysis > Global Analysis (the globes), "Auto" on the
+        Tropical tab, and "Auto-update" in the Charts page's Feature settings
+        on Mesoanalysis > Products (the forecast hours). A satellite or radar
+        loop loading on screen already makes the background wait.
 
   Disk filling up
       - Clear the data cache while the app is closed (see Section 6).
+
+  "N problems repeating" on the status bar
+      - A background builder keeps failing the same way. Click the link for
+        the list; "Export Diagnostics..." there saves a zip (logs and the
+        error journal, keys removed) you can send with a report, and
+        "Mark as seen" hides it until something repeats again.
 
   A satellite/European product is skipped or blank
       - It may need an optional free provider account, or that provider may be

@@ -356,7 +356,10 @@ def test_a_dead_feed_is_said_in_the_picture(scans):
     _feed(v, "PANEL_ERROR the Unidata THREDDS radar feed is not answering "
              "(HTTP 503)\nPANEL_DONE 0\n")
     said = v._img.placeholder()
-    assert "not answering (HTTP 503)" in said and "5 minutes" in said
+    # "when it will ask again" is the pane's own clock (two minutes since
+    # 2026-09-30, for the SAILS passes).
+    again = f"{int(round(v._AUTO_REFRESH_S / 60))} minutes"
+    assert "not answering (HTTP 503)" in said and again in said
     assert v._status.text() == said
     # a new load starts clean
     v.begin("KVWX · Base Velocity (N0G) · last 24 scans", depth=24)

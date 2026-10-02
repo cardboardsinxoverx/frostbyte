@@ -392,7 +392,7 @@ def _resolve_gfs_hourly(target):
     return None
 
 
-def _gfs_hourly_msgs(params):
+def _gfs_hourly_msgs(params, hourly=None):
     """One grib-filter request against the resolved hourly file, decoded to
     weather_maps' {shortName: (vals, lats, lons)} — the NAM nest's own
     download-and-decode, pointed at the GFS. None on any failure."""
@@ -400,7 +400,7 @@ def _gfs_hourly_msgs(params):
     import tempfile
     import requests
     import weather_maps as wm
-    cycle, fhr = _TIME_HOURLY
+    cycle, fhr = hourly or _TIME_HOURLY
     p = {"file": _GFS_HOURLY_FILE.format(hh=cycle.hour, fhr=fhr),
          "dir": f"/gfs.{cycle:%Y%m%d}/{cycle.hour:02d}/atmos"}
     p.update(params)
@@ -484,10 +484,11 @@ def _fetch_gfs_upper_hourly(level_pa):
             "v": clamp("v", -200, 200)}
 
 
-def _fetch_gfs_sfc_hourly(_extent, buffer=0.0):
+def _fetch_gfs_sfc_hourly(_extent, buffer=0.0, hourly=None):
     """fetch_gfs_sfc's dict (°F / kt / hPa — blend_surface_models' wire),
-    off the hourly file: 2 m T/Td, 10 m wind, PRMSL."""
-    cycle, fhr = _TIME_HOURLY
+    off the hourly file: 2 m T/Td, 10 m wind, PRMSL. `hourly` names the
+    (cycle, fhr) to read; the time rail's own target otherwise."""
+    cycle, fhr = hourly or _TIME_HOURLY
     logging.info("Fetching hourly GFS 0.25° surface fields "
                  "(%s F%03d, NOMADS)...", f"{cycle:%Y-%m-%d %HZ}", fhr)
     msgs = _gfs_hourly_msgs({"lev_2_m_above_ground": "on",
@@ -495,7 +496,7 @@ def _fetch_gfs_sfc_hourly(_extent, buffer=0.0):
                              "lev_mean_sea_level": "on",
                              "var_TMP": "on", "var_DPT": "on",
                              "var_UGRD": "on", "var_VGRD": "on",
-                             "var_PRMSL": "on"})
+                             "var_PRMSL": "on"}, **({"hourly": hourly} if hourly else {}))
     if not msgs or "2t" not in msgs or "prmsl" not in msgs:
         logging.warning("hourly GFS: no usable surface fields")
         return None
@@ -509,7 +510,8 @@ def _fetch_gfs_sfc_hourly(_extent, buffer=0.0):
     t_k = field("2t")
     dp_k = field("2d")
     u_ms, v_ms = field("10u"), field("10v")
-    return {"lat": la, "lon": lo,
+    from datetime import timedelta as _td
+    return {"lat": la, "lon": lo, "valid": cycle + _td(hours=int(fhr)),
             "temp": (t_k - 273.15) * 9.0 / 5.0 + 32.0,
             "dewpoint": ((dp_k - 273.15) * 9.0 / 5.0 + 32.0
                          if dp_k is not None else np.full_like(t_k, np.nan)),
@@ -1477,8 +1479,18 @@ def build_tile(level_pa):
                 logging.warning("global field: 500-hPa temperature blend "
                                 "failed; cores unclassified, so unmarked")
             if temp_500 is not None:
+                # The classes read the dynamic tropopause -- the engine's
+                # own 2 PVU fetch, at the hour _apply_time aimed it at (see
+                # wm.STJ_THETA_DT_MIN_K) -- or fall back to the thermal
+                # proxy when it cannot be had. An ECMWF pick borrows the
+                # GFS's only while two models still agree on the breaks.
+                theta_dt = None
+                if not (_TIME_MODEL == "ecmwf"
+                        and _TIME_LEAD_H > wm.DT_BORROW_MAX_LEAD_H):
+                    theta_dt = wm.fetch_dynamic_tropopause(grid_x, grid_y)
                 jca = wm.jet_core_analysis(grid_x, grid_y, hgt, u, v,
-                                           temp_500, level_pa)
+                                           temp_500, level_pa,
+                                           theta_dt=theta_dt)
                 cores = [{"lon": c["lon"], "lat": c["lat"], "kt": c["kt"],
                           "cls": wm.JET_CLASS_NAMES.get(c["cls"], ""),
                           "superposed": bool(c.get("superposed", False)),
@@ -2121,6 +2133,77 @@ def _sfc_gauges(wm):
     return rows, meta
 
 
+def _warm_mesonet():
+    """Start IEM's current-conditions table coming NOW, on a thread, so the
+    obs pass finds it in the memo instead of waiting on it. The table is 50
+    MB and IEM served it at a megabyte a second on 2026-10-01: 33-50 s on
+    the build's critical path, after the blend, with nothing else to do.
+    Started here it rides under the model fetches and the blend. fb_mesonet's
+    own lock and wall clock still bound it; a pull that is not done when the
+    obs pass asks is waited for exactly as before, never twice."""
+    try:
+        import threading
+        import fb_mesonet
+        threading.Thread(target=fb_mesonet.currents, daemon=True,
+                         name="fb-mesonet-warm").start()
+    except Exception as e:                                     # noqa: BLE001
+        logging.debug("mesonet warm-up not started (%s)", e)
+
+
+def _fetch_gfs_sfc_live(wm, ext):
+    """The LIVE frame's GFS fringe off NOMADS' hourly file -- the road the
+    time rail's off-grid hours already ride -- with UCAR's Best series as
+    the fallback it always was.
+
+    UCAR cuts the six global 0.25 deg surface fields out of its GRIB
+    collection in 36-40 s (measured 2026-10-01, twice); the same six
+    messages come off the grib filter in a few seconds. Same model, same
+    cycle, same hour: the newest cycle whose file for this hour is posted
+    is the one UCAR's 'latest' answers with."""
+    hourly = None
+    try:
+        stamp = wm.analysis_stamp()         # 'now' on a live frame
+        hourly = _resolve_gfs_hourly(stamp.replace(minute=0, second=0,
+                                                   microsecond=0))
+    except Exception as e:                                     # noqa: BLE001
+        logging.info("GFS fringe: hourly file not resolved (%s)", e)
+    if hourly:
+        data = _fetch_gfs_sfc_hourly(ext, hourly=hourly)
+        if data and data.get("temp") is not None:
+            return data
+        logging.info("GFS fringe: the hourly file did not answer; asking "
+                     "UCAR instead.")
+    return wm.fetch_gfs_sfc(ext, buffer=0.0)
+
+
+def _crop_sfc_dict(d, ext, pad=8.0):
+    """A regular lat/lon surface dict cut to `ext` plus `pad` degrees, or
+    None when it is not a regular mesh (the caller fetches instead)."""
+    try:
+        lat = np.asarray(d["lat"])
+        lon = np.asarray(d["lon"])
+    except (KeyError, TypeError):
+        return None
+    if lat.ndim != 2 or lon.shape != lat.shape or lat.shape[0] < 4:
+        return None
+    lat1 = lat[:, 0]
+    lon1 = lon[0, :]
+    if (not np.allclose(lat, lat1[:, None], atol=1e-6)
+            or not np.allclose(lon, lon1[None, :], atol=1e-6)):
+        return None
+    lonw = np.where(lon1 > 180.0, lon1 - 360.0, lon1)
+    rows = (lat1 >= ext[2] - pad) & (lat1 <= ext[3] + pad)
+    cols = (lonw >= ext[0] - pad) & (lonw <= ext[1] + pad)
+    if rows.sum() < 4 or cols.sum() < 4:
+        return None
+    out = {}
+    for k, v in d.items():
+        a = np.asarray(v) if hasattr(v, "shape") else None
+        out[k] = (a[rows][:, cols] if a is not None and a.shape == lat.shape
+                  else v)
+    return out
+
+
 def _sfc_fringe(wm, ext, solo):
     """The surface blend's outer tier for a global frame — the model that
     covers every ring the CONUS trio never reaches — as (data, name).
@@ -2147,6 +2230,7 @@ def _sfc_fringe(wm, ext, solo):
     name = ("ECMWF IFS" if _TIME_MODEL == "ecmwf" else "GFS")
     data = (_fetch_ecmwf_sfc_browse(ext) if _TIME_MODEL == "ecmwf"
             else _fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
+            else _fetch_gfs_sfc_live(wm, ext) if _TIME_TARGET is None
             else wm.fetch_gfs_sfc(ext, buffer=0.0))
     if solo or (data and data.get("temp") is not None):
         # WHICH HOUR FILLED THE RING. The trio are analyses at the frame's
@@ -2191,14 +2275,23 @@ def build_sfc_tile():
         ext = list(wm.EXTENT)
         when = _apply_time(wm)
         solo = _single_model()
+        # NO HRRR PRE-FETCH. The blend's 3 km rung is the RRFS, which
+        # blend_surface_models fetches itself and falls back to the HRRR
+        # only on an hour the RRFS has no file for. The chart callers
+        # stopped bringing the HRRR when that changed; this builder kept
+        # fetching it -- the whole 2.5 km domain at native mesh off UCAR,
+        # ~40 MB and most of a minute (measured 2026-10-01), for a blend
+        # that then set it aside. Twice, counting the inset below.
+        if not solo:
+            _warm_mesonet()
         rap = None if solo else wm.fetch_rap_full(ext)
-        hrrr = None if solo else wm.fetch_hrrr_sfc(ext)
+        hrrr = None
         rtma = None if solo else wm.fetch_rtma_sfc(ext)
         gfs, fringe = _sfc_fringe(wm, ext, solo)
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = \
             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs,
                                     hires=not solo)
-        del rap, hrrr, rtma, gfs
+        # gfs stays too: the inset is cut out of it (_crop_sfc_dict)
         if grid_x is None or g_p is None:
             raise RuntimeError(
                 "the surface blend produced no field (upstream models "
@@ -2249,13 +2342,17 @@ def build_sfc_tile():
         try:
             cext = list(INSETS[0][1])
             wm.EXTENT[:] = cext
-            rap2 = wm.fetch_rap_full(cext)
-            hrrr2 = wm.fetch_hrrr_sfc(cext)
-            rtma2 = wm.fetch_rtma_sfc(cext)
-            gfs2 = wm.fetch_gfs_sfc(cext)
+            # THE SAME REPLIES, NOT A SECOND ROUND. RAP and RTMA are CONUS
+            # models: the world ask above already came back as their whole
+            # domains, and asking UCAR for them again under the inset's
+            # box bought the identical arrays a second time. Only the GFS
+            # fringe is cut to the inset's own box.
+            gfs2 = _crop_sfc_dict(gfs, cext) if gfs else None
+            if gfs2 is None:
+                gfs2 = wm.fetch_gfs_sfc(cext)
             gy2, gx2, t2, d2, u2, v2, p2 = wm.blend_surface_models(
-                rap2, hrrr2, rtma2, cext, gfs_data=gfs2)
-            del rap2, hrrr2, rtma2, gfs2
+                rap, None, rtma, cext, gfs_data=gfs2)
+            del gfs2
             if gx2 is not None:
                 t["_insets"] = [_tile(
                     gx2, gy2, np.asarray(u2, dtype="float64") / KT,
@@ -2264,6 +2361,7 @@ def build_sfc_tile():
                     field=t2, fmeta=fm, step_deg=0.1)]
         except Exception as e:                                 # noqa: BLE001
             logging.warning("surface CONUS inset skipped (%s)", e)
+        del rap, rtma, gfs
         return t
     finally:
         _release_engine(wm)
@@ -3000,11 +3098,14 @@ def build_sfc_extra_tile(sub):
         ext = list(wm.EXTENT)
         when = _apply_time(wm)
         solo = _single_model()
+        if not solo:
+            _warm_mesonet()
         rap = None if solo else wm.fetch_rap_full(ext)
-        hrrr = None if solo else wm.fetch_hrrr_sfc(ext)
+        hrrr = None          # the blend fetches its own 3 km rung (see build_sfc_tile)
         rtma = None if solo else wm.fetch_rtma_sfc(ext)
         gfs, fringe = _sfc_fringe(wm, ext, solo)
-        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p =             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs,
+        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = \
+            wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs,
                                     hires=not solo)
         del rap, hrrr, rtma, gfs
         if grid_x is None or g_dp is None:

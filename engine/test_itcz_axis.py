@@ -202,6 +202,75 @@ def test_the_southern_hemisphere_reads_the_same_confluence():
 
 
 # --------------------------------------------------------------------
+# Two axes over the same meridians
+# --------------------------------------------------------------------
+def _belt_with_a_piece_under_it(lat2d, lon2d, belt=13.0, piece=8.5,
+                                piece_lon=(-30.0, -16.0)):
+    """A basin-long reversal at `belt`, and under its eastern end a short,
+    sharper shear line at `piece` -- the 27 Sep 2026 12Z west Pacific in
+    miniature (the monsoon trough at 13.3N, an 11-deg piece at 8.8N)."""
+    u = -8.0 * np.tanh((lat2d - belt) / 3.0)
+    v = np.zeros_like(u)
+    inside = (lon2d >= piece_lon[0]) & (lon2d <= piece_lon[1])
+    u = u + np.where(inside, -3.0 * np.tanh((lat2d - piece) / 1.5), 0.0)
+    v = v + np.where(inside, -5.0 * np.tanh((lat2d - piece) / 1.5), 0.0)
+    return u, v
+
+
+def test_a_short_piece_under_the_belt_does_not_replace_it():
+    """The fork goes to the axis carrying more trough. Equatorward-first,
+    the piece won every meridian the belt shared with it -- which was all of
+    its own -- and the frame span then carried IT across the basin."""
+    lon2d, lat2d = _mesh()
+    u, v = _belt_with_a_piece_under_it(lat2d, lon2d)
+    axes = _detected(u, v, lon2d, lat2d)
+    assert any(_span(xs) > 0.9 * (EXTENT[1] - EXTENT[0])
+               and abs(float(np.mean(ys)) - 13.0) < 0.6 for xs, ys in axes)
+    assert not any(float(np.mean(ys)) < 10.5 for _, ys in axes)
+    (xs, ys), = _analyzed(u, v, lon2d, lat2d)
+    assert abs(float(np.interp(-60.0, xs, ys)) - 13.0) < 1.0
+
+
+def _storms(lat2d, lon2d, centers, vmax=45.0, rmax=2.5):
+    """Cyclonic vortices (NH), tangential wind peaking at `rmax` deg and gone
+    by a few radii -- the shape, not the physics, of a hurricane at 850. At
+    these defaults the core reads about 5e-4 s-1, a weak named storm's worth
+    on the GFS (Odalys at 50 kt read 5.1e-4)."""
+    u = np.zeros_like(lat2d)
+    v = np.zeros_like(lat2d)
+    for x0, y0 in centers:
+        dx, dy = lon2d - x0, lat2d - y0
+        r = np.hypot(dx, dy) + 1e-9
+        vt = vmax * (r / rmax) * np.exp(0.5 * (1.0 - (r / rmax) ** 2))
+        u -= vt * dy / r
+        v += vt * dx / r
+    return u, v
+
+
+def test_a_pair_of_storms_is_not_the_belt():
+    """Two storms side by side string a quasi-zonal u = 0 line between them
+    with more shear than any belt -- the 27 Sep 12Z East Pacific, where the
+    strongest axis ran through Odalys and Polo at 20.7N. A storm's core is
+    no candidate (ITCZ_TC_DISC_DEG), so the fork goes to the belt TAFB
+    analyzed south of both."""
+    lon2d, lat2d = _mesh()
+    u = -4.0 * np.tanh((lat2d - 10.0) / 4.0)
+    su, sv = _storms(lat2d, lon2d, [(-64.5, 21.0), (-55.5, 21.0)])
+    u, v = u + su, sv
+    for xs, ys in _detected(u, v, lon2d, lat2d):
+        assert abs(float(np.mean(ys)) - 10.0) < 1.0, \
+            f"an axis at {float(np.mean(ys)):.1f}N is the storms, not the belt"
+    # ...and it is the disc doing that: without it the storms win the fork
+    was = wm.ITCZ_TC_DISC_DEG
+    wm.ITCZ_TC_DISC_DEG = 0.0
+    try:
+        got = _detected(u, v, lon2d, lat2d)
+    finally:
+        wm.ITCZ_TC_DISC_DEG = was
+    assert any(float(np.mean(ys)) > 17.0 for _, ys in got)
+
+
+# --------------------------------------------------------------------
 # Spanning the frame
 # --------------------------------------------------------------------
 def _split_belt(lat2d, lon2d, gap=(-70.0, -45.0)):

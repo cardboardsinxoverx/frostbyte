@@ -255,7 +255,12 @@ def _base_map(extent, us_overlay=True):
     if us_overlay:
         try:
             import sat
-            sat.draw_us_overlays(ax, tuple(extent), roads=True)
+            try:
+                import weather_maps as _wm      # the charts' city names, not the
+                _style = _wm.CITY_STYLE         # imagery's quiet off-white
+            except Exception:                   # noqa: BLE001
+                _style = None
+            sat.draw_us_overlays(ax, tuple(extent), roads=True, city_style=_style)
         except Exception as e:                       # noqa: BLE001
             log.info("US reference overlay unavailable: %s", e)
     return fig, ax, geom

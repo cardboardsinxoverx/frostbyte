@@ -322,7 +322,12 @@ def test_the_bundle_reports_how_far_along_the_loop_is(sm, anchored, mos,
                             # no box was asked for, so there is nothing to
                             # sharpen -- None, never a nought that would
                             # read as "nothing sharpened yet"
-                            "sharp": None}
+                            "sharp": None,
+                            # the loop, bucket for bucket, and its step:
+                            # what the panel streams and the page keeps
+                            "clock": 10,
+                            "buckets": ["202609061130", "202609061140",
+                                        "202609061150"]}
 
 
 def test_the_cli_narrates_the_frame_count(sm, anchored, mos, tmp_path,
@@ -454,3 +459,20 @@ def test_the_world_sheets_fill_before_any_fine_half_is_bought(
     sharp = sorted(f["bucket"] for f in frames if f.get("focus"))
     soft = sorted(f["bucket"] for f in frames if not f.get("focus"))
     assert len(soft) == 4
+
+
+def test_the_radar_loop_rides_the_skys_buckets(anchored, radarfeed,
+                                               tmp_path):
+    """The page pairs echoes to cloud BY BUCKET. The sky now steps on the
+    clock of the birds in view -- thirty minutes once Meteosat-9's share is
+    on screen -- and steps past a bucket it held, so a radar loop counting
+    its own ten minutes back from the anchor left most of a thirty-minute
+    sky without echoes. Handed the sky's list, the radar builds exactly
+    those buckets; handed none, it counts as it always has."""
+    cache = str(tmp_path)
+    sky = ["202609061030", "202609061100", "202609061130"]
+    out = GO.radar(frames=4, frame_cache=cache, buckets=sky)
+    assert [f["bucket"] for f in out["frames"]] == sky
+    own = GO.radar(frames=4, frame_cache=str(tmp_path / "own"))
+    assert [f["bucket"] for f in own["frames"]] == \
+        ["202609061130", "202609061140", "202609061150"]

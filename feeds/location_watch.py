@@ -48,7 +48,7 @@ import uuid
 import logging
 import argparse
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -441,6 +441,67 @@ def check_alerts(notify=False, now=None):
             line = AL.summarize([a])[0]
             _notify(f"FrostByte: {a['event']} — {', '.join(names)}",
                     line, urgency=_alert_urgency(a))
+    return fired
+
+
+STORM_REFIRE_S = 20 * 60          # the same cell at the same place, again
+
+
+def storm_alerts(icao, valid_iso, threats, notify=True, now=None):
+    """FrostByte's own radar threats to the saved places
+    (nexrad_storms.threats, kept on each storm volume as "threats"): a
+    rotating cell whose timing zone covers a watched point. One
+    notification per (radar, place, cell), again when the kind escalates
+    (mesocyclone -> rotation -> TVS -> debris) or STORM_REFIRE_S later
+    while it still holds. Returns the threats fired. Quiet with alerts
+    off, and without watches at all."""
+    if not threats:
+        return []
+    data = _load()
+    if not (data.get("watches") or []):
+        return []
+    if not alert_prefs(data)["enabled"]:
+        return []
+    from nexrad_storms import THREAT_RANK, THREAT_WORDS
+    now = now or datetime.now(timezone.utc)
+    doc = _load_seen()
+    seen = doc["seen"]
+    fired = []
+    for t in threats:
+        kind = t.get("kind")
+        if kind not in THREAT_RANK:
+            continue
+        key = f"storm:{icao}:{t.get('place')}:{t.get('cell')}"
+        rec = seen.get(key) or {}
+        last = _parse_iso(rec.get("at")) if rec.get("at") else None
+        due = (last is None
+               or THREAT_RANK[kind] > int(rec.get("rank") or 0)
+               or (now - last).total_seconds() >= STORM_REFIRE_S)
+        if not due:
+            continue
+        seen[key] = {"event": f"storm {kind}", "rank": THREAT_RANK[kind],
+                     "at": now.isoformat(), "expires":
+                     (now + timedelta(seconds=STORM_REFIRE_S)).isoformat()}
+        fired.append(t)
+    if not fired:
+        return []
+    _save_seen(doc)
+    if notify:
+        for t in fired:
+            eta = t.get("eta_min") or 0.0
+            when = ""
+            at = _parse_iso(t.get("at")) if t.get("at") else None
+            if at is not None:
+                when = f" ({at.strftime('%H:%MZ')})"
+            head = ("now" if eta <= 0.5
+                    else f"in {int(round(eta))} min{when}")
+            body = (f"{icao} cell {t.get('cell')}: "
+                    f"{THREAT_WORDS[t['kind']]}, reaching {t.get('place')} "
+                    f"{head}, {t.get('miss_km', 0):.0f} km off its track")
+            _notify(f"FrostByte radar: {THREAT_WORDS[t['kind']]} — "
+                    f"{t.get('place')}", body,
+                    urgency="critical" if t["kind"] in ("tds", "tvs")
+                    else "normal")
     return fired
 
 

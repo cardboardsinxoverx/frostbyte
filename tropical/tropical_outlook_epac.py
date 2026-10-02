@@ -271,6 +271,7 @@ def fetch_composite_ir(extent, timeout=420):
     # wts = bird1's stamp = the WEST-of-seam bird = GOES-West for this sector
     # (it is GOES-East for the Atlantic sectors -- the pair order flips).
     prog = (
+        _fb_sources.C_PRELUDE +
         "import sys, json, logging; logging.disable(logging.CRITICAL);"
         "import numpy as np, sat;"
         "ext = json.loads(sys.argv[1]); out = sys.argv[2];"

@@ -1121,3 +1121,64 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-02 — the model sat in memory all day: the idle sleep relied on a
+# llama-server flag the shipped binary does not have
+# ---------------------------------------------------------------------------
+def test_an_idle_server_is_stopped_by_the_watchdog(tmp_path, monkeypatch):
+    import os, time, tempfile
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(fb_llm, "_server_sleeps_itself", lambda: False)
+    monkeypatch.setattr(fb_llm, "_server_pid", lambda: 4242)
+    stopped = []
+    monkeypatch.setattr(fb_llm, "stop_server", lambda force=False: stopped.append(force))
+    # used 20 min ago, nobody busy: stopped
+    fb_llm._mark_used()
+    old = time.time() - 20 * 60
+    os.utime(fb_llm._used_path(), (old, old))
+    assert fb_llm.reap_idle(idle_s=300) is True and stopped == [True]
+    # a request in flight in a live process holds it off
+    stopped.clear()
+    open(fb_llm._busy_path(os.getpid()), "w").close()
+    assert fb_llm.reap_idle(idle_s=300) is False and not stopped
+    os.remove(fb_llm._busy_path(os.getpid()))
+    # a marker a dead process left behind is ignored (and cleared)
+    open(fb_llm._busy_path(999999999), "w").close()
+    assert fb_llm.reap_idle(idle_s=300) is True
+    assert not os.path.exists(fb_llm._busy_path(999999999))
+    # used just now: left alone; no server: nothing to do; 0 disables
+    stopped.clear()
+    fb_llm._mark_used()
+    assert fb_llm.reap_idle(idle_s=300) is False
+    monkeypatch.setattr(fb_llm, "_server_pid", lambda: None)
+    assert fb_llm.reap_idle(idle_s=300) is False
+    assert fb_llm.reap_idle(idle_s=0) is False and not stopped
+
+
+def test_a_request_marks_the_server_used_and_busy_only_while_it_runs(tmp_path, monkeypatch):
+    import os, tempfile, io, json
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    seen = {}
+
+    class _R(io.BytesIO):
+        def __enter__(self):
+            seen["busy_during"] = os.path.exists(fb_llm._busy_path())
+            return self
+
+        def __exit__(self, *a):
+            return False
+    monkeypatch.setattr(fb_llm.urllib.request, "urlopen",
+                        lambda req, timeout=None: _R(json.dumps({"ok": 1}).encode()))
+    assert fb_llm._post_json("/x", {}, 5) == {"ok": 1}
+    assert seen["busy_during"] is True
+    assert not os.path.exists(fb_llm._busy_path()), "busy outlived the request"
+    assert os.path.exists(fb_llm._used_path())
+
+
+def test_the_launcher_ticks_the_watchdog():
+    import os
+    with open(os.path.join(_fb_root, "frostbyte_gui.py"), encoding="utf-8") as fh:
+        src = fh.read()
+    assert "fb_llm.reap_idle()" in src and "_llm_idle_timer.start(60_000)" in src

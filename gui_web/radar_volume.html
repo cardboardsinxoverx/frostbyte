@@ -688,15 +688,21 @@ function render() {
 
 /* ------------------------------------------------------------ CPU path */
 /* The shader's three looks, marched in JS over the same cube, transfer
-   function and camera, at a budget of rays scaled up to the canvas. Voxels
-   are read nearest (no trilinear), and 8x8x8 blocks with nothing over the
-   threshold are stepped over whole, which is most of any volume. */
-var BS = 8;
+   function and camera. While the view moves, a budget of rays is scaled up
+   to the canvas -- blurred, but it turns. Once it holds still the picture is
+   marched again at the canvas's own resolution, a band of rows per animation
+   frame (FINE_MS of work each), and laid over the blurred one as it goes: it
+   sharpens a moment after the mouse stops. Voxels are read nearest (no
+   trilinear), and 8x8x8 blocks with nothing over the threshold are stepped
+   over whole, which is most of any volume. */
+var BS = 8, FINE_RAYS = 2600000, FINE_MS = 24, FINE_BAND = 64;
 function initSoft() {
   CANVAS = document.getElementById("gl");
   var ctx = CANVAS.getContext("2d");
   if (!ctx) return false;
-  SOFT = {ctx: ctx, off: document.createElement("canvas"), occ: null,
+  SOFT = {ctx: ctx, off: document.createElement("canvas"),
+          base: document.createElement("canvas"),
+          band: document.createElement("canvas"), fine: null, occ: null,
           nb: [Math.ceil(M.n / BS), Math.ceil(M.n / BS), Math.ceil(M.nz / BS)],
           segs: {states: lines16(P.map && P.map.states),
                  coast: lines16(P.map && P.map.coast),
@@ -737,6 +743,12 @@ function renderSoft() {
       h = Math.max(1, Math.round(cv.clientHeight * dpr));
   if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
   camera();
+  /* the map goes on its own canvas, so the sharpening pass can lay a band of
+     it back down before the sharp band of volume goes over it */
+  var base = SOFT.base;
+  if (base.width !== w || base.height !== h) { base.width = w; base.height = h; }
+  var mctx = ctx;
+  ctx = base.getContext("2d");
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#0b0f14";
   ctx.fillRect(0, 0, w, h);
@@ -767,6 +779,9 @@ function renderSoft() {
     }
     ctx.stroke();
   }
+  ctx = mctx;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(base, 0, 0);
   /* the volume: a ray budget, then scaled up over the map */
   var budget = interacting ? 22000 : 90000;
   var k = Math.min(1, Math.sqrt(budget / Math.max(1, CW * CH)));
@@ -778,8 +793,42 @@ function renderSoft() {
   octx.putImageData(img, 0, 0);
   ctx.imageSmoothingEnabled = true;
   ctx.drawImage(off, 0, 0, w, h);
+  /* held still: queue the sharp pass, one ray per canvas pixel -- or per
+     s x s pixels on a canvas too big for FINE_RAYS, s whole so the bands
+     meet on pixel rows */
+  var s = Math.max(1, Math.ceil(Math.sqrt(w * h / FINE_RAYS)));
+  var fw = Math.ceil(w / s), fh = Math.ceil(h / s);
+  SOFT.fine = interacting || (fw <= iw && fh <= ih) ? null :
+    {w: fw, h: fh, s: s, y: 0};
 }
-function softMarch(px, iw, ih) {
+function refineSoft() {
+  /* the next band of the sharp pass, for about FINE_MS */
+  var F = SOFT.fine, ctx = SOFT.ctx, band = SOFT.band;
+  var t0 = performance.now(), y0 = F.y;
+  if (band.width !== F.w || band.height !== FINE_BAND) {
+    band.width = F.w; band.height = FINE_BAND;
+  }
+  var bctx = band.getContext("2d"), img = bctx.createImageData(F.w, FINE_BAND);
+  while (F.y < F.h && F.y - y0 < FINE_BAND &&
+         (F.y === y0 || performance.now() - t0 < FINE_MS)) {
+    softMarch(img.data.subarray((F.y - y0) * F.w * 4), F.w, F.h, F.y, F.y + 1,
+              true);
+    F.y++;
+  }
+  var rows = F.y - y0, s = F.s;
+  bctx.putImageData(img, 0, 0, 0, 0, F.w, rows);
+  var dy = y0 * s, dh = Math.min(rows * s, CANVAS.height - dy);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(SOFT.base, 0, dy, CANVAS.width, dh, 0, dy, CANVAS.width, dh);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(band, 0, 0, F.w, dh / s, 0, dy, F.w * s, dh);
+  if (F.y >= F.h) SOFT.fine = null;
+}
+function softMarch(px, iw, ih, ya, yb, smooth) {
+  /* rows ya..yb of an iw x ih picture into px, which starts at row ya;
+     `smooth` reads every sample as the GPU does (code3), not nearest */
+  ya = ya || 0;
+  if (yb == null) yb = ih;
   var r = R(), n = M.n, nz = M.nz, dxy = M.dxy, dzw = M.dz * S.ex;
   var cb = clipBox(), mn = cb[0], mx = cb[1], o = EYE;
   var step = stepKm(), mode = S.mode, occ = SOFT.occ, nb = SOFT.nb;
@@ -816,10 +865,10 @@ function softMarch(px, iw, ih) {
     return Math.round(c0 * (1 - g) + c1 * g);
   }
   function ext(X, Y, Z) { return ALPHA[code3(X, Y, Z)]; }
-  for (var y = 0; y < ih; y++) {
+  for (var y = ya; y < yb; y++) {
     var v = (y + 0.5) / ih;
     for (var x = 0; x < iw; x++) {
-      var u = (x + 0.5) / iw, q = (y * iw + x) * 4;
+      var u = (x + 0.5) / iw, q = ((y - ya) * iw + x) * 4;
       var d0 = (c00[0] * (1 - u) + c10[0] * u) * (1 - v) + (c01[0] * (1 - u) + c11[0] * u) * v;
       var d1 = (c00[1] * (1 - u) + c10[1] * u) * (1 - v) + (c01[1] * (1 - u) + c11[1] * u) * v;
       var d2 = (c00[2] * (1 - u) + c10[2] * u) * (1 - v) + (c01[2] * (1 - u) + c11[2] * u) * v;
@@ -850,7 +899,7 @@ function softMarch(px, iw, ih) {
           t += Math.max(Math.min(ex, ey, ez), 0) + 1e-3;
           continue;
         }
-        var cc = at(ii, jj, kk);
+        var cc = smooth ? code3(X, Y, Z) : at(ii, jj, kk);
         if (mode === 0) {
           var a = op[cc];
           if (a > 0) {
@@ -909,6 +958,9 @@ function frame() {
   if (dirty) {
     try { render(); }
     catch (e) { fail("Drawing failed: " + e.message); return; }
+  } else if (SOFT && SOFT.fine) {
+    try { refineSoft(); }
+    catch (e) { SOFT.fine = null; }            /* keep the blurred picture */
   }
   requestAnimationFrame(frame);
 }
@@ -1294,7 +1346,8 @@ function boot() {
     if (SOFT) {
       var note = document.createElement("span");
       note.style.color = "var(--dim)";
-      note.textContent = "Drawn without the GPU: coarser, and slower to turn.";
+      note.textContent = "Drawn without the GPU: coarse while it turns, " +
+        "sharp a moment after it stops.";
       var info = document.getElementById("info");
       info.appendChild(document.createElement("br"));
       info.appendChild(note);
@@ -1320,6 +1373,8 @@ window.FB_VOL3D = {
   },
   meta: function () { return M; },
   renderer: function () { return SOFT ? "cpu" : (gl ? "webgl2" : ""); },
+  /* false while the CPU path's sharp pass is still marching */
+  sharp: function () { return !dirty && !(SOFT && SOFT.fine); },
   pick: function (x, y) { camera(); return pick(x, y); }
 };
 window.FB_BENCH = function (n) {

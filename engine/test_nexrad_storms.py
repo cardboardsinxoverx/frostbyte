@@ -280,6 +280,8 @@ def test_the_lane_writes_a_volume_per_scan_and_replays_them(monkeypatch,
     monkeypatch.setattr(rn, "recent_nexrad_files", fake_list)
     monkeypatch.setattr(rn, "download_nids", fake_download)
     monkeypatch.setattr(rn, "_prune_cache", lambda *a, **k: None)
+    # The Level II pass has its own test below; here it would go online.
+    monkeypatch.setattr(ns, "rotation_pass", lambda *a, **k: None)
 
     assert ns.panel("KTLX", 6) == 1
     tag, text = said[0]
@@ -310,6 +312,165 @@ def test_the_lane_says_when_there_is_nothing(monkeypatch):
     said.clear()
     assert ns.panel("KTLX", 6) == 0
     assert "not answering" in said[0][1] and said[-1] == ("STORMS_DONE", "0")
+
+
+# --------------------------------------------------------------------------
+# The forecast timing zone (Evan, 2026-09-29)
+# --------------------------------------------------------------------------
+NE_CELL = {"id": "Q6", "x": 10.0, "y": 20.0, "dir_from": 225.0, "spd_kt": 30.0}
+
+
+def test_the_timing_zone_is_the_cells_motion_widening_to_the_hour():
+    z = ns.timing_zone(NE_CELL, valid="2026-09-30T01:22:00+00:00")
+    kmmin = 30.0 * ns.KT_TO_KMMIN
+    reach = kmmin * ns.HORIZON_MIN
+    (x0, y0), (x1, y1) = z["axis"]
+    assert (x0, y0) == (10.0, 20.0)
+    assert x1 == pytest.approx(10 + reach * math.sin(math.radians(45)), abs=1e-2)
+    assert y1 == pytest.approx(20 + reach * math.cos(math.radians(45)), abs=1e-2)
+    assert [t["min"] for t in z["ticks"]] == [15, 30, 45, 60]
+    assert [datetime.fromisoformat(t["at"]).strftime("%H:%MZ")
+            for t in z["ticks"]] == ["01:37Z", "01:52Z", "02:07Z", "02:22Z"]
+    for t in z["ticks"]:
+        half = ns.ZONE_START_KM + kmmin * t["min"] * math.tan(
+            math.radians(ns.ZONE_SPREAD_DEG))
+        (ax, ay), (bx, by) = t["a"], t["b"]
+        assert math.hypot(bx - ax, by - ay) == pytest.approx(2 * half,
+                                                             abs=1e-2)
+        # The time goes off the right-hand end: southeast of a cell
+        # heading northeast.
+        lx, ly = t["label"]
+        cx, cy = (ax + bx) / 2, (ay + by) / 2
+        assert (lx - cx) > 0 and (ly - cy) < 0
+    out = z["outline"]
+    assert out[0] == pytest.approx(out[-1], abs=1e-2)       # closed
+    # The rounded back reaches ZONE_START_KM behind the cell.
+    behind = min(out, key=lambda q: (q[0] - 10) + (q[1] - 20))
+    assert math.hypot(behind[0] - 10, behind[1] - 20) == pytest.approx(
+        ns.ZONE_START_KM, abs=0.05)
+    assert ns.timing_zone({"id": "N1", "x": 0, "y": 0, "new": True}) is None
+
+
+def test_the_zone_names_the_towns_inside_it():
+    kmmin = 30.0 * ns.KT_TO_KMMIN
+    lat0, lon0 = 35.23, -101.71
+    ux = uy = math.sqrt(0.5)                 # heading NE
+    rx, ry = uy, -ux
+
+    def place(t_min, off_km):
+        x = 10 + ux * kmmin * t_min + rx * off_km
+        y = 20 + uy * kmmin * t_min + ry * off_km
+        la, lo = ns.xy_to_latlon(lat0, lon0, x, y)
+        return float(la), float(lo)
+    spots = {"Onpath": (30, 0.0, 9000), "Edge": (45, 10.0, 5000),
+             "Outside": (20, 20.0, 50000), "Behind": (-20, 0.0, 80000),
+             "Tiny": (30, 1.0, 300)}
+    names = list(spots)
+    lats, lons = zip(*(place(t, off) for t, off, _p in spots.values()))
+    pops = [p for _t, _o, p in spots.values()]
+    got = ns.zone_towns(NE_CELL, lat0, lon0, (names, lats, lons, pops),
+                        valid="2026-09-30T01:22:00+00:00")
+    assert [e["name"] for e in got] == ["Onpath", "Edge"]
+    assert got[0]["eta_min"] == pytest.approx(30, abs=0.5)
+    assert datetime.fromisoformat(got[0]["at"]).strftime("%H:%MZ") == "01:52Z"
+    x, y = ns.latlon_to_xy(lat0, lon0, lats[0], lons[0])
+    assert (got[0]["x"], got[0]["y"]) == pytest.approx((float(x), float(y)),
+                                                       abs=0.01)
+    one = ns.zone_towns(NE_CELL, lat0, lon0, (names, lats, lons, pops),
+                        limit=1)
+    assert [e["name"] for e in one] == ["Onpath"]          # the bigger
+
+
+def test_frostbytes_detections_go_on_their_storms():
+    body = {"lat": 35.23, "lon": -101.71,
+            "cells": [{"id": "Q6", "x": 0.0, "y": -20.0},
+                      {"id": "U9", "x": -45.0, "y": -46.0}]}
+    dets = [{"kind": "rot", "x": 1.0, "y": -19.0, "dv_kt": 66},
+            {"kind": "tvs", "x": 0.5, "y": -19.5, "dv_kt": 71, "etvs": False,
+             "low_dv_kt": 70, "tilts": 5, "base_kft": 0.6, "top_kft": 2.8},
+            {"kind": "rot", "x": -44.0, "y": -45.0, "dv_kt": 48}]
+    ns.attach_rotation(body, dets)
+    assert [d["storm_id"] for d in body["rot"]] == ["Q6", "Q6", "U9"]
+    q6, u9 = body["cells"]
+    assert q6["rot"]["kind"] == "tvs" and q6["rot"]["dv_kt"] == 71
+    assert u9["rot"]["kind"] == "rot"
+    assert ns.rotating(q6) and ns.rotating(u9)
+    assert ns.fb_tvs(q6) and not ns.fb_tvs(u9)
+    assert ns._tvs_cell(q6) == ("TVS FB", 2.0)
+    assert ns._tvs_cell(u9) == ("rot FB", 1.0)
+    assert ns._tvs_cell({"tvs": True, "rot": u9["rot"]}) == ("TVS", 3.0)
+    assert "lat" in body["rot"][0]
+    # Again, with nothing: the cells' marks go.
+    ns.attach_rotation(body, [])
+    assert body["rot"] == [] and "rot" not in q6
+
+
+def test_the_lane_adds_frostbytes_tvss_in_a_second_pass(monkeypatch,
+                                                        tmp_path):
+    """The Level III pass speaks each volume; the Level II pass then finds
+    the candidates once per volume (kept in its json), drops the fixed
+    ones over the run, and speaks a volume again when its TVSs changed."""
+    import nexrad_l2
+    import nexrad_tvs
+    from datetime import timedelta
+    said = []
+    monkeypatch.setattr(ns, "_say", lambda tag, *p: said.append(
+        (tag, " ".join(map(str, p)))))
+    monkeypatch.setattr(ns, "storms_dir", lambda icao: str(tmp_path))
+    t0 = datetime(2026, 9, 30, 1, 4, tzinfo=timezone.utc)
+    paths = []
+    for k in range(4):
+        v = t0 + timedelta(minutes=6 * k)
+        body = {"v": ns.VERSION, "icao": "KAMA", "valid": v.isoformat(),
+                "lat": 35.23, "lon": -101.71, "mesos": [], "tvs": [],
+                "cells": [{"id": "Q6", "x": -8.0 + k, "y": -30.0 + 3 * k,
+                           "dbz": 62, "spd_kt": 25.0}]}
+        p = ns.volume_path("KAMA", v)
+        ns._write_volume(p, body)
+        paths.insert(0, p)                      # newest first
+
+    class Ref:
+        def __init__(self, v):
+            self.valid, self.key = v, v.strftime("%H%M")
+    refs = [Ref(t0 + timedelta(minutes=6 * k, seconds=20)) for k in range(4)]
+    monkeypatch.setattr(nexrad_l2, "recent_volumes", lambda icao, n: refs)
+    monkeypatch.setattr(nexrad_l2, "Volume", lambda ref: ref)
+    asked = []
+
+    def fake_detect(vol, cells, session=None, swath=None):
+        asked.append(vol.key)
+        if swath is not None:
+            swath["shear"] = [[0.0, -18.0, 44]]
+        k = refs.index(vol)
+        moving = {"kind": "tvs", "x": -8.0 + k, "y": -29.0 + 3 * k,
+                  "dv_kt": 80}
+        farm = {"kind": "rot", "x": 0.0, "y": -18.0, "dv_kt": 90}
+        return [moving, farm]
+    monkeypatch.setattr(nexrad_tvs, "detect", fake_detect)
+
+    ns.rotation_pass("KAMA", paths)
+    # The newest first, then the two ten-odd minutes behind it.
+    assert asked[:3] == ["0122", "0110", "0104"]
+    for p in paths:
+        body = ns.read_volume(p)
+        assert [d["kind"] for d in body["rot"]] == ["tvs"], p
+        assert body["cells"][0]["rot"]["dv_kt"] == 80
+        assert len(body["rot_cand"]) == 2
+        assert body["shear"] == [[0.0, -18.0, 44]] and body["hail"] == []
+    spoken = [t for tag, t in said if tag == "STORMS_VOLUME"]
+    assert {t.split(" ", 1)[1] for t in spoken} == set(paths)
+    # The farm is remembered, once per volume it dropped in.
+    mem = ns.read_fixed("KAMA")
+    assert len(mem) == 1 and mem[0]["n"] == 4 and (mem[0]["x"], mem[0]["y"]) \
+        == (0.0, -18.0)
+    # A second run finds nothing new to fetch and says nothing new.
+    asked.clear()
+    said.clear()
+    ns.rotation_pass("KAMA", paths)
+    assert asked == [] and not [s for s in said if s[0] == "STORMS_VOLUME"]
+    # A TDWR has no Level II.
+    ns.rotation_pass("TATL", paths)
+    assert asked == []
 
 
 # --------------------------------------------------------------------------
@@ -427,3 +588,210 @@ def test_cod_has_no_tdwr_link():
     import nexrad_tools
     assert nexrad_tools.cod_link("TATL", "N0B") is None
     assert nexrad_tools.cod_link("KFFC", "N0B")
+
+
+def test_the_zone_and_the_arrivals_start_at_the_circulation():
+    """Evan, 2026-09-30: the MDA's ring sat 6 km off U9's centroid while
+    the cone started at the centroid. The zone and the arrivals start at
+    the cell's circulation -- FrostByte's detection first, then the
+    radar's TVS, then its mesocyclone -- and without one, at NST's
+    centroid as before."""
+    cell = dict(NE_CELL)
+    body = {"rot": [{"storm_id": "Q6", "x": 12.0, "y": 21.0, "kind": "rot"}],
+            "tvs": [{"storm_id": "Q6", "x": 13.0, "y": 22.0}],
+            "mesos": [{"id": "77", "storm_id": "Q6", "x": 14.0, "y": 23.0}]}
+    assert ns.circulation(cell, body) == (12.0, 21.0, "fb")
+    assert ns.circulation(cell, dict(body, rot=[])) == (13.0, 22.0, "ntv")
+    assert ns.circulation(cell, {"mesos": body["mesos"]}) == (14.0, 23.0, "mda")
+    # The MDA's own id ties a mesocyclone to its cell when its storm_id
+    # is blank.
+    loose = {"mesos": [dict(body["mesos"][0], storm_id="")]}
+    assert ns.circulation(dict(cell, meso_id="77"), loose) == (14.0, 23.0,
+                                                               "mda")
+    assert ns.circulation(cell, {"rot": [{"storm_id": "ZZ", "x": 0.0,
+                                          "y": 0.0}]}) is None
+    assert ns.circulation_text(cell, "mda") == "its mesocyclone (MDA)"
+    assert ns.circulation_text(dict(cell, rot={"kind": "rot"}), "fb") \
+        == "FrostByte's rotation"
+    assert ns.circulation_text(dict(cell, rot={"kind": "tvs"}), "fb") \
+        == "FrostByte's TVS"
+    z0 = ns.timing_zone(cell)
+    z1 = ns.timing_zone(cell, origin=(14.0, 23.0))
+    assert z0["axis"][0] == (10.0, 20.0) and z1["axis"][0] == (14.0, 23.0)
+    for (a, b), (c, d) in zip(z0["outline"], z1["outline"]):
+        assert (c, d) == pytest.approx((a + 4.0, b + 3.0), abs=1e-2)
+    # A town on the circulation's path, 10 km right of the centroid's:
+    # missed from the centroid, reached from the circulation.
+    kmmin = 30.0 * ns.KT_TO_KMMIN
+    ux = uy = math.sqrt(0.5)
+    rx, ry = uy, -ux
+    ox, oy = 10.0 + rx * 10.0, 20.0 + ry * 10.0
+    la, lo = ns.xy_to_latlon(35.23, -101.71, ox + ux * kmmin * 30,
+                             oy + uy * kmmin * 30)
+    lat0, lon0 = 35.23, -101.71
+    assert ns.arrivals(cell, lat0, lon0, ["T"], [float(la)], [float(lo)]) == []
+    got = ns.arrivals(cell, lat0, lon0, ["T"], [float(la)], [float(lo)],
+                      origin=(ox, oy))
+    assert [e["name"] for e in got] == ["T"]
+    assert got[0]["eta_min"] == pytest.approx(30, abs=0.5)
+    assert got[0]["miss_km"] < 0.1
+    towns = (["T"], [float(la)], [float(lo)], [9000])
+    assert ns.zone_towns(cell, lat0, lon0, towns) == []
+    assert [e["name"] for e in ns.zone_towns(cell, lat0, lon0, towns,
+                                             origin=(ox, oy))] == ["T"]
+
+
+def test_a_debris_signature_leads_the_table_and_the_cell_carries_it():
+    body = {"cells": [{"id": "A1", "x": 10.0, "y": 10.0, "dbz": 55},
+                      {"id": "B2", "x": -30.0, "y": 5.0, "dbz": 60,
+                       "tvs": True}],
+            "lat": 35.0, "lon": -101.0}
+    dets = [{"kind": "tvs", "x": -29.0, "y": 6.0, "dv_kt": 90,
+             "tds": False, "tds_cc": None},
+            {"kind": "rot", "x": 11.0, "y": 9.0, "dv_kt": 48,
+             "tds": True, "tds_cc": 0.61}]
+    ns.attach_rotation(body, dets)
+    a1 = body["cells"][0]
+    assert a1["rot"]["tds"] and a1["rot"]["tds_cc"] == 0.61
+    assert body["rot"][0]["storm_id"] == "A1"          # debris first
+    assert ns.fb_tds(a1) and ns.fb_tvs(a1)
+    assert ns._tvs_cell(a1) == ("TDS FB", 4.0)
+    assert ns._tvs_cell(body["cells"][1]) == ("TVS", 3.0)
+    assert ns.circulation_text(a1, "fb") == "FrostByte's TDS"
+    assert [r[0] for r in ns.table_rows(body)] == ["A1", "B2"]
+
+
+def test_the_picked_cells_trend_runs_through_the_volumes_it_was_in():
+    def vol(minute, cells):
+        return {"valid": f"2026-09-30T02:{minute:02d}:00+00:00",
+                "cells": cells}
+    now = vol(30, [{"id": "U9", "dbz": 58, "dbz_hgt_kft": 10.4, "top_kft": 22,
+                    "rot": {"dv_kt": 54, "tds": True}}])
+    history = [vol(24, [{"id": "U9", "dbz": 62, "dbz_hgt_kft": 12.0,
+                         "top_kft": 25}]),
+               vol(18, [{"id": "Q6", "dbz": 50}]),           # U9 not tracked
+               vol(12, [{"id": "U9", "dbz": 64, "dbz_hgt_kft": 18.5,
+                         "top_kft": 40, "posh": 70,
+                         "rot": {"dv_kt": 58}}])]
+    rows = ns.cell_trend("U9", now, history)
+    assert [r["min"] for r in rows] == [-18.0, -6.0, 0.0]
+    assert [r["dbz"] for r in rows] == [64, 62, 58]
+    assert [r["dv"] for r in rows] == [58, None, 54]
+    assert [r["posh"] for r in rows] == [70, None, None]
+    assert rows[-1]["tds"] and not rows[0]["tds"]
+    assert ns.cell_trend("ZZ", now, history) == []
+    assert ns.cell_trend("U9", None, history) == []
+
+
+def test_a_mesocyclone_must_hold_two_volumes_to_earn_a_zone():
+    """Evan, 2026-10-01: a rank-5 NMD ring on a KTLX cell for ONE volume
+    drew a timing zone -- "there's no tornado or spin there". A
+    mesocyclone or FrostByte's rotation is corroborated only when the same
+    storm rotated on an earlier volume within PERSIST_MIN: by NST id, or
+    within PERSIST_KM of where this cell was then. A TVS or debris counts
+    at once; a quiet cell never does."""
+    now = {"valid": "2026-10-01T06:42:42+00:00",
+           "cells": [{"id": "K3", "x": 9.5, "y": 155.25, "past": [[6.5,
+                      151.75]], "meso_rank": 5, "meso_id": "568"}]}
+    k3 = now["cells"][0]
+    assert ns.rotating(k3)
+    assert not ns.corroborated(k3, now)                 # no history at all
+    quiet = {"valid": "2026-10-01T06:35:48+00:00",
+             "cells": [{"id": "K3", "x": 6.5, "y": 151.75}]}
+    assert not ns.corroborated(k3, now, [quiet])        # was quiet before
+    held = {"valid": "2026-10-01T06:35:48+00:00",
+            "cells": [{"id": "K3", "x": 6.5, "y": 151.75, "meso_rank": 4}]}
+    assert ns.corroborated(k3, now, [held])
+    # The gate looks through every volume in reach (newest first): a
+    # quiet newer one does not hide an older one that held.
+    assert ns.corroborated(k3, now, [quiet, held])
+    # Re-labelled by NST: the same spot under another id still counts...
+    relabel = {"valid": "2026-10-01T06:35:48+00:00",
+               "cells": [{"id": "Q1", "x": 7.0, "y": 150.0, "meso_rank": 4}]}
+    assert ns.corroborated(k3, now, [relabel])
+    # ...a rotating cell 30 km away does not.
+    other = {"valid": "2026-10-01T06:35:48+00:00",
+             "cells": [{"id": "Q1", "x": 36.0, "y": 150.0, "meso_rank": 4}]}
+    assert not ns.corroborated(k3, now, [other])
+    # Too long ago is no corroboration either.
+    stale = dict(held, valid="2026-10-01T06:20:00+00:00")
+    assert not ns.corroborated(k3, now, [stale])
+    # A TVS or debris is a zone the moment it shows.
+    assert ns.corroborated(dict(k3, tvs=True), now)
+    assert ns.corroborated(dict(k3, rot={"kind": "tvs", "dv_kt": 80}), now)
+    assert ns.corroborated(dict(k3, meso_rank=None,
+                                rot={"kind": "rot", "dv_kt": 50, "tds": True}),
+                           now)
+    # FrostByte's rotation alone is held to the same bar.
+    r = dict(k3, meso_rank=None, rot={"kind": "rot", "dv_kt": 50})
+    assert not ns.corroborated(r, now) and ns.corroborated(r, now, [held])
+    assert not ns.corroborated({"id": "Z0", "x": 0.0, "y": 0.0}, now, [held])
+
+
+def test_threats_are_the_saved_places_inside_a_rotating_cells_zone():
+    """A rotating cell whose timing zone (from its circulation) covers a
+    saved place is a threat to it, with the ETA; a quiet cell is none; a
+    place off the zone is none; debris outranks a TVS at equal ETA; and
+    rotation short of a TVS needs the volume before to back it."""
+    lat0, lon0 = 35.23, -101.71
+    kmmin = 30.0 * ns.KT_TO_KMMIN
+    ux = uy = math.sqrt(0.5)
+    body = {"lat": lat0, "lon": lon0, "valid": "2026-09-30T01:22:00+00:00",
+            "cells": [dict(NE_CELL, rot={"kind": "rot", "dv_kt": 48}),
+                      {"id": "Z9", "x": -40.0, "y": -40.0, "dir_from": 225.0,
+                       "spd_kt": 30.0},
+                      {"id": "T1", "x": 12.0, "y": 22.0, "dir_from": 225.0,
+                       "spd_kt": 30.0, "rot": {"kind": "tvs", "dv_kt": 80,
+                                               "tds": True}}],
+            "rot": [{"storm_id": "Q6", "x": 12.0, "y": 22.0, "kind": "rot"}]}
+    before = {"valid": "2026-09-30T01:16:00+00:00",
+              "cells": [dict(NE_CELL, x=6.0, y=16.0,
+                             rot={"kind": "rot", "dv_kt": 44})]}
+
+    def place(x, y):
+        la, lo = ns.xy_to_latlon(lat0, lon0, x, y)
+        return float(la), float(lo)
+    ahead = place(12.0 + ux * kmmin * 30, 22.0 + uy * kmmin * 30)
+    aside = place(12.0 + ux * kmmin * 30 + 30.0, 22.0 + uy * kmmin * 30)
+    got = ns.threats(body, [("Home", *ahead), ("Cabin", *aside)],
+                     history=[before])
+    assert [(t["place"], t["cell"], t["kind"]) for t in got] == [
+        ("Home", "T1", "tds"), ("Home", "Q6", "rot")]
+    assert got[0]["eta_min"] == pytest.approx(30, abs=1.5)
+    assert datetime.fromisoformat(got[0]["at"]).strftime("%H:%MZ") == "01:52Z"
+    # Without the volume before, Q6's one-volume rotation is no threat
+    # yet; T1's debris is.
+    assert [t["cell"] for t in ns.threats(body, [("Home", *ahead)])] == ["T1"]
+    assert ns.threats(body, []) == []
+    assert ns.threats({"cells": body["cells"]}, [("Home", *ahead)]) == []
+    ns.attach_threats(body, [("Home", *ahead)], history=[before])
+    assert [t["cell"] for t in body["threats"]] == ["T1", "Q6"]
+    assert ns.threat_kind({"meso_rank": 3}) == "meso"
+    assert ns.threat_kind({"tvs": True}) == "tvs"
+    assert ns.threat_kind({"dbz": 60}) is None
+
+
+def test_the_hail_swath_comes_off_the_cached_column_products(tmp_path):
+    """MESH from the column npz beside a volume, ¾ in and up, one point a
+    km bin, biggest first; nothing without the cache."""
+    import numpy as np
+    import nexrad_l2
+    import nexrad_l2_analysis as A
+    path = str(tmp_path / "KAMA20260930_020000")
+    open(path, "wb").close()
+    vol = nexrad_l2.Volume(path=path)
+    assert ns.hail_points(vol) == []
+    naz, ngate = 360, 40
+    mesh = np.full((naz, ngate), np.nan, np.float32)
+    mesh[90, 20] = 1.5           # due east, 10 km out
+    mesh[90, 21] = 2.2           # same km bin: the bigger stays
+    mesh[180, 30] = 0.8          # due south, 15 km
+    mesh[0, 10] = 0.3            # too small
+    A._save_columns(path + ".col3_4000_7000.npz", {"MESH": mesh},
+                    np.arange(ngate + 1) * A.COLUMN_KM, None, 5)
+    pts = ns.hail_points(vol)
+    assert [round(p[2], 1) for p in pts] == [2.2, 0.8]
+    x, y, _s = pts[0]
+    assert x == pytest.approx(10.75, abs=0.3) and abs(y) < 0.2
+    x, y, _s = pts[1]
+    assert abs(x) < 0.3 and y == pytest.approx(-15.25, abs=0.3)

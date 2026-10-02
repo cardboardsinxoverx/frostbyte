@@ -1086,20 +1086,40 @@ def test_context_lines_paint_and_the_dateline_copy_paints():
 # the state / province borders
 # ---------------------------------------------------------------------------
 def test_the_state_bake_is_the_inland_boundary_only():
-    """Natural Earth's LINES layer, not its polygons. The polygons retrace
-    the shore around every seaboard state, and this layer is drawn in a
-    hand that is deliberately not the coastline's -- rebuilt off the
-    polygons, every coast in the country would grow a dashed copy of
-    itself. South Florida is the check that fails first: all coastline,
-    no state line."""
+    """The edges two admin-1 polygons SHARE, and nothing else. A polygon's
+    own outline retraces the shore around every seaboard state, and this
+    layer is drawn in a hand that is deliberately not the coastline's --
+    baked off whole outlines, every coast in the country would grow a
+    dashed copy of itself. South Florida is the check that fails first:
+    all coastline, no state line."""
     lines = geo.state_lines()
     assert 3000 < len(lines) < 5000, f"{len(lines)} runs"
     verts = sum(len(a) for a, _b in lines)
-    assert 200000 < verts < 320000, f"{verts} vertices"
+    assert 300000 < verts < 450000, f"{verts} vertices"
     assert geo.state_lines_for_view((-82.5, -80.0, 25.5, 28.5)) == ((), 0)
     got, n = geo.state_lines_for_view((-85.0, -81.0, 30.0, 31.5))
     assert got and n > 20, "the Florida-Georgia line went missing"
     assert lines is geo.state_lines(), "read once, kept"
+
+
+def _border_runs_through(lines, lon, lat, dlon=0.15, dlat=0.3):
+    return sum(1 for a, b in lines
+               if any(abs(x - lon) < dlon and abs(y - lat) < dlat
+                      for x, y in zip(a, b)))
+
+
+def test_the_lines_natural_earth_misfiles_are_in_the_bake():
+    """Evan, 2026-10-02: "see how georgia's doesn't show up right". The
+    lines layer files the Alabama-Georgia line (and twenty-three other US
+    state lines) as a "statistical boundary" and leaves river borders out
+    altogether, so the bake reads the edges two admin-1 polygons share
+    instead -- a definition with no classes to get wrong."""
+    lines = geo.state_lines()
+    assert _border_runs_through(lines, -85.6, 34.5), "Alabama-Georgia"
+    assert _border_runs_through(lines, -84.9, 34.99, dlat=0.03), \
+        "Tennessee-Georgia between Chattanooga and Blairsville"
+    assert _border_runs_through(lines, -92.75, 45.3, dlon=0.1, dlat=0.2), \
+        "Minnesota-Wisconsin down the St. Croix"
 
 
 def test_a_missing_state_bake_is_an_empty_tuple(monkeypatch):

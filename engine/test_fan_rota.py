@@ -65,6 +65,7 @@ class Card(QWidget):
                "_fcst_script_cmd",
                "_fcst_region_args", "_fcst_blend_base", "_fcst_anim_spec",
                "_read_fps", "_read_fhr", "_maybe_boxology", "_maybe_roads",
+               "_maybe_temp_stamps",
                "on_run_fcst", "_fan_generate", "run_fan_loop", "_pin_cycle",
                "_fan_index_path", "_fan_index", "_fan_on_run",
                "_fan_current", "_fan_skips", "_fan_register", "_fan_keep_s",
@@ -488,6 +489,37 @@ def test_the_blends_off_thredds_list_is_the_engines():
     engine = {c for c in fm.COMMANDS if fm._hrrr_off_thredds(c)}
     assert engine <= W._HRRR_OFF_THREDDS, engine - W._HRRR_OFF_THREDDS
     assert all(fm._hrrr_off_thredds(c) for c in W._HRRR_OFF_THREDDS)
+
+
+def test_the_conus_blend_steps_hourly_but_not_where_its_gfs_cannot(card):
+    """Evan, 2026-09-28: "i thought the RRFS would give it one step instead
+    of three steps until 60 hours out". The page asked the Blend for every
+    hour and the engine drew every third, so two squares in three stayed
+    dark. The engine reads the GFS's hours between UCAR's steps off NOMADS
+    now (forecast_maps.GFS_HOURLY), except on the products whose GFS road is
+    UCAR's alone -- and those fans step every third hour, so they do not ask
+    for hours the engine can only decline."""
+    import forecast_maps as fm
+    assert G.BLEND_3H == fm._GFS_HOURLY_NO
+    card.fcst_region.setCurrentText("CONUS")
+    card.fcst_model.setCurrentText("FrostByte Blend")
+    card.fcst_map_type.setCurrentText("Surface Forecast (MSLP)")
+    card.fcst_step.setCurrentText("1")
+    card.fcst_anim.setChecked(True)
+    card.fcst_rng.set_handles(0, 6)
+    spec = card._fcst_anim_spec()[0]
+    assert "--blend" in spec["command"]
+    assert spec["hours"] == list(range(0, 7))
+    card.fcst_map_type.addItem("24-h Snowfall (10:1)")
+    card.fcst_map_type.setCurrentText("24-h Snowfall (10:1)")
+    card.fcst_rng.set_handles(0, 36)
+    spec = card._fcst_anim_spec()[0]
+    assert "--blend" in spec["command"]
+    assert spec["hours"] == list(range(24, 37, 3))
+    # ...and the HRRR, which posts that product hourly, still steps hourly
+    card.fcst_model.setCurrentText("HRRR")
+    card.fcst_rng.set_handles(24, 30)
+    assert card._fcst_anim_spec()[0]["hours"] == list(range(24, 31))
 
 
 # ---------------------------------------------------------------------------
@@ -946,6 +978,31 @@ def test_the_still_of_a_fan_is_the_fans_own_command_for_one_hour():
     assert W._still_of_fan({}, 48) is None
 
 
+def test_the_save_lane_reads_a_regional_surface_charts_saved_line(
+        card, tmp_path, monkeypatch):
+    """Every regional surface analysis logs "... surface analysis saved:
+    <path>" in lower case, behind the logger's own prefix. The lane read only
+    "Saved:", so a Save of the US Overview surface chart rendered the chart
+    into the tree and then told the page nothing had been saved (Evan,
+    2026-09-27)."""
+    for n in ("_save_full", "_save_read", "_save_done"):
+        monkeypatch.setattr(Card, n, W.__dict__[n], raising=False)
+    monkeypatch.setattr(G, "_start_lane", lambda *a, **k: None)
+    card._saved_look_pref = "minimal"
+    got = []
+    cmd = ["py", "/x/us_weather_maps.py", "mslp", "--sector", "us"]
+    assert card._save_full(cmd, lambda p, why: got.append((p, why))) is True
+    out = tmp_path / "us_us_mslp_temp_20260927_1150.png"
+    out.write_bytes(b"\x89PNG")
+    card._save_out = [
+        "2026-09-27 07:50:19,113 INFO ✅ United States Overview surface "
+        f"analysis saved: {out}",
+        "• Pressure centers from the field: 8 H, 11 L (each inside a closed "
+        "isobar)"]
+    card._save_done(card._save_proc, 0, lambda p, why: got.append((p, why)))
+    assert got == [(str(out), "")] and card._save_proc is None
+
+
 def test_the_save_lane_renders_the_product_into_the_output_tree(card, tmp_path,
                                                                 monkeypatch):
     """No FB_PANE and no scratch: this is the one run on the page that is FOR
@@ -1242,6 +1299,78 @@ def test_the_window_floors_are_the_engines_own(card):
     import forecast_maps as F
     assert G.WINDOW_FLOOR == {k: need for k, (need, _menu)
                               in F._WINDOW_FLOOR.items()}
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-27 — "why did it fail to make": an ECMWF AIFS Total Precip fan
+# stopped at F066 for good, behind the F000 no run total has
+# ---------------------------------------------------------------------------
+def test_the_run_totals_are_the_engines_own(card):
+    import forecast_maps as F
+    assert G.NO_F000 == F._NO_F000
+    assert G.NO_F000 <= set(F.COMMANDS)
+
+
+def test_a_run_total_starts_one_step_in(card):
+    """A run total at F000 is nothing accumulated: the engine declines it.
+    The fan asked for it anyway, lost it, asked again alone -- and a lone
+    hour comes padded with a built neighbour into a one-frame piece, which
+    the engine called a failed animation. The fan cooled down and asked for
+    F000 again, for ever. It now starts one step in, whatever the step."""
+    if card.fcst_map_type.findText("Total Precip Accumulation") < 0:
+        card.fcst_map_type.addItem("Total Precip Accumulation")
+    card.fcst_map_type.setCurrentText("Total Precip Accumulation")
+    card.fcst_step.setCurrentText("6")
+    card.fcst_rng.set_handles(0, 24)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"] == [6, 12, 18, 24]
+    assert spec["command"][spec["command"].index("--fhr") + 1] == "6-24/6"
+    card.fcst_step.setCurrentText("3")
+    assert card._fcst_anim_spec()[0]["hours"][:2] == [3, 6]
+    # ...and the rota's own piece, asked from F000 by an index filed before
+    # this, is moved in the same way.
+    piece, _why = card._fcst_anim_spec(a=0, b=6)
+    assert piece["hours"][0] == 3
+
+
+def test_a_lone_hour_lost_twice_is_filed_though_its_piece_failed(card,
+                                                                 tmp_path):
+    """The second half of the same stall, for any product and engine. A lost
+    hour is asked for once more; alone, it is padded with a built neighbour
+    (--animate needs a range). Lost again, the piece has ONE frame and the
+    engines call that a failed animation -- and the failure path filed
+    nothing, so the second loss that sends an hour to the skips was never
+    counted and the next piece was the same one. What a failed piece DID
+    place (announced as ANIM_FRAME) is filed now, and the fan moves on."""
+    card.fcst_step.setCurrentText("6")
+    card.fcst_rng.set_handles(0, 24)               # vorticity: F000 is a chart
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert spec["hours"] == [0, 6, 12, 18, 24]
+    d = _frames(tmp_path, "anim_fcst_gfs_vort500_lone", 4)
+    landed = {h: str(d / f"frame_{i:03d}.png")
+              for i, h in enumerate([6, 12, 18, 24])}
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"], landed)
+    card._fan_tried = [0, 6, 12, 18, 24]           # F000 tried and lost
+    card._fan_done(spec, 0, proc)
+    assert card._fan_lookup(spec["key"])["skip"] == set()
+    piece = card._fan_next_piece(spec)
+    assert piece["hours"] == [0, 6], "the lone hour, padded"
+    assert piece["key"] == spec["key"]
+    # Lost again: one frame, exit 1, no manifest.
+    d2 = _frames(tmp_path, "anim_fcst_gfs_vort500_lone2", 1)
+    proc = _lane_ending(card, piece,
+                        ["Animation produced fewer than 2 frames; "
+                         "nothing to play."],
+                        {6: str(d2 / "frame_000.png")})
+    card._fan_tried = [0, 6]
+    card._fan_done(piece, 1, proc)
+    assert card._fan_fail.get(spec["key"]), "still a failure, still cooled"
+    assert card._fan_lookup(spec["key"])["skip"] == {0}, \
+        "the second loss was not counted"
+    assert card._fan_next_piece(spec) is None, \
+        "the fan went back for the hour it had lost twice"
 
 
 # ---------------------------------------------------------------------------
@@ -1568,3 +1697,94 @@ def test_an_sref_window_starts_at_its_width(card):
     assert spec["hours"][0] == 24 and spec["hours"][-1] == 48
     _ens_card(card, "SREF Mean 2 m Temperature", "SREF")
     assert card._fcst_anim_spec()[0]["hours"][0] == 0
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-01 — "its stuck loading": a piece whose cycle had not posted its
+# far hours. The engine takes the newest cycle part-posted in a rota lane and
+# says which hours were not there yet (ANIM_PENDING); those are a third
+# state -- neither declined nor lost -- and are simply asked for again.
+# ---------------------------------------------------------------------------
+def test_an_hour_the_cycle_has_not_posted_is_neither_declined_nor_lost(card,
+                                                                       tmp_path):
+    card.fcst_step.setCurrentText("3")
+    card.fcst_rng.set_handles(0, 12)               # asked: 0 3 6 9 12
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    d = _frames(tmp_path, "anim_fcst_gfs_vort500_p", 3)
+    landed = {0: str(d / "frame_000.png"), 3: str(d / "frame_001.png"),
+              6: str(d / "frame_002.png")}
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"], landed)
+    card._fan_tried = [0, 3, 6]                    # the cycle reached F006
+    card._fan_pending = [9, 12]                    # ...and had not posted these
+    card._fan_done(spec, 0, proc)
+    warm = card._fan_lookup(spec["key"])
+    assert sorted(warm["hours"]) == [0, 3, 6]
+    assert warm["skip"] == set(), "an hour not posted yet was filed as declined"
+    assert not (card._fan_index()[spec["key"]].get("fails") or {}), \
+        "an hour not posted yet was counted as lost"
+    nxt = card._fan_next_piece(spec)
+    assert nxt is not None and nxt["hours"][0] == 9, \
+        "the hours the cycle had not posted were not asked for again"
+
+
+def test_the_lane_hears_the_hours_the_cycle_had_not_posted(card):
+    class _P:
+        def __init__(self, text):
+            self._t = text.encode()
+
+        def readAllStandardOutput(self):
+            return self._t
+    spec, _why = card._fcst_anim_spec()
+    card._fan_spec, card._fan_out, card._fan_hours = spec, [], []
+    card._fan_live, card._fan_run, card._fan_tried = {}, "", None
+    card._fan_pending = None
+    card._fan_read(_P("ANIM_RUN 2026100112\nANIM_HOURS 13,14,15\nANIM_PENDING 16,17\n"))
+    assert card._fan_tried == [13, 14, 15]
+    assert card._fan_pending == [16, 17]
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-02 — a Southeast fan's card read "CONUS F000–F060"
+# ---------------------------------------------------------------------------
+def test_a_sector_pick_names_the_sector_in_the_fan_label(card):
+    """The label is where the fan IS: the sector picked under CONUS, else
+    the region. The argv already carried --sector se; only the words lied."""
+    card.fcst_sector.setCurrentText("Southeast")
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert "--sector" in spec["command"]
+    assert " — Southeast F" in spec["label"], spec["label"]
+    card.fcst_sector.setCurrentText("CONUS")
+    spec, _why = card._fcst_anim_spec()
+    assert " — CONUS F" in spec["label"], spec["label"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-02 — Generate names the window after its own, as the rota does
+# ---------------------------------------------------------------------------
+def test_generate_hands_the_engine_the_window_after_its_own(card, monkeypatch):
+    """A hand Generate carried no FB_FAN_NEXT, so the engine's parent idled
+    while its pool rendered. It names the same span again past its end,
+    cut at the card's horizon, and nothing when there is no room."""
+    spawned = []
+    monkeypatch.setattr(card, "_spawn_job",
+                        lambda cmd, **kw: spawned.append(kw.get("extra_env")))
+    monkeypatch.setattr(card, "_fan_lookup", lambda key: None)
+    card.fcst_rng.set_range(0, 84)
+    card.fcst_rng.set_handles(0, 24)
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    step = spec["step"]
+    card._fan_generate(spec)
+    assert spawned[-1] == {"FB_FAN_NEXT": f"{24 + step}-{48 + step}/{step}"}
+    # one hour of room left: still a range (the engine clamps it)...
+    card.fcst_rng.set_handles(48, 78)
+    spec, _why = card._fcst_anim_spec()
+    card._fan_generate(spec)
+    assert spawned[-1] == {"FB_FAN_NEXT": f"{78 + step}-{78 + 2 * step}/{step}"}
+    # ...and none when the window already reaches it
+    card.fcst_rng.set_handles(60, 84)
+    spec, _why = card._fcst_anim_spec()
+    card._fan_generate(spec)
+    assert spawned[-1] is None

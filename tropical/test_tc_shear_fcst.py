@@ -106,3 +106,17 @@ def test_adeck_keeps_first_row_per_tau_and_skips_other_techs():
     pts = t["OFCL"][datetime(2026, 9, 24, 6, tzinfo=timezone.utc)]
     assert pts == [(0, 29.8, -40.2, 35.0), (12, 29.9, -41.5, 40.0)]
     assert math.isclose(pts[0][2], -40.2)
+
+
+# An invest nobody has run a track for yet (93W on 2026-09-28) is a finished
+# run with nothing to make; a NAMED storm with no track is still a failure.
+@pytest.mark.parametrize("sid, code", [("WP932026", 10), ("WP252026", 1)])
+def test_no_forecast_track_is_nothing_for_an_invest_only(
+        sid, code, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(F, "fetch_ships", lambda ids: None)
+    monkeypatch.setattr(F, "pick_track", lambda *a, **k: None)
+    got = F._main([sid, "--out", str(tmp_path / "f.png")])
+    out = capsys.readouterr().out
+    assert got == code
+    assert (f"NOTHING_TO_MAKE {F.NOTHING_SAID}" in out) == (code == 10)
+    assert ("SCRIPT FAILED" in out) == (code == 1)

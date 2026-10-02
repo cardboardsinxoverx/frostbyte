@@ -199,3 +199,57 @@ def test_every_moved_module_can_find_the_root():
     assert not missing, \
         "%d modules cannot find the root when run directly: %s" % (
             len(missing), missing[:10])
+
+
+def test_c_prelude_finds_our_modules_from_any_cwd(tmp_path):
+    """A `python -c` child is not an entry point: no portable-paths block, and
+    only the cwd on its path. `import sat` failed there even with cwd=ROOT
+    (sat lives in engine/), which knocked every tropical composite IR back to
+    GeoColor. C_PRELUDE has to work without leaning on the cwd at all."""
+    import subprocess
+    import sys
+    r = subprocess.run(
+        [sys.executable, "-c", fb_sources.C_PRELUDE + "import sat; print(sat.__file__)"],
+        cwd=str(tmp_path), capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-400:]
+    assert os.path.dirname(r.stdout.strip()) == os.path.join(ROOT, "engine")
+
+
+def _c_snippet_names(tree):
+    """Names passed straight after a '-c' in any list literal in `tree`."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.List):
+            elts = node.elts
+            for a, b in zip(elts, elts[1:]):
+                if (isinstance(a, ast.Constant) and a.value == "-c"
+                        and isinstance(b, ast.Name)):
+                    names.add(b.id)
+    return names
+
+
+def test_every_c_snippet_starts_with_the_prelude():
+    """Every `[python, '-c', <name>]` in the app's own source builds <name>
+    on fb_sources.C_PRELUDE. Tests are exempt: their snippets set up their
+    own paths and some deliberately run without ours."""
+    bare = []
+    for folder in fb_sources.FOLDERS:
+        for f in sorted(os.listdir(os.path.join(ROOT, folder))):
+            if not f.endswith(".py") or f.startswith("test_"):
+                continue
+            rel = "%s/%s" % (folder, f)
+            src = open(os.path.join(ROOT, rel), encoding="utf-8",
+                       errors="replace").read()
+            if "'-c'" not in src and '"-c"' not in src:
+                continue
+            tree = ast.parse(src)
+            names = _c_snippet_names(tree)
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id in names
+                                for t in node.targets)
+                        and "C_PRELUDE" not in ast.unparse(node.value)):
+                    bare.append("%s:%d" % (rel, node.lineno))
+    assert not bare, (
+        "`python -c` snippets without fb_sources.C_PRELUDE cannot import our "
+        "modules: %s" % bare)

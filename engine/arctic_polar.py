@@ -660,8 +660,10 @@ def _draw_stations(ax, lat_min):
             names.append(ax.annotate(s['name'], xy=(s['lon'], s['lat']),
                         xycoords=ccrs.PlateCarree()._as_mpl_transform(ax),
                         xytext=(dx, dy), textcoords='offset points',
-                        fontsize=8.5, color='white', ha='center', va='bottom', zorder=10,
-                        path_effects=[pe.Stroke(linewidth=2.4, foreground='black'), pe.Normal()],
+                        fontsize=wm.CITY_LABEL_FS, color=wm.CITY_LABEL_COLOR,
+                        fontweight=wm.CITY_LABEL_WEIGHT, ha='center', va='bottom', zorder=10,
+                        path_effects=[pe.Stroke(linewidth=wm.CITY_LABEL_STROKE,
+                                                foreground='black'), pe.Normal()],
                         annotation_clip=True))
     ax._fb_names = names   # yield to the jet tags (fb_polar_declutter)
 
@@ -1012,9 +1014,19 @@ def render_jet300(lat_min, lon0, valid_dt):
                                             kappa_sigma=3.0 * _sig)
         vortex_cell = wm.jet_vortex_cell(tc_zone, cyc, wind_kts)
         gw = wm.gradient_wind_speed_factor(hgt, lon, lat, cyc, wind_kts)
+        # The classes read the dynamic tropopause wherever the GFS has it
+        # (wm.STJ_THETA_DT_MIN_K), at the disc's own hour; the thermal
+        # proxy decides wherever it does not.
+        theta_dt, dt_month = None, None
         if t500_c is not None:
+            _vdt = _fetch_dt(valid_dt)
+            dt_month = (_vdt or wm.frame_valid_time()).month
+            theta_dt = wm.prepare_theta_dt(
+                wm.fetch_dynamic_tropopause_theta(lon, lat, valid_dt=_vdt),
+                lon, lat)
             cls = wm.classify_jet_airmass(t500_c, cyc, lat, hgt, 30000,
-                                          wind_kts=wind_kts)
+                                          wind_kts=wind_kts, theta_dt=theta_dt,
+                                          month=dt_month)
         if cls is not None:
             u_kt_sm = gaussian_filter(u * 1.94384, sigma=1.0)
             v_kt_sm = gaussian_filter(v * 1.94384, sigma=1.0)
@@ -1066,7 +1078,8 @@ def render_jet300(lat_min, lon0, valid_dt):
             cores = wm.select_jet_cores(lon, lat, wind_kts, u_kt_sm, v_kt_sm, cls,
                                         core_eff, vortex_cell, tc_centres, t500_c,
                                         30000, extent=ext, gw_factor=gw,
-                                        mask_thr_eff=mask_eff)
+                                        mask_thr_eff=mask_eff,
+                                        theta_dt=theta_dt, month=dt_month)
             for c in cores:
                 if c.get('superposed'):
                     _dl = (lon - c['lon']) * np.cos(np.deg2rad(lat))
@@ -1199,9 +1212,11 @@ def render_pwat(lat_min, lon0, valid_dt):
     cl = _pcontour(ax, proj, lon, lat, pw_in, levels=np.arange(0.1, 1.201, 0.1),
                    colors='white', linewidths=1.1, alpha=0.9, zorder=2.2)
     cl.set(path_effects=[pe.Stroke(linewidth=2.2, foreground='black'), pe.Normal()])
-    for lb in ax.clabel(cl, inline=True, fontsize=8, fmt='%.2f"'):
+    for lb in ax.clabel(cl, inline=True, fontsize=wm.CONTOUR_LABEL_FS, fmt='%.2f"'):
         lb.set_color('white')
-        lb.set_path_effects([pe.Stroke(linewidth=2.0, foreground='black'), pe.Normal()])
+        lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+        lb.set_path_effects([pe.Stroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                       foreground='black'), pe.Normal()])
     _finish(fig, ax, cf, 'Total Precipitable Water (in)',
             _fx('GFS Analysis — Arctic: Precipitable Water'),
             valid_dt, 'pwat', lat_min,
@@ -1377,7 +1392,8 @@ def render_wind850(lat_min, lon0, valid_dt):
     for lb in ax.clabel(llj, fmt='LLJ %d kt', inline=True, inline_spacing=2,
                         fontsize=wm.CONTOUR_LABEL_FS):
         lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT); lb.set_color('white')
-        lb.set_path_effects([pe.withStroke(linewidth=1.6, foreground='black'), pe.Normal()])
+        lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
+                                           foreground='black'), pe.Normal()])
     _barbs(ax, d['lon'], d['lat'], u * 1.94384, v * 1.94384, zorder=4)
     fig.text(0.045, 0.884, "Interior >1400 m masked — the 850 hPa surface is below the ice there",
              ha='left', va='bottom', fontsize=8.5, color='#ffd27f',

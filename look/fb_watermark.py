@@ -187,6 +187,147 @@ def _dynamic_bg_array(h, w, grain=0.014, seed=7,
     return img
 
 
+# The texture is a 720 x 1000 image stretched over the whole canvas, and
+# matplotlib upsamples an RGB image through float64 RGBA buffers the size of
+# the SAVED figure: one out of the resampler, then a *255 copy on the way to
+# bytes. At 20 x 24 in and dpi=150 that was ~800 MB of peak RSS inside
+# savefig, on every product that watermarks (draw_map_watermark paints this
+# texture too; the emblem itself only resamples its own footprint). _BgImage
+# does the same bilinear upsample separably in float32 row strips straight
+# into the uint8 RGBA that Agg blends, on matplotlib's own output geometry,
+# so the saved pixels match to a truncation flip (one level, on a few percent
+# of pixels at most) for ~100 MB. test_watermark_background holds it to that.
+_BG_IMAGE = None
+
+
+def _bilinear_taps(p, n):
+    """Both source taps and the far tap's weight for sample positions `p` in
+    source-pixel units (pixel k spans [k, k+1]), clamped at the edges the way
+    Agg's bilinear filter repeats the border pixel."""
+    import numpy as np
+    p = p - 0.5
+    i0 = np.floor(p)
+    f = (p - i0).astype(np.float32)
+    i0 = i0.astype(np.intp)
+    return np.clip(i0, 0, n - 1), np.clip(i0 + 1, 0, n - 1), f
+
+
+def _upsample_rgb8(src, u, v, strip=256):
+    """(len(v), len(u), 4) opaque uint8 RGBA of the (h, w, 3) [0, 1] image
+    `src` sampled bilinearly at columns `u` and rows `v`: what matplotlib's
+    resample + to_rgba(bytes=True) produce, without a device-size float."""
+    import numpy as np
+    h, w = src.shape[:2]
+    xa, xb, fx = _bilinear_taps(u, w)
+    ya, yb, fy = _bilinear_taps(v, h)
+    src = np.asarray(src, np.float32)
+    rows = src[:, xa]
+    rows *= (1 - fx)[None, :, None]
+    far = src[:, xb]
+    far *= fx[None, :, None]
+    rows += far
+    del far
+    out = np.empty((len(v), len(u), 4), np.uint8)
+    out[..., 3] = 255
+    for r0 in range(0, len(v), strip):
+        r1 = min(r0 + strip, len(v))
+        g = fy[r0:r1, None, None]
+        val = rows[ya[r0:r1]]
+        val *= 1 - g
+        far = rows[yb[r0:r1]]
+        far *= g
+        val += far
+        val *= 255
+        out[r0:r1, :, :3] = val              # truncates, as to_rgba does
+    return out
+
+
+def _bg_image_class():
+    """The AxesImage the texture is drawn with (see above). Built on first
+    use so importing this module never imports matplotlib."""
+    global _BG_IMAGE
+    if _BG_IMAGE is not None:
+        return _BG_IMAGE
+    import math
+    import numpy as np
+    import matplotlib
+    from matplotlib.image import AxesImage
+    from matplotlib.transforms import (Affine2D, Bbox, IdentityTransform,
+                                       TransformedBbox)
+    # 3.11 rounds each edge of the output box to a pixel; 3.10 (the shipped
+    # env) ceils its size and stretches the sampling onto it.
+    edges_rounded = tuple(matplotlib.__version_info__[:2]) >= (3, 11)
+
+    class _BgImage(AxesImage):
+        def make_image(self, renderer, magnification=1.0, unsampled=False):
+            got = None
+            if not unsampled:
+                try:
+                    got = self._device_rgba(magnification)
+                except Exception:
+                    got = None
+            if got is None:
+                return super().make_image(renderer, magnification, unsampled)
+            return got
+
+        def _device_rgba(self, mag):
+            """AxesImage._make_image's geometry and result for the one case
+            the texture needs; None hands anything else back to it."""
+            A = self._A
+            if (A is None or A.ndim != 3 or A.shape[-1] != 3
+                    or A.dtype.kind != 'f' or np.ma.is_masked(A)
+                    or self.get_alpha() is not None
+                    or self.get_interpolation() != 'bilinear'
+                    or not self.get_clip_on()):
+                return None
+            x1, x2, y1, y2 = self.get_extent()
+            in_bbox = Bbox(np.array([[x1, y1], [x2, y2]]))
+            out_bbox = TransformedBbox(in_bbox, self.get_transform())
+            clip = Bbox.intersection(out_bbox,
+                                     self.get_clip_box() or self.axes.bbox)
+            if clip is None:
+                return None
+            h, w = A.shape[:2]
+            t0 = (Affine2D().translate(0, -h).scale(1, -1)
+                  if self.origin == 'upper' else IdentityTransform())
+            t0 = t0 + (Affine2D()
+                       .scale(in_bbox.width / w, in_bbox.height / h)
+                       .translate(in_bbox.x0, in_bbox.y0)
+                       + self.get_transform())
+            if edges_rounded:
+                e = clip.extents * mag
+                x0 = np.floor(e[0] + 0.5)
+                y0 = np.ceil(e[1] - 0.5 - 1e-8)
+                out_w = int(np.floor(e[2] + 0.5 + 1e-8) - x0)
+                out_h = int(np.ceil(e[3] - 0.5) - y0)
+                t = t0 + Affine2D().scale(mag).translate(-x0, -y0)
+                left, bottom = x0 / mag, y0 / mag
+            else:
+                wb, hb = clip.width * mag, clip.height * mag
+                if wb == 0 or hb == 0:
+                    return None
+                t = t0 + Affine2D().translate(-clip.x0, -clip.y0).scale(mag)
+                if wb % 1.0 or hb % 1.0:
+                    out_w, out_h = math.ceil(wb), math.ceil(hb)
+                    t = t + Affine2D().scale(1.0 + (out_w - wb) / wb,
+                                             1.0 + (out_h - hb) / hb)
+                else:
+                    out_w, out_h = int(wb), int(hb)
+                left, bottom = clip.x0, clip.y0
+            if out_w <= 0 or out_h <= 0 or not t.is_affine:
+                return None
+            m = t.get_matrix()
+            # Rotated, sheared or shrunk: matplotlib's own filter.
+            if m[0, 1] or m[1, 0] or abs(m[0, 0]) < 1 or abs(m[1, 1]) < 1:
+                return None
+            u = (np.arange(out_w) + 0.5 - m[0, 2]) / m[0, 0]
+            v = (np.arange(out_h) + 0.5 - m[1, 2]) / m[1, 1]
+            return _upsample_rgb8(np.ma.getdata(A), u, v), left, bottom, t
+
+    _BG_IMAGE = _BgImage
+    return _BG_IMAGE
+
+
 def draw_dynamic_background(fig, panels='auto', panel_alpha=0.5, grain=0.014,
                             microtext='FROSTBYTE  ·  METOC',
                             micro_alpha=0.05, px=(720, 1000), seed=7):
@@ -226,9 +367,15 @@ def draw_dynamic_background(fig, panels='auto', panel_alpha=0.5, grain=0.014,
         bgax = fig.add_axes([0, 0, 1, 1], zorder=-100)
         bgax.set_navigate(False)
         bgax.set_facecolor('none')
-        bgax.imshow(_dynamic_bg_array(px[0], px[1], grain=grain, seed=seed),
-                    extent=[0, 1, 0, 1], aspect='auto', interpolation='bilinear',
-                    zorder=-100)
+        # What bgax.imshow(..., extent=[0, 1, 0, 1], aspect='auto',
+        # interpolation='bilinear') did, on the cheap image class.
+        bgax.set_aspect('auto')
+        img = _bg_image_class()(bgax, interpolation='bilinear', resample=None,
+                                extent=[0, 1, 0, 1], zorder=-100)
+        img.set_data(_dynamic_bg_array(px[0], px[1], grain=grain, seed=seed))
+        img.set_clip_path(bgax.patch)
+        img.set_extent(img.get_extent())
+        bgax.add_image(img)
         bgax.set_xlim(0, 1)
         bgax.set_ylim(0, 1)
         bgax.axis('off')

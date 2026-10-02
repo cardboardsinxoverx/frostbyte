@@ -13,6 +13,7 @@ import fb_sources as _fb_sources
 _fb_sources.install()
 # --- end FrostByte paths ---
 import os
+import sys
 
 import pytest
 
@@ -336,3 +337,66 @@ def test_the_slim_header_moves_the_hour_into_the_blue_row(monkeypatch):
     # an analysis frame has no hour to move and is left exactly as it was
     assert meso_wpac._hour_to_blue_row("HAFS-A \u2014 DUJUAN (analysis)", "init 06z") \
         == ("HAFS-A \u2014 DUJUAN (analysis)", "init 06z")
+
+
+# ---------------------------------------------------------------------------
+# no run posted is not a failure (2026-09-28: HAFS-B never ran on invest EP91,
+# and the rota filed "made nothing" as a warning every half hour)
+# ---------------------------------------------------------------------------
+def test_no_run_posted_is_said_plainly_and_not_warned(host, caplog):
+    spec, _ = host._spec()
+    host._job = dict(spec, run_token="latest", hours=[0], got=set(), run_said="")
+    with caplog.at_level("INFO", logger="fb_tropmodels"):
+        host._done(fb_tropmodels.NO_RUN_EXIT)
+    assert host._fails[spec["key"]][1] > 0, "it still waits before asking again"
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+    s = host.payload()
+    assert s["rota"] == "cooldown" and "NOMADS has no" in s["rota_hint"]
+    # A real failure afterwards is a failure again, and says so.
+    host._job = dict(spec, run_token="latest", hours=[0], got=set(), run_said="")
+    with caplog.at_level("INFO", logger="fb_tropmodels"):
+        host._done(1)
+    assert [r for r in caplog.records if r.levelname == "WARNING"]
+    assert "NOMADS has no" not in host.payload()["rota_hint"]
+
+
+@pytest.fixture
+def wpac(monkeypatch):
+    """meso_wpac with NOMADS stubbed: no budget waits, no retry sleeps, no
+    b-deck fetch -- only the HEADs the test answers."""
+    import meso_wpac
+    monkeypatch.setattr(meso_wpac, "_throttle", lambda: None)
+    monkeypatch.setattr(meso_wpac.time, "sleep", lambda s: None)
+    monkeypatch.setattr(meso_wpac, "_first_guess", lambda sid: (None, None, None))
+    monkeypatch.setattr(meso_wpac, "_blocked", [False])
+    return meso_wpac
+
+
+class _Head:
+    def __init__(self, code):
+        self.status_code, self.headers = code, {}
+
+
+def _fan(wpac, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["meso_wpac.py", "fan", "EP912026", "hfsb",
+                                      "mslp_wind10", "latest", "0,3,6"])
+    with pytest.raises(SystemExit) as ex:
+        wpac.main()
+    return ex.value.code, capsys.readouterr().out
+
+
+def test_the_script_tells_no_run_from_no_answer(wpac, monkeypatch, capsys):
+    assert fb_tropmodels.NO_RUN_EXIT == wpac.EXIT_NOTHING
+    # NOMADS answers, and has nothing: a finished run with nothing to make.
+    monkeypatch.setattr(wpac.requests, "head", lambda *a, **k: _Head(404))
+    code, out = _fan(wpac, monkeypatch, capsys)
+    assert code == wpac.EXIT_NOTHING
+    assert f"NOTHING_TO_MAKE {wpac.NOTHING_SAID}" in out and "CYCLES none" in out
+
+    # NOMADS does not answer at all: that is not "no run", it is a failure.
+    def _down(*a, **k):
+        raise OSError("connection reset")
+    monkeypatch.setattr(wpac.requests, "head", _down)
+    code, out = _fan(wpac, monkeypatch, capsys)
+    assert code == 1 and "SCRIPT FAILED" in out
+    assert "CYCLES" not in out and "NOTHING_TO_MAKE" not in out

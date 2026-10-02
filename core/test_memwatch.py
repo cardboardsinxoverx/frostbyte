@@ -58,7 +58,16 @@ def test_the_dump_names_every_thread_main_first(caplog):
     assert "fb-memwatch" not in dump
 
 
-def test_start_is_idempotent_and_the_loop_logs_a_runaway(monkeypatch, caplog):
+@pytest.fixture
+def stopped_watch():
+    """start() here runs the watch at 100 Hz; without this it ran on, as a
+    daemon, under every test after it in the process."""
+    yield
+    assert M.stop(), "the watch thread did not end"
+
+
+def test_start_is_idempotent_and_the_loop_logs_a_runaway(monkeypatch, caplog,
+                                                          stopped_watch):
     seq = iter([4000, 4000, 9000, 9000, 9000])
     monkeypatch.setattr(M, "rss_mb", lambda pid="self": next(seq, 9000))
     monkeypatch.setattr(M, "QUIET_S", 0.0)

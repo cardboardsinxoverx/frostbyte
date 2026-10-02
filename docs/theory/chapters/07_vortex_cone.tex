@@ -105,6 +105,73 @@ Consecutive circles are joined by their convex-hull ``capsules'' and dissolved i
 a single polygon; a longitude scaling $1/\cos\phi$ keeps the circles round on the
 map projection.
 
+\paragraph{Which forecast.} The official line is the newest cycle of the office's own
+forecast, OFCL, in the a-deck. For an hour or two after each synoptic hour the newest
+cycle holds only OFCI---the previous OFCL re-timed to the new hour for the early
+aids, one interpolation step shorter and with $34\,\si{\kt}$ radii only to
+$72\,\si{\hour}$---and it stands in only when no OFCL is within reach. Drawing the older
+cycle leaves the fix up to about $9\,\si{\hour}$ newer than the forecast's hour 0, so the
+check that the forecast still belongs to the storm compares the fix with the track at
+the fix's own lead time $\tau_f$, interpolated (the short way across the dateline),
+rather than with $\tau=0$; and hour 0 takes the deck's analyzed wind radii where it has
+them.
+
+\section{The consensus centerline}
+\label{sec:consensuscone}
+
+Until the forecast office has a track out---routinely, on an invest---the cone is wrapped
+around a multi-model consensus instead. Its members come from mixed cycles ($00$Z globals
+beside $06$Z interpolated aids), and each aid counts its forecast hour from its own
+initialization, so a mean taken at equal $\tau$ averages positions six hours apart, and a
+run that analyzed the vortex off the fix carries that error down its whole track. Each
+member $i$ is therefore put on the fix's clock and position before any mean is taken, the
+way NHC's interpolator builds its early aids:
+
+\begin{modelbox}[Model — consensus member alignment (\texttt{align\_member\_to\_fix})]
+\begin{align}
+  \tau_i' &= \tau_i + (t_i - t_a), \label{eq:consclock}\\[2pt]
+  \Delta\phi_i &= \phi_{\text{fix}} - \phi_i(\tau_i'{=}0),\qquad
+  \Delta\lambda_i = \lambda_{\text{fix}} - \lambda_i(\tau_i'{=}0),\\[2pt]
+  \bigl(\phi_i,\lambda_i\bigr)(\tau_i') &\leftarrow
+     \bigl(\phi_i+\Delta\phi_i,\ \lambda_i+\Delta\lambda_i\bigr)(\tau_i'),
+  \label{eq:consalign}
+\end{align}
+\end{modelbox}
+
+\noindent
+where $t_i$ is the member's initialization and $t_a$ the anchor: the office's forecast time
+when one exists, otherwise the newest member cycle, which is the one the interpolated aids
+were relocated to the fix at. The member's position at $\tau_i'=0$ is interpolated linearly
+along its track, and the offset is applied undecayed to every point. A member with
+\begin{equation}
+  \sqrt{\Delta\phi_i^{2}+\bigl(\Delta\lambda_i\cos\phi_{\text{fix}}\bigr)^{2}} > 5\degree
+  \label{eq:consgate}
+\end{equation}
+is following some other vortex and is dropped; one whose track does not span $\tau_i'=0$
+keeps its raw positions.
+
+The aligned members are interpolated, each only within its own range, to
+$\tau\in\{12,24,36,48,60,72,96,120\}\,\si{\hour}$ and averaged. An hour is kept only when
+at least $\max\bigl(3,\operatorname{round}(0.25N)\bigr)$ of the $N$ members reach it, and
+fewer than three members yield no consensus at all. The $\tau=0$ point is the fix itself
+and the consensus is stamped with $t_a$, so its points fall on the valid times an advisory
+issued from that synoptic hour would carry.
+
+The consensus wedges are averaged the same way. The donors are the vortex-resolving
+hurricane models---HAFS-A and -B, HWRF, HMON, COAMPS-TC and their interpolated early
+versions---each on its newest cycle, and every threshold row of each donor's deck is read,
+its $\tau$ re-counted from $t_a$ as in \eqref{eq:consclock}. At each consensus hour,
+threshold $V$ and quadrant $q$,
+\begin{equation}
+  \bar r_{V}(q,\tau)=\frac{1}{\lvert D_{V}(q,\tau)\rvert}
+     \sum_{m\in D_{V}(q,\tau)} r_{V,m}(q,\tau),
+  \qquad V\in\{34,50,64\}\ \si{\kt},
+  \label{eq:consradii}
+\end{equation}
+where $D_{V}(q,\tau)$ is the set of donors reporting a nonzero radius there; a zero is read
+as not reported rather than averaged in. A threshold or hour no donor covers falls back to a
+climatological first-guess profile at draw time.
+
 \section{The asymmetric danger swath}
 
 Distinct from the track cone, the danger swath outlines where damaging
@@ -133,6 +200,8 @@ $\rho=1.15\ \si{\kg\per\meter\cubed}$ & $p_n=1010\ \si{\hecto\pascal}$ \\
 $B\in[0.8,2.5]$ & $r_m\in[5,200]\ \si{\nmi}$ \\
 Quadrant azimuths & $45/135/225/315\degree$ (NE/SE/SW/NW) \\
 Swath buffer & $15\ \si{\nmi}+1.65\,R_{\text{err}}$ \\
+Consensus fix-offset limit & $5\degree$ \\
+Consensus hour support & $\max\bigl(3,\operatorname{round}(0.25N)\bigr)$ members \\
 Surge bins & $0,3,6,9,12,18\ \si{\feet}$ \\
 \bottomrule
 \end{tabular}
@@ -140,15 +209,17 @@ Surge bins & $0,3,6,9,12,18\ \si{\feet}$ \\
 
 \begin{prodbox}
 \textbf{Products.} The Atlantic/East-Pacific/West-Pacific cone maps
-(\texttt{tropical\_atl.py} and basin siblings), the $34\,\si{\kt}$ danger swath, the
-synthesized wind-radii beyond \SI{72}{\hour}, and the storm-surge overlay
-(\texttt{tc\_surge.py}).
+(\texttt{tropical\_atl.py} and basin siblings), the multi-model consensus cone, the
+$34\,\si{\kt}$ danger swath, the synthesized wind-radii beyond \SI{72}{\hour}, and the
+storm-surge overlay (\texttt{tc\_surge.py}).
 \end{prodbox}
 
 \begin{implnote}
-\textbf{Implementation.} \texttt{estimate\_wind\_radii} (\texttt{tropical\_atl.py}
-2003) root-solves \eqref{eq:quadasym} with \texttt{scipy.optimize.brentq} over
+\textbf{Implementation.} \texttt{estimate\_wind\_radii} (\texttt{tropical\_core.py})
+root-solves \eqref{eq:quadasym} with \texttt{scipy.optimize.brentq} over
 $[1.01\,r_m,\,2000\,\si{\kilo\meter}]$; the cone polygon uses \textsc{Shapely}
 unions. Official quadrant radii are used verbatim when published and only
-synthesized to fill gaps.
+synthesized to fill gaps. The consensus alignment \eqref{eq:consclock}--\eqref{eq:consgate}
+and radii mean \eqref{eq:consradii} are \texttt{align\_member\_to\_fix} and
+\texttt{build\_consensus\_radii} in \texttt{tropical\_core.py}, shared by all three basins.
 \end{implnote}

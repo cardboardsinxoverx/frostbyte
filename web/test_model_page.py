@@ -330,26 +330,59 @@ def test_the_rate_ladder_is_cods_minus_the_two_rungs_nobody_can_see(page, tmp_pa
     assert got["on"], "the settings panel does not show the rate in force"
 
 
+def test_charts_forecast_has_no_generate_button_save_is_the_file(page, tmp_path):
+    """'Generate F025 as a file' stood under the hour grid beside 💾 Save this
+    hour, and both made the hour on screen as a file -- Save from the very
+    frame being looked at, pinned to its cycle. On Charts the button is gone
+    (2026-10-02); the Analysis side keeps its one button (↻ Render again) and
+    a host that names a different thing to make keeps the still button."""
+    ana = _state(key="Analysis:United States:Surface Analysis (MSLP)", mode="Analysis",
+                 product="Surface Analysis (MSLP)", hours=[], built={}, skip=[])
+    named = dict(_state(), labels={"genhour": "The broadcast version of this hour."})
+    got = _run(page, """
+      W.FB_SET(NEXT); flush(); r.settle();
+      const charts = r.el('genhour').style.display;
+      const save = r.el('saveToggle').style.display;
+      W.FB_SET(NEXT.ana);
+      const ana = {shown: r.el('genhour').style.display, text: r.el('genhour').textContent};
+      W.FB_SET(NEXT.named);
+      const named = {shown: r.el('genhour').style.display, text: r.el('genhour').textContent};
+      W.FB_SET(NEXT);
+      const back = r.el('genhour').style.display;
+      console.log(JSON.stringify({charts, save, ana, named, back}));
+    """, tmp_path, next_state=dict(_state(), ana=ana, named=named))
+    assert got["charts"] == "none", "Charts › Forecast still offers Generate beside Save"
+    assert got["save"] != "none", "Save this hour is the way to a file; it must stay"
+    assert got["ana"] == {"shown": "", "text": "↻ Render again"}
+    assert got["named"] == {"shown": "", "text": "Generate F000 as a file"}
+    assert got["back"] == "none", "coming back from a host that names it left the button up"
+
+
 def test_generate_with_no_hour_on_screen_names_the_hour_it_makes(page, tmp_path):
     """With nothing of the fan built there is no hour on screen, and 'Generate
     this hour' made whatever the Products card's hidden F-hr box held — F024
     by default, or a list typed there weeks ago — with nothing on the page
-    saying so. The button names it, and offers nothing when the box is empty."""
-    none = dict(built={}, output={"mode": "fan", "fhr": "24"})
+    saying so. The button names it, and offers nothing when the box is empty.
+    (A host that shows the button -- labels.genhour -- is the one this is
+    about; Charts does not.)"""
+    lab = {"genhour": "On demand: a file on the Preview tab."}
+    none = dict(built={}, output={"mode": "fan", "fhr": "24"}, labels=lab)
     got = _run(page, """
       const g = () => ({text: r.el('genhour').textContent, off: !!r.el('genhour').disabled});
       W.FB_SET(Object.assign({}, NEXT, NEXT.none)); events();
       const one = g();
+      const shown = r.el('genhour').style.display;
       r.el('genhour').dispatch('click', {});
       const ev = events();
       W.FB_SET(Object.assign({}, NEXT, NEXT.none, {output: {mode: 'fan', fhr: '0, 24,48'}}));
       const many = g();
       W.FB_SET(Object.assign({}, NEXT, NEXT.none, {output: {mode: 'fan', fhr: ''}}));
       const empty = g();
-      W.FB_SET(Object.assign({}, NEXT, {output: {mode: 'fan', fhr: ''}}));
+      W.FB_SET(Object.assign({}, NEXT, {labels: NEXT.none.labels, output: {mode: 'fan', fhr: ''}}));
       const built = g();
-      console.log(JSON.stringify({one, ev, many, empty, built, hour: S().hour}));
+      console.log(JSON.stringify({one, shown, ev, many, empty, built, hour: S().hour}));
     """, tmp_path, next_state=dict(_state(), none=none))
+    assert got["shown"] == "", "a host that names the button must see it"
     assert got["one"] == {"text": "Generate F024 as a file", "off": False}
     assert got["ev"] == [{"kind": "generate", "what": "still", "hour": None}]
     assert got["many"] == {"text": "Generate 3 hours as files", "off": False}
@@ -423,27 +456,99 @@ def test_a_press_on_the_bar_jumps_and_a_drag_resumes_the_loop(page, tmp_path):
       const right = left + 1200 - 25;
       bar().dispatch('mousedown', {clientX: right, clientY: 5, preventDefault(){}});
       const mid = S();                       // paused, handle at the far end
-      // the handle's centre travels 20..1180, so a third of the way along
-      // that travel is the second of four hours, and two thirds the third
-      r.fire('mousemove', {clientX: left + 20 + 1160 / 3, clientY: 5});
+      // the handle's centre travels 20..1180 over the WHOLE window, 0-48/6:
+      // nine places, 145 px apart, of which 0-18 are built (2026-09-28: the
+      // bar shows the fan, so an hour sits at its own place along it)
+      r.fire('mousemove', {clientX: left + 20 + 1160 * 1 / 8, clientY: 5});
       const third = S().hour;
-      r.fire('mousemove', {clientX: left + 20 + 2 * 1160 / 3 - 30, clientY: 5});
+      r.fire('mousemove', {clientX: left + 20 + 1160 * 2 / 8 + 30, clientY: 5});
       const twoThirds = S().hour;
+      // over the stretch still to build: the nearest hour that is there
+      r.fire('mousemove', {clientX: left + 20 + 1160 * 6 / 8, clientY: 5});
+      const unbuilt = S().hour;
+      const handle = parseFloat(r.el('slider').style.left);
       r.fire('mousemove', {clientX: 20, clientY: 5});
       const moved = S().hour;
       r.fire('mouseup', {});
       const after = S();
       console.log(JSON.stringify({hourMid: mid.hour, pausedMid: mid.playing,
-                                  third, twoThirds, moved,
+                                  third, twoThirds, unbuilt, handle, moved,
                                   resumed: after.playing}));
     """, tmp_path)
     assert got["hourMid"] == 18, "a press on the bar must jump the handle to the cursor"
     assert got["pausedMid"] is False, "a hand on the bar pauses the loop (the button reads stopped, COD's way)"
     assert got["third"] == 6 and got["twoThirds"] == 12, (
-        "the handle arithmetic does not scale the bar to the built hours: %r"
+        "the handle arithmetic does not place an hour where the window puts it: %r"
         % (got,))
+    assert got["unbuilt"] == 18, "a press past the built hours lands on the nearest built one"
+    assert got["handle"] == round(1160 * 3 / 8), \
+        "the handle is not over its own hour's square of the track"
     assert got["moved"] == 0, "dragging the handle scrubs the built hours"
     assert got["resumed"] is True, "releasing the handle resumes a loop that was running"
+
+
+# ---------------------------------------------------------------------------
+# The bar is the fan (2026-09-28): a square per hour of the window, built /
+# still to build / not posted, a line where each UTC day starts, and the
+# hour, its valid time and its state under the pointer
+# ---------------------------------------------------------------------------
+def test_the_bar_lays_out_every_hour_of_the_window(page, tmp_path):
+    got = _run(page, """
+      const kids = r.el('track').children;
+      const squares = kids.filter(k => /\\btk\\b/.test(k.className));
+      const days = kids.filter(k => k.className === 'day');
+      console.log(JSON.stringify({
+        kinds: squares.map(k => k.className.replace('tk ', '')),
+        styles: squares.map(k => [k.style.left, k.style.width]),
+        days: days.length}));
+    """, tmp_path)
+    # hours 0-48/6: 0-18 built, 24-42 still to build, 48 not posted -- one
+    # run each (a square per hour left hairline seams between them)
+    assert got["kinds"] == ["b", "m", "s"], got["kinds"]
+    (l0, w0), (l1, w1), (l2, w2) = got["styles"]
+    assert l0 == "calc(0px)", "the first run does not reach the bar's left edge"
+    # the built run ends halfway between F018 (4th of 9) and F024, where the
+    # next one starts; the last reaches the bar's right edge
+    assert w0 == "calc((20px + (100% - 40px) * 0.4375) - (0px))", w0
+    assert l1 == "calc(20px + (100% - 40px) * 0.4375)", l1
+    assert w2.startswith("calc((100%)"), w2
+    assert got["days"] == 0, "no run stamp, no valid times, no day lines"
+
+
+def test_a_push_that_changes_nothing_leaves_the_track_alone(page, tmp_path):
+    """Qt pushes the whole state on every change; rebuilding the track each
+    time restarted the missing hours' orange warning on every status line."""
+    got = _run(page, """
+      const before = r.el('track').children.slice();
+      W.FB_SET(Object.assign({}, NEXT, {status: 'said something', status_seq: 7}));
+      const same = r.el('track').children.every((k, i) => k === before[i]);
+      W.FB_SET(Object.assign({}, NEXT, {built: Object.assign({}, NEXT.built,
+               {'24': 'file:///fan/frame_024.web.jpg'})}));
+      const kinds = r.el('track').children.filter(k => /\\btk\\b/.test(k.className))
+                     .map(k => k.className.replace('tk ', ''));
+      console.log(JSON.stringify({same, kinds}));
+    """, tmp_path, next_state=_state())
+    assert got["same"], "a push that changed nothing rebuilt the track"
+    assert got["kinds"] == ["b", "m", "s"], got["kinds"]
+
+
+def test_day_lines_and_the_pointer_say_when(page, tmp_path):
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      const kids = r.el('track').children;
+      const caps = kids.filter(k => k.className === 'dayl').map(k => k.textContent);
+      const lines = kids.filter(k => k.className === 'day').length;
+      const left = r.el('timerBar').getBoundingClientRect().left;
+      bar().dispatch('mousemove', {clientX: left + 20 + 1160 * 6 / 8, clientY: 5});
+      const tip = r.el('tbTip').textContent;
+      bar().dispatch('mouseleave', {});
+      console.log(JSON.stringify({caps, lines, tip, gone: r.el('tbTip').textContent}));
+    """, tmp_path, next_state=_state(run_stamp="2026092812"))
+    # F000 is 12Z Mon 28 Sep: 00Z Tue 29 is F012, 00Z Wed 30 is F036
+    assert got["lines"] == 2 and got["caps"] == ["Tue 29", "Wed 30"], got
+    assert got["tip"].startswith("F036 · Wed 30 Sep 0000Z"), got["tip"]
+    assert got["tip"].endswith("· not built yet"), got["tip"]
+    assert got["gone"] == ""
 
 
 # ---------------------------------------------------------------------------
@@ -750,8 +855,10 @@ def test_a_failed_cycle_listing_is_said_in_the_run_panel(page, tmp_path):
 
 
 def test_the_run_panel_is_cods_per_date_table(page, tmp_path):
-    """One header row per date, the cycles as cells newest-RIGHTMOST, the
-    pinned one selected and the newest marked; 'Latest' stands alone above."""
+    """One date heading per date, the cycles as cells newest-RIGHTMOST in a
+    row that wraps (an hourly model's day is three nav columns wide; c2ac3c7),
+    the pinned one selected and the newest marked; 'Latest' stands alone
+    above."""
     runs = {"items": [{"label": "Latest", "stamp": ""},
                       {"label": "12Z Wed 16 Sep", "stamp": "2026091612"},
                       {"label": "06Z Wed 16 Sep", "stamp": "2026091606"},
@@ -760,8 +867,10 @@ def test_the_run_panel_is_cods_per_date_table(page, tmp_path):
     st = _state(runs=runs, run_stamp="2026091606")
     got = _run(page, """
       W.FB_SET(NEXT);
-      const t = E('runtable');
-      const rows = t.children.map(tr => tr.children.map(td => td.textContent));
+      const p = E('runPanel');
+      const rows = p.children.filter(d => /\\b(rundate|runcells)\\b/.test(d.className))
+                             .map(d => /\\brundate\\b/.test(d.className) ? [d.textContent]
+                                                                       : d.children.map(c => c.textContent));
       events();
       E('run-2026091612').dispatch('click', {});
       console.log(JSON.stringify({rows, latest: !!E('run-Latest'),
@@ -769,8 +878,8 @@ def test_the_run_panel_is_cods_per_date_table(page, tmp_path):
                                   selected: E('run-2026091606').classList.contains('selected'),
                                   pill: r.el('currun').textContent, ev: events()}));
     """, tmp_path, next_state=st)
-    assert got["rows"] == [["09/16/26"], ["06Z", "12Z"], ["09/15/26"], ["", "18Z"]], \
-        "dates newest first, cycles newest rightmost, short rows padded on the left"
+    assert got["rows"] == [["09/16/26"], ["06Z", "12Z"], ["09/15/26"], ["18Z"]], \
+        "dates newest first, cycles newest rightmost, a short day is its own row"
     assert got["latest"] and got["newest"] and got["selected"]
     assert got["pill"] == "06Z Wed 16 Sep 50%", "the pill names the pinned cycle and how much of it is built"
     assert got["ev"] == [{"kind": "run", "value": "12Z Wed 16 Sep"}]
@@ -1457,3 +1566,88 @@ def test_the_loop_maker_has_nothing_to_offer_before_a_fan_exists(page, tmp_path)
     """, tmp_path, next_state=st)
     assert got["off"] is True and "at least two frames" in got["hint"]
     assert [e for e in got["ev"] if e["kind"] == "generate"] == []
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-28: the model strip in its groups, and the four icons saying what
+# they are when the matte beside the chart has room
+# ---------------------------------------------------------------------------
+def test_the_models_stand_in_their_groups(page, tmp_path):
+    got = _run(page, """
+      const qm = r.el('quickmod');
+      const clusters = qm.children.map(c => ({
+        cls: c.className,
+        cap: c.children[0].textContent,
+        chips: c.children.slice(1).map(b => b.id)}));
+      console.log(JSON.stringify({clusters, hrrr: !!E('qm-HRRR')}));
+    """, tmp_path)
+    assert got["clusters"] == [
+        {"cls": "qmg", "cap": "Short Range", "chips": ["qm-HRRR"]},
+        {"cls": "qmg", "cap": "Long Range", "chips": ["qm-GFS"]}], got
+    assert got["hrrr"], "a chip lost the id the page and its tests find it by"
+
+
+def test_the_icons_say_what_they_are_where_there_is_room(page, tmp_path):
+    got = _run(page, """
+      flush(); r.settle();
+      const labeled = () => ['mapToggle', 'settingsToggle', 'helpToggle', 'saveToggle']
+          .map(id => r.el(id).classList.contains('labeled'));
+      const narrow = labeled();              // the chart fills the stub's pane
+      r.el('stage').box = {x: 0, y: 0, width: 1800, height: 500};
+      r.el('cv').box = {x: 0, y: 0, width: 1800, height: 500};
+      r.fire('resize', {}); r.settle();
+      const wide = labeled();                // a wide, short pane: matte to spare
+      console.log(JSON.stringify({narrow, wide}));
+    """, tmp_path)
+    assert got["narrow"] == [False] * 4, "words laid over the chart itself"
+    assert got["wide"] == [True] * 4, "the icons stayed bare circles beside empty matte"
+
+
+def test_the_rail_drops_a_model_list_the_model_strip_already_says(page, tmp_path):
+    """2026-09-28: "Simulated Reflectivity (HRR…" -- the rail cut its rows off
+    on a parenthesis naming the models, which the strip above says lit or dim."""
+    cat = [{"group": "Precip & Clouds",
+            "items": ["Simulated Reflectivity (HRRR/NAM3k)", "Surface Forecast (MSLP)",
+                      "Dust Optical Depth (NASA GEOS)", "Near-Surface Smoke (HRRR)",
+                      "Echo Chart (HRRR)", "Echo Chart (RRFS)"]},
+           {"group": "Wind Shear", "items": ["Sfc-6 km Bulk Shear"]}]
+    got = _run(page, """
+      const row = l => E('prod-' + l.replace(/[^A-Za-z0-9]+/g, '_'));
+      const read = () => NEXT.catalog[0].items.map(l => [row(l).textContent, row(l).title]);
+      W.FB_SET(NEXT);
+      const fcst = read(), shear = E('grp-Wind_Shear').textContent;
+      W.FB_SET(Object.assign({}, NEXT, {mode: 'Analysis'}));
+      console.log(JSON.stringify({fcst, shear, ana: read().map(x => x[0])}));
+    """, tmp_path, next_state=_state(catalog=cat, group="Precip & Clouds",
+                                     product="Surface Forecast (MSLP)"))
+    names = [t for t, _tip in got["fcst"]]
+    assert names == ["Simulated Reflectivity", "Surface Forecast (MSLP)",
+                     "Dust Optical Depth (NASA GEOS)", "Near-Surface Smoke",
+                     "Echo Chart (HRRR)", "Echo Chart (RRFS)"], names
+    assert [tip for _t, tip in got["fcst"]] == cat[0]["items"], "the full name left the tooltip"
+    assert got["shear"] == "Shear"
+    assert got["ana"] == cat[0]["items"], "the Analysis side has no model strip to say it"
+
+
+def test_a_frame_of_another_size_is_fit_at_its_own(page, tmp_path):
+    """Evan, 2026-09-28: "this chart looks warped" -- a 1.46:1 map on screen at
+    1.2:1. The page learned a frame's size once per key and drew every later
+    frame into that box, so a chart re-rendered at another size under the
+    same key (a taller legend band; the pane look's key moved to the side)
+    was stretched."""
+    got = _run(page, """
+      const resize = () => pending.forEach(i => {
+        if (/frame_006/.test(i.src)) { i.naturalWidth = i.width = 1734; i.naturalHeight = i.height = 1145; }
+      });
+      resize(); flush(); r.settle();
+      const a = [S().natW, S().natH, S().hour];
+      E('fh6').dispatch('click', {}); r.settle();
+      resize(); flush(); r.settle();
+      const b = [S().natW, S().natH, S().hour];
+      E('fh0').dispatch('click', {}); r.settle(); flush(); r.settle();
+      const c = [S().natW, S().natH, S().hour];
+      console.log(JSON.stringify({a, b, c}));
+    """, tmp_path)
+    assert got["a"] == [1600, 1024, 0]
+    assert got["b"] == [1734, 1145, 6], "the new frame was drawn into the old one's box"
+    assert got["c"] == [1600, 1024, 0]

@@ -1239,12 +1239,108 @@ atexit.register(stop_server)
 # ===========================================================================
 # Completion
 # ===========================================================================
+def _used_path():
+    import tempfile
+    return os.path.join(tempfile.gettempdir(), "fb_llm_used.{}".format(PORT))
+
+
+def _busy_path(pid=None):
+    import tempfile
+    return os.path.join(tempfile.gettempdir(),
+                        "fb_llm_busy.{}.{}".format(PORT, pid or os.getpid()))
+
+
+def _mark_used():
+    try:
+        with open(_used_path(), "a"):
+            pass
+        os.utime(_used_path(), None)
+    except OSError:
+        pass
+
+
+def _busy_elsewhere():
+    """A request in flight in ANY FrostByte process: its busy marker exists
+    and its pid is alive (a marker a killed job left behind is ignored)."""
+    import glob
+    for p in glob.glob(_busy_path("*")):
+        try:
+            pid = int(p.rsplit(".", 1)[1])
+        except ValueError:
+            continue
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    return False
+
+
 def _post_json(path, payload, timeout):
     req = urllib.request.Request(
         _url(path), data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+    # Marked for the idle watchdog (reap_idle): used now, and busy until the
+    # reply is in, so a minutes-long discussion is never cut off as idle.
+    _mark_used()
+    try:
+        with open(_busy_path(), "w"):
+            pass
+    except OSError:
+        pass
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    finally:
+        _mark_used()
+        try:
+            os.remove(_busy_path())
+        except OSError:
+            pass
+
+
+def _server_sleeps_itself():
+    """True when the server was started with llama.cpp's own idle sleep."""
+    binary = server_bin()
+    return bool(binary and SLEEP_IDLE_S > 0
+                and _supports_flag(binary, "--sleep-idle-seconds"))
+
+
+def reap_idle(idle_s=None):
+    """Stop OUR llama-server when nothing has used it for `idle_s` seconds
+    (SLEEP_IDLE_S). Returns True when it stopped one.
+
+    The idle sleep above assumed llama.cpp's --sleep-idle-seconds; the
+    binary shipped in llm/bin does not have it, so the flag was never passed
+    and the model sat in memory all day -- ~16 GB of it in GPU-pinned host
+    RAM the kernel's OOM table never shows (2026-10-02, the box went down
+    with it parked). The GUI calls this once a minute. A request in flight
+    anywhere holds it off; the next ensure_server() reloads the model."""
+    if idle_s is None:
+        idle_s = SLEEP_IDLE_S
+    if idle_s <= 0 or _server_sleeps_itself():
+        return False
+    if _server_pid() is None:
+        return False
+    if _busy_elsewhere():
+        return False
+    try:
+        last = os.path.getmtime(_used_path())
+    except OSError:
+        try:
+            last = os.path.getmtime(_pidfile_path())   # started, never asked
+        except OSError:
+            return False
+    idle = time.time() - last
+    if idle < idle_s:
+        return False
+    log.info("llama-server idle %.0f min; stopping it to give the memory "
+             "back (the next request reloads the model)", idle / 60.0)
+    stop_server(force=True)
+    return True
 
 
 def _strip_think(text):

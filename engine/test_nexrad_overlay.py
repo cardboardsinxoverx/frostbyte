@@ -226,6 +226,18 @@ def test_pointing_at_a_polygon_says_what_it_is(tmp_path):
     assert img.hazards_at(QPoint(20, 20)) == ""
 
 
+def test_a_rim_without_a_fill_still_says_what_it_is(tmp_path):
+    """The NEXRAD polygons are rims only since 2026-09-29; the hover asked
+    the fill patch, so pointing inside a warning would have said nothing."""
+    path = _frame(tmp_path, name="rim.png")
+    spec = json.load(open(no.paths(path)[0]))
+    spec["polys"][0]["fill"] = None
+    no.write(spec, path)
+    ov = nv.Overlay.for_frame(path)
+    got = ov.hit(400, 200)
+    assert [i["event"] for i in got] == ["Severe Thunderstorm Warning"]
+
+
 def test_a_frame_with_no_overlay_is_shown_as_it_is(tmp_path):
     """Frames drawn before overlays existed (and the VWP) have none: the
     pane shows the picture whole, as it always did."""
@@ -398,8 +410,9 @@ def test_an_overlay_render_keeps_its_writing_out_of_the_picture(
     assert set(wwa) == {"SV.W", '40 mph  0.88" hail'}
     # the stamp stands on its box's edge, the chip at its middle -- ties in
     # frame px that sit on the polygon's own outline / inside it
-    polys = {p["info"]["event"]: p for p in spec["polys"]
-             if p.get("info") and p.get("fill")}
+    polys = {p["info"]["event"]: p for p in spec["polys"] if p.get("info")}
+    # rims only: no fill, no hatch (Evan, 2026-09-29)
+    assert not [p for p in spec["polys"] if p.get("fill") or p.get("hatch")]
     for ev, text in (("Severe Thunderstorm Warning", "SV.W"),
                      ("Special Weather Statement", '40 mph  0.88" hail')):
         xs = [x for r in polys[ev]["rings"] for x, _y in r]

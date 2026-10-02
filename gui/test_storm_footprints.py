@@ -183,3 +183,24 @@ def test_the_drilled_in_storm_rides_behind_the_bird(sat):
     assert sat._view_label("Himawari-9") == "DUJUAN"
     sat.exit_zoom()
     assert sat._view_label("Himawari-9") != "DUJUAN"
+
+
+def test_a_footprint_past_the_frames_edge_does_not_shrink_the_map(sat):
+    """Rachel (18E) at 19N under the CONUS page: her 15-degree box hung six
+    degrees below the frame, and because the fit measures every item on the
+    scene the next refit letterboxed the whole map to make room for a box
+    that is hidden until hovered. The drawn footprint stops at the frame;
+    the floater still fetches the whole box."""
+    panel = sat._geo_panel
+    pe = panel.extent
+    low = _storm("WP992026", "EDGE", "99W", pe[2] + 1.5, 140.0, "wpac")
+    sat._on_storms_ready("", [low])
+    frame = panel.scene_rect()
+    items = _items(sat)
+    assert len(items) == 1
+    assert frame.contains(items[0].rect())
+    assert sat._storm_boxes["himawari_raw_floater@WP992026"][0][2] \
+        == pytest.approx(pe[2] + 1.5 - 7.5)
+    sat.view.fit_all()
+    fitted = sat.view._framed_rect()
+    assert fitted.bottom() <= frame.bottom() + sat.view._FIT_MARGIN + 16

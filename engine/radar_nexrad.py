@@ -111,7 +111,8 @@ PRODUCT_MENU = (
     ("Correlation Coefficient", (("N0C", "1"), ("N1C", "2"), ("N2C", "3"), ("N3C", "4"))),
     ("Specific Differential Phase", (("N0K", "1"), ("N1K", "2"), ("N2K", "3"), ("N3K", "4"))),
     ("Precipitation", (("OHA", "1 hour"), ("DTA", "Storm Total"))),
-    ("Other Products", (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
+    ("Other Products", (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"),
+                        ("NOWC", "Nowcast"))),
 )
 
 IMAGE_COUNTS = (6, 12, 24, 48, 96, 200)     # NEXLAB's "Select Number of Images"
@@ -147,6 +148,10 @@ PRODUCTS = {
     "EET": ("Enhanced Echo Tops", "kft", "eet"),
     "NVW": ("VAD Wind Profile", "kt", "vad"),
     "HHC": ("Hybrid Hydrometeor Classification", "", "hhc"),
+    # FrostByte's own: the newest reflectivity carried forward an hour on
+    # the motion of the last scans (nexrad_nowcast), drawn on the
+    # reflectivity table, one frame a lead.
+    "NOWC": ("FrostByte Nowcast", "dBZ", "refl"),
     # The TDWRs' own (nexrad_sites.TDWR_SITES): 8-bit reflectivity and
     # velocity, drawn on the WSR-88D tables. The rail reaches them through
     # its tilt buttons (nexrad_sites.site_product).
@@ -744,7 +749,7 @@ class L2Job:
     when the frame is drawn -- in the lane's fork workers too -- from records
     already on disk (panel() fetched them first), one moment of one cut."""
 
-    def __init__(self, volume, moment, tilt, motion=None):
+    def __init__(self, volume, moment, tilt, motion=None, el=None):
         self.volume = volume
         self.moment = moment
         # None for a column product (ET, VIL, ...), made off the whole volume.
@@ -752,9 +757,14 @@ class L2Job:
         # SRV's storm motion (nexrad_l2_analysis.Motion), resolved once per
         # lane so every frame of a loop takes out the same one.
         self.motion = motion
+        # The cut itself, when the tilt comes round more than once in the
+        # volume (SAILS): None reads the first (choose_cut's).
+        self.el = el
 
     def __repr__(self):
         t = "vol" if self.tilt is None else f"{self.tilt:g}"
+        if self.el is not None:
+            t += f" cut {self.el}"
         return f"L2Job({os.path.basename(self.volume.path)}, {self.moment}, {t})"
 
     def decoded(self):
@@ -763,7 +773,10 @@ class L2Job:
             import nexrad_l2_analysis
             sw, why = nexrad_l2_analysis.product_sweep(
                 self.volume, self.moment, self.tilt, motion=self.motion,
-                when=self.volume.ref.valid if self.volume.ref else None)
+                when=self.volume.ref.valid if self.volume.ref else None,
+                el=self.el)
+        elif self.el is not None:
+            sw = self.volume.read_cut(self.el, self.moment)
         else:
             sw = self.volume.read_sweep(self.moment, self.tilt)
         if sw is None:
@@ -811,6 +824,22 @@ def l2_decoded(sw):
                 lat=sw.lat if np.isfinite(sw.lat) else None,
                 lon=sw.lon if np.isfinite(sw.lon) else None,
                 vcp=sw.vcp or None, op_mode=op, bar=bar)
+
+
+class NowcastJob(L2Job):
+    """A nowcast lead to draw (nexrad_nowcast): its radial dict is made
+    before the loop is rendered and rides into the fork workers."""
+
+    def __init__(self, radial):
+        super().__init__(None, "NOWC", None)
+        self.radial = radial
+
+    def __repr__(self):
+        v = self.radial.get("valid")
+        return f"NowcastJob({v.isoformat() if v else '?'})"
+
+    def decoded(self):
+        return self.radial
 
 
 def decode_source(src):
@@ -891,10 +920,129 @@ def _draw_range_rings(ax, max_km):
 STYLES = ("simple", "tv")
 
 
+# --------------------------------------------------------------------------
+# Smoothing (the rail's Smooth switch): GR2Analyst's "smoothed" look. The
+# gates are resampled onto the frame's own pixels, each pixel the bilinear
+# blend of the four gate CENTERS around it, and colored after -- values are
+# blended, never colors, so every pixel is a color off the product's table.
+# --------------------------------------------------------------------------
+_SMOOTH_ROWS = 160          # pixel rows per pass: bounds the temporaries
+
+
+def smooth_gates(az_edges, rng_edges_km, data, xlim, ylim, nx, ny, rf=None):
+    """(image, rf_image): the radial field resampled onto an ny x nx grid of
+    pixel centers over `xlim` x `ylim` (meters on the site's azimuthal-
+    equidistant plane, where render_ppi puts gate (r, az) at r sin az,
+    r cos az), row 0 at the BOTTOM (imshow origin='lower').
+
+    A pixel is echo where at least half of its bilinear footprint is: the
+    blend is over the valid neighbors only, and a pixel whose valid weight is
+    under 0.5 stays empty. An echo's edge therefore runs where the flat draw
+    put it -- halfway between a gate and its empty neighbor -- with the
+    stair-steps rounded off, and no value leaks past it. Radials more than
+    1.6 spacings apart (missing ones, a sector) are not blended across. `rf`
+    (range folded, bool like `data`) is resampled by the same rule and comes
+    back as a masked array of ones, or None."""
+    az_edges = np.asarray(az_edges, dtype=np.float64)
+    rng = np.asarray(rng_edges_km, dtype=np.float64) * 1000.0
+    vals = np.ma.getdata(data).astype(np.float32)
+    bad = np.ma.getmaskarray(data) | ~np.isfinite(vals)
+    n_az, n_rg = vals.shape
+    # radial centers, wrap-safe (Level III radials start anywhere on the
+    # circle), sorted, with one ghost at each end for the wrap
+    a0, a1 = az_edges[:-1], az_edges[1:]
+    width = (a1 - a0) % 360.0
+    cen = (a0 + 0.5 * width) % 360.0
+    order = np.argsort(cen, kind="stable")
+    cs = cen[order]
+    cs = np.concatenate(([cs[-1] - 360.0], cs, [cs[0] + 360.0]))
+    rows = np.concatenate(([order[-1]], order, [order[0]]))
+    gap = np.diff(cs)
+    med = float(np.median(gap[gap > 0])) if (gap > 0).any() else 360.0
+    step_ok = gap <= 1.6 * med
+    dr = float(rng[1] - rng[0])
+    r_c0 = float(rng[0]) + 0.5 * dr
+    r_max = float(rng[-1])
+
+    xs = (np.arange(nx, dtype=np.float64) + 0.5) / nx * (xlim[1] - xlim[0]) \
+        + xlim[0]
+    ys = (np.arange(ny, dtype=np.float64) + 0.5) / ny * (ylim[1] - ylim[0]) \
+        + ylim[0]
+    out = np.zeros((ny, nx), dtype=np.float32)
+    keep = np.zeros((ny, nx), dtype=bool)
+    rf_keep = np.zeros((ny, nx), dtype=bool) if rf is not None else None
+    rf = None if rf is None else np.asarray(rf, dtype=bool)
+    for y0 in range(0, ny, _SMOOTH_ROWS):
+        yy = ys[y0:y0 + _SMOOTH_ROWS, None]
+        xx = xs[None, :]
+        r = np.hypot(xx, yy)
+        near = r <= r_max
+        if not near.any():
+            continue
+        r = r[near]
+        az = np.degrees(np.arctan2(np.broadcast_to(xx, near.shape)[near],
+                                   np.broadcast_to(yy, near.shape)[near])) % 360.0
+        # range: the gate centers either side
+        fr = (r - r_c0) / dr
+        j0 = np.floor(fr).astype(np.int64)
+        tr = (fr - j0).astype(np.float32)
+        # azimuth: the radial centers either side (ghosts wrap the circle)
+        i = np.clip(np.searchsorted(cs, az, side="right") - 1, 0, len(cs) - 2)
+        span = cs[i + 1] - cs[i]
+        ta = np.where(span > 0, (az - cs[i]) / np.where(span > 0, span, 1.0),
+                      0.0).astype(np.float32)
+        joined = step_ok[i]
+        # across a gap each side keeps only its own half-width
+        wl = np.where(joined, 1.0 - ta,
+                      (az - cs[i] <= 0.5 * med).astype(np.float32))
+        wu = np.where(joined, ta,
+                      (cs[i + 1] - az <= 0.5 * med).astype(np.float32))
+        rl, ru = rows[i], rows[i + 1]
+        num = np.zeros(r.shape, dtype=np.float32)
+        den = np.zeros(r.shape, dtype=np.float32)
+        rf_den = np.zeros(r.shape, dtype=np.float32) if rf is not None else None
+        for jj, wr in ((j0, 1.0 - tr), (j0 + 1, tr)):
+            inside = (jj >= 0) & (jj < n_rg)
+            jc = np.clip(jj, 0, n_rg - 1)
+            for rr, wa in ((rl, wl), (ru, wu)):
+                w = (wr * wa).astype(np.float32)
+                ok = inside & ~bad[rr, jc]
+                wk = np.where(ok, w, 0.0)
+                num += wk * np.where(ok, vals[rr, jc], 0.0)
+                den += wk
+                if rf is not None:
+                    rf_den += np.where(inside & rf[rr, jc], w, 0.0)
+        got = den >= 0.5
+        blk = np.zeros(near.shape, dtype=np.float32)
+        blk[near] = np.where(got, num / np.maximum(den, 1e-6), 0.0)
+        out[y0:y0 + _SMOOTH_ROWS] = blk
+        kb = np.zeros(near.shape, dtype=bool)
+        kb[near] = got
+        keep[y0:y0 + _SMOOTH_ROWS] = kb
+        if rf is not None:
+            kr = np.zeros(near.shape, dtype=bool)
+            kr[near] = (rf_den >= 0.5) & ~got
+            rf_keep[y0:y0 + _SMOOTH_ROWS] = kr
+    image = np.ma.masked_array(out, mask=~keep)
+    rf_image = None
+    if rf_keep is not None and rf_keep.any():
+        rf_image = np.ma.masked_array(np.ones((ny, nx), dtype=np.float32),
+                                      mask=~rf_keep)
+    return image, rf_image
+
+
+def _axes_pixels(fig, ax, dpi):
+    """(nx, ny): how many pixels the axes box is at `dpi`."""
+    pos = ax.get_position()
+    w_in, h_in = fig.get_size_inches()
+    return (max(1, int(round(pos.width * w_in * dpi))),
+            max(1, int(round(pos.height * h_in * dpi))))
+
+
 def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
                counties=True, style="simple", dpi=140, view_km=None,
                threshold=None, aspect=1.0, pane_h=None, layers_to=None,
-               overlay_to=None, vector_map=False):
+               overlay_to=None, vector_map=False, smooth=False):
     """One NIDS file -> one PPI frame.
 
     style 'simple' (the default — Evan: "just keep the bottom bar, all the
@@ -949,6 +1097,13 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     same window shares (nexrad_overlay.write_basemap): the pane draws the
     lines at their own width at any zoom and names more towns as it
     closes in. Terrain, water fills and the echoes stay in the picture.
+
+    `smooth` (the rail's Smooth switch) draws the gates resampled onto the
+    frame's own pixels (smooth_gates) instead of as one flat block each:
+    GR2Analyst's smoothed look. The values are blended, then colored, and
+    the threshold layers are saved off the same resampled field, so the
+    viewer's floor and hover read what the picture shows. HHC is classes
+    and stays blocky.
 
     style 'tv': the broadcast plate the rest of the suite ships — glass
     header, margin colorbar, the hazard key band, the dynamic background."""
@@ -1049,7 +1204,28 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
                                           data)
             else:
                 data = np.ma.masked_less(data, float(threshold))
-        if pstyle['key'] == 'hhc':
+        rf = decoded.get('rf')
+        smoothed = bool(smooth) and pstyle['key'] != 'hhc'
+        if smoothed:
+            xlim, ylim = ax.get_xlim(), ax.get_ylim()
+            nx, ny = _axes_pixels(fig, ax, dpi)
+            img, rf_img = smooth_gates(decoded['az'], decoded['rng'], data,
+                                       xlim, ylim, nx, ny, rf=rf)
+            extent = (xlim[0], xlim[1], ylim[0], ylim[1])
+            data_mesh = ax.imshow(img, cmap=pstyle['cmap'],
+                                  norm=pstyle['norm'], extent=extent,
+                                  origin='lower', interpolation='nearest',
+                                  transform=proj, zorder=1.5)
+            if rf_img is not None:
+                ax.imshow(rf_img, cmap=ListedColormap([RANGE_FOLD_COLOR]),
+                          vmin=0.0, vmax=2.0, extent=extent, origin='lower',
+                          interpolation='nearest', transform=proj,
+                          zorder=1.5)
+            # (the GeoAxes keeps its window; imshow would fit it to the image)
+            ax.set_xlim(*xlim)
+            ax.set_ylim(*ylim)
+            rf = None
+        elif pstyle['key'] == 'hhc':
             colors = ['#00000000'] + [c for _, c in HHC_CLASSES.values()]
             cmap = ListedColormap(colors)
             norm = BoundaryNorm(np.arange(len(colors) + 1) - 0.5, cmap.N)
@@ -1059,7 +1235,6 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
             data_mesh = ax.pcolormesh(x, y, data, cmap=pstyle['cmap'],
                                       norm=pstyle['norm'], shading='flat',
                                       zorder=1.5)
-        rf = decoded.get('rf')
         if rf is not None:
             # Painted, not left blank: a folded sector is a place the radar
             # could not measure, and transparent it reads as a place with
@@ -1110,9 +1285,11 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         try:
             # Simple keeps the polygons and drops the key band — the live
             # hazard count still rides the data bar's text.
+            # Rims only (Evan, 2026-09-29): a fill or hatch over the
+            # echoes shifts the colors they are read by.
             n_wwa = wwa_overlay.draw_alerts(
                 ax, alerts, extent_deg, legend=not simple, zorder=12.0,
-                accent=GLASS_ACCENT, legend_box=wwa_legend_box)
+                accent=GLASS_ACCENT, legend_box=wwa_legend_box, fill=False)
         except Exception as e:                           # noqa: BLE001
             log.warning("WWA draw failed: %s", e)
         pieces["wwa"] = _added(ax, snap)
@@ -1503,7 +1680,8 @@ def _save_layers(fig, ax, mesh, pstyle, frame, dpi, pil_kwargs=None):
         grays.set_bad((0, 0, 0, 0))
         mesh.set_cmap(grays)
         mesh.set_norm(Normalize(lo, lo + 254 * step))
-        mesh.set_antialiased(False)
+        if hasattr(mesh, "set_antialiased"):  # a smoothed frame's is an image
+            mesh.set_antialiased(False)
         mesh.set_visible(True)
     fig.savefig(idx_p + ".tmp.png", dpi=dpi, facecolor='black',
                 pil_kwargs=pil_kwargs)
@@ -1528,6 +1706,9 @@ def write_table(icao, code):
     path = os.path.join(panel_dir(icao, code), "table.json")
     body = {"key": pstyle['key'], "lo": lo, "step": step,
             "symmetric": pstyle['key'] == "vel"}
+    # the scale the frames' keys draw, for the pane's hover marker on a
+    # frame whose overlay predates the scale riding in it
+    body.update(_scale_note(pstyle))
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(body, f)
@@ -1574,7 +1755,18 @@ def _inset_scale(ax, pstyle, floor=0.0):
         cax.set_title(pstyle['unit'], color='white', fontsize=6.0, pad=2.5,
                       path_effects=[pe.withStroke(linewidth=1.2,
                                                   foreground='black')])
+    # What the ladder spans, for the overlay's key (nexrad_overlay.
+    # Collector.key): the pane's hover marker stands on it.
+    cax._fb_scale = _scale_note(pstyle)
     return cb
+
+
+def _scale_note(pstyle):
+    """The numbers a drawn scale stands for: its bin edges (the bar gives
+    every bin the same height), which ends point, and the unit."""
+    return {"bounds": [float(b) for b in pstyle['bounds']],
+            "extend": pstyle.get('extend') or "neither",
+            "unit": pstyle.get('unit') or ""}
 
 
 # --------------------------------------------------------------------------
@@ -1857,7 +2049,7 @@ _FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc", "sw")
 
 def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
                      aspect=1.0, pane_h=None, overlay=False,
-                     vector_map=False, stamp=None, motion=None):
+                     vector_map=False, stamp=None, motion=None, smooth=False):
     """Cache slot for one panel frame. The wwa tag is part of the name:
     a frame with warning polygons baked on is a different picture from the
     same scan without them, and flipping the switch must not replay the
@@ -1865,7 +2057,11 @@ def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
     panes all draw one) and a reflectivity threshold."""
     if stamp is None:
         stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
-    tag = 'w' if wwa else 'nw'
+    # wt: its warnings are the ones in effect at its own scan, drawn as rims
+    # (2026-09-29). A 'w' frame wore the alerts of the minute its loop was
+    # drawn, filled and hatched; replayed, it would put a warning on a
+    # storm an hour before anyone issued it.
+    tag = 'wt' if wwa else 'nw'
     try:
         key = product_row(code)[2]
     except KeyError:
@@ -1905,6 +2101,10 @@ def panel_frame_path(icao, code, valid, wwa, view_km=None, threshold=None,
     # SRV: the storm motion taken out is part of the picture (_m240_35).
     if motion is not None:
         tag += f"_m{int(round(motion.dir_from))}_{int(round(motion.kt))}"
+    # _sm: drawn smoothed (render_ppi's smooth); flipping the rail's switch
+    # must not replay the other look. HHC and the VWP draw one way only.
+    if smooth and key != "hhc" and code.upper() != "NVW":
+        tag += "_sm"
     name = (nexrad_l2.slug(code) if nexrad_l2.is_l2(code) else code).lower()
     return os.path.join(panel_dir(icao, code),
                         f"{icao.lower()}_{name}_{stamp}_{tag}.png")
@@ -1916,7 +2116,7 @@ def _say(tag, *parts):
 
 def panel(icao, code, n, wwa=True, counties=True, view_km=None,
           threshold=None, aspect=1.0, pane_h=None, overlay=False,
-          vector_map=False, jobs=1, motion=None):
+          vector_map=False, jobs=1, motion=None, smooth=False):
     """Render the last N scans for the GUI's NEXRAD pane.
 
     Speaks one line per frame the moment it is ready (cached ones first,
@@ -1935,7 +2135,7 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
     (render_ppi's overlay_to) -- for a GUI that draws them itself, and
     `vector_map` the map's lines and towns as well (render_ppi's). `jobs`
     renders the loop behind its newest frame in that many forked workers
-    (_panel_render).
+    (_panel_render). `smooth` draws the gates smoothed (render_ppi's).
 
     At a TDWR the rail's WSR-88D code is translated (nexrad_sites.
     site_product): tilt 1 reflectivity is TZ0, and so on."""
@@ -1948,11 +2148,17 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
         return 0
     if code == "NVW":
         return _panel_vwp(icao, n)
+    if code == "NOWC":
+        return _panel_nowcast(icao, n, wwa=wwa, counties=counties,
+                              view_km=view_km, threshold=threshold,
+                              aspect=aspect, pane_h=pane_h, overlay=overlay,
+                              vector_map=vector_map, jobs=jobs, smooth=smooth)
     if nexrad_l2.is_l2(code):
         return _panel_l2(icao, code, n, wwa=wwa, counties=counties,
                          view_km=view_km, threshold=threshold, aspect=aspect,
                          pane_h=pane_h, overlay=overlay,
-                         vector_map=vector_map, jobs=jobs, motion=motion)
+                         vector_map=vector_map, jobs=jobs, motion=motion,
+                         smooth=smooth)
     try:
         files = recent_nexrad_files(icao, code, n)
     except FeedUnreachable as e:
@@ -1977,7 +2183,7 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
         out = panel_frame_path(icao, code, valid, bool(wwa),
                                view_km=view_km, threshold=threshold,
                                aspect=aspect, pane_h=pane_h, overlay=overlay,
-                               vector_map=vector_map)
+                               vector_map=vector_map, smooth=smooth)
         if os.path.exists(out) and os.path.getsize(out) > 0:
             _say("PANEL_FRAME", valid.isoformat() if valid else "?",
                  os.path.abspath(out))
@@ -1994,6 +2200,7 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
     # come in: a lane whose every download failed has nothing to draw them
     # on, and must not pull the national feed to find that out.
     wwa_job = None
+    since = min((v for v, *_ in todo if v is not None), default=None)
     if todo:
         _say("PANEL_NOTE", f"fetching {len(todo)} scans…")
         paths = {}
@@ -2009,7 +2216,7 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
                     failed = failed or e
                     continue
                 if wwa_job is None and wwa and _HAVE_WWA:
-                    wwa_job = _start_wwa_fetch(icao)
+                    wwa_job = _start_wwa_fetch(icao, since)
         ready = [(valid, paths[k], out)
                  for k, (valid, _f, _u, out) in enumerate(todo) if k in paths]
         if not ready:
@@ -2031,18 +2238,22 @@ def panel(icao, code, n, wwa=True, counties=True, view_km=None,
     with _loop_caches():
         served += _panel_render(icao, code, ready, panel_view_km, wwa,
                                 wwa_alerts, counties, threshold, aspect,
-                                pane_h, overlay, vector_map, jobs=jobs)
+                                pane_h, overlay, vector_map, jobs=jobs,
+                                smooth=smooth,
+                                live_from=_parse_valid(files[-1][0]))
     # The pane holds every frame just spoken, and decodes them lazily.
     _prune_cache(panel_dir(icao, code), suffix='.png', protect=served)
     _say("PANEL_DONE", len(served))
     return len(served)
 
 
-def _start_wwa_fetch(icao):
+def _start_wwa_fetch(icao, since=None):
     """The site's warnings, fetched on a thread from now: returns a call
-    that waits for them ([] on failure, or where the NWS issues none --
-    fetch_alerts reads the national feed, so a site abroad would pay for
-    it and keep nothing)."""
+    that waits for them -- a wwa_overlay.AlertTimeline reaching back to
+    `since`, the oldest frame to be drawn, so each frame can wear the
+    warnings of its own scan (_frame_alerts). [] on failure, or where the
+    NWS issues none: the feeds are national, so a site abroad would pay
+    for them and keep nothing."""
     _lat, _lon = SITES[icao][2], SITES[icao][3]
     extent = _degree_extent(_lat, _lon, 230.0)
     if not wwa_overlay.nws_alerts_can_reach(extent):
@@ -2051,8 +2262,8 @@ def _start_wwa_fetch(icao):
 
     def work():
         try:
-            box["alerts"], _ = wwa_overlay.fetch_alerts(
-                extent, winter=True, tiers=WWA_TIERS)
+            box["alerts"] = wwa_overlay.fetch_alert_timeline(
+                extent, since, winter=True, tiers=WWA_TIERS)
         except Exception as e:                           # noqa: BLE001
             log.warning("WWA fetch failed (%s); frames render without.", e)
     t = threading.Thread(target=work, name="panel-wwa", daemon=True)
@@ -2062,6 +2273,33 @@ def _start_wwa_fetch(icao):
         t.join()
         return box.get("alerts") or []
     return wait
+
+
+# How fresh a loop's newest scan must be to wear the warnings in effect as
+# it is drawn rather than at its scan (_frame_alerts).
+LIVE_EDGE_S = 15 * 60
+
+
+def _frame_alerts(alerts, valid, live_from=None):
+    """The alerts one frame wears. From a timeline (_start_wwa_fetch):
+    those in effect at the frame's scan, so a loop's polygons appear as
+    they were issued, change shape with each update and go when they were
+    cancelled or ran out (Evan, 2026-09-29: "the warnings should trail
+    with the loop"). The newest frame -- its scan at or after `live_from`
+    and under LIVE_EDGE_S old -- takes the moment it is drawn instead: a
+    tornado warning issued since that scan is on the picture now, not a
+    volume later, as on COD, whose newest image is drawn as its scan lands.
+    A plain list (or None) is every frame's, as before."""
+    at = getattr(alerts, "at", None)
+    if at is None:
+        return alerts
+    now = datetime.now(timezone.utc)
+    if valid is None:
+        return at(now)
+    if (live_from is not None and valid >= live_from
+            and (now - valid).total_seconds() <= LIVE_EDGE_S):
+        return at(now)
+    return at(valid)
 
 
 @contextlib.contextmanager
@@ -2087,7 +2325,7 @@ def _loop_caches():
 
 def _panel_render(icao, code, ready, panel_view_km, wwa, wwa_alerts,
                   counties, threshold, aspect, pane_h, overlay, vector_map,
-                  jobs=1):
+                  jobs=1, smooth=False, live_from=None):
     """panel()'s renders, newest scan first: each frame spoken as it lands.
     Returns the paths drawn.
 
@@ -2097,20 +2335,31 @@ def _panel_render(icao, code, ready, panel_view_km, wwa, wwa_alerts,
     `jobs` > 1 the rest are then drawn by that many workers forked off this
     process, which inherit all of that warm (a 24-scan loop was ~50 s one
     at a time after its first frame). Only this process speaks: a worker
-    hands its frame back and the lines stay whole."""
+    hands its frame back and the lines stay whole.
+
+    Each frame wears its own moment's warnings (_frame_alerts, `live_from`
+    its newest scan), picked here before any worker is forked, so the
+    zone unions behind them are made once."""
     tasks = list(reversed(ready))
     n = len(tasks)
     served = []
+    picked = {}
+
+    def alerts_for(valid):
+        if valid not in picked:
+            picked[valid] = _frame_alerts(wwa_alerts, valid, live_from)
+        return picked[valid]
 
     def one(valid, nids, out):
         tmp = out + ".tmp.png"
         try:
-            render_ppi(nids, icao, code, tmp, wwa=wwa, wwa_alerts=wwa_alerts,
+            render_ppi(nids, icao, code, tmp, wwa=wwa,
+                       wwa_alerts=alerts_for(valid),
                        counties=counties, style="simple", dpi=PANEL_DPI,
                        view_km=panel_view_km, threshold=threshold,
                        aspect=aspect, pane_h=pane_h, layers_to=out,
                        overlay_to=out if overlay else None,
-                       vector_map=overlay and vector_map)
+                       vector_map=overlay and vector_map, smooth=smooth)
             os.replace(tmp, out)
         except Exception as e:                           # noqa: BLE001
             log.warning("panel frame failed (%s); skipping.", e)
@@ -2141,6 +2390,8 @@ def _panel_render(icao, code, ready, panel_view_km, wwa, wwa_alerts,
     rest = tasks[k:] if k < n else []
     if not rest:
         return served
+    for valid, _nids, _out in rest:
+        alerts_for(valid)
     global _POOL_ONE
     _POOL_ONE = lambda i: one(*rest[i])                  # noqa: E731
     try:
@@ -2240,13 +2491,119 @@ def _l2_motion(icao, spec, when):
         return None
 
 
+NOWCAST_SCANS = 5
+
+
+def _panel_nowcast(icao, n, wwa=True, counties=True, view_km=None,
+                   threshold=None, aspect=1.0, pane_h=None, overlay=False,
+                   vector_map=False, jobs=1, smooth=False):
+    """panel() for NOWC: the newest NOWCAST_SCANS reflectivity scans
+    fetched (the ones the N0B loop has, mostly), nexrad_nowcast run over
+    them, and one frame a lead (5 to 60 min) drawn by the same render_ppi,
+    cache slots, overlay and threshold layers as a scan -- each wearing
+    the warnings in effect at ITS time. Frames are keyed by the scan they
+    start from, so a loop asked again before a new scan replays."""
+    import nexrad_nowcast
+    try:
+        files = recent_nexrad_files(icao, "N0B", NOWCAST_SCANS)
+    except FeedUnreachable as e:
+        _say("PANEL_ERROR", str(e))
+        _say("PANEL_DONE", 0)
+        return 0
+    if not files:
+        _say("PANEL_ERROR", _no_files_note(icao, "N0B"))
+        _say("PANEL_DONE", 0)
+        return 0
+    files = [(f, u) for f, u in files if _parse_valid(f) is not None]
+    files.sort(key=lambda fu: _parse_valid(fu[0]))
+    base = _parse_valid(files[-1][0])
+    leads = list(nexrad_nowcast.LEADS_MIN)
+    if n and 0 < int(n) < len(leads):
+        leads = leads[:int(n)]
+
+    def slot(lead):
+        return panel_frame_path(
+            icao, "NOWC", base + timedelta(minutes=lead), bool(wwa),
+            view_km=view_km, threshold=threshold, aspect=aspect,
+            pane_h=pane_h, overlay=overlay, vector_map=vector_map,
+            stamp=base.strftime('%Y%m%d_%H%M') + f"_f{lead:02d}",
+            smooth=smooth)
+    served = []
+    todo = []
+    for lead in leads:
+        out = slot(lead)
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            _say("PANEL_FRAME", (base + timedelta(minutes=lead)).isoformat(),
+                 os.path.abspath(out))
+            served.append(out)
+        else:
+            todo.append((lead, out))
+    if not todo:
+        _say("PANEL_DONE", len(served))
+        return len(served)
+    _say("PANEL_NOTE", f"fetching {len(files)} scans for the nowcast…")
+    scans = []
+    failed = None
+    with ThreadPoolExecutor(max_workers=min(8, len(files))) as ex:
+        futs = {ex.submit(download_nids, url, fname, icao, "N0B"): fname
+                for fname, url in files}
+        for fut in as_completed(futs):
+            fname = futs[fut]
+            try:
+                path = fut.result()
+                radial = read_level3(path)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("nowcast scan %s: %s", fname, e)
+                failed = failed or e
+                continue
+            if radial.get("kind") != "radial":
+                continue
+            scans.append((_parse_valid(fname), radial))
+    if not scans:
+        _say("PANEL_ERROR", "no reflectivity scan could be read for the "
+             f"nowcast ({_fetch_why(failed)})")
+        _say("PANEL_DONE", len(served))
+        return len(served)
+    _say("PANEL_NOTE", f"reading the motion of {len(scans)} scans…")
+    frames, info = nexrad_nowcast.nowcast(scans, leads=[l for l, _o in todo])
+    if info.get("still"):
+        _say("PANEL_NOTE", "no motion to read: the newest scan is carried "
+             "unmoved")
+    elif info.get("motion"):
+        d, kt = info["motion"]
+        _say("PANEL_NOTE", f"storms from {d:03.0f}° at {kt:.0f} kt")
+    wwa_alerts = None
+    if wwa and _HAVE_WWA:
+        with contextlib.suppress(Exception):
+            wwa_alerts = _start_wwa_fetch(icao, base)()
+    outs = dict(todo)
+    ready = [(valid, NowcastJob(radial),
+              outs[int(round((valid - base).total_seconds() / 60.0))])
+             for valid, radial in frames]
+    with _loop_caches():
+        served += _panel_render(icao, "NOWC", ready, view_km, wwa,
+                                wwa_alerts, counties, threshold, aspect,
+                                pane_h, overlay, vector_map, jobs=jobs,
+                                smooth=smooth, live_from=base)
+    _say("PANEL_DONE", len(served))
+    return len(served)
+
+
 def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
               threshold=None, aspect=1.0, pane_h=None, overlay=False,
-              vector_map=False, jobs=1, motion=None):
-    """panel() for a Level II code (L2VEL@0.5): the last N volumes off the
-    AWS buckets, each fetched from its front only as far as the cut that
-    holds the moment at that tilt, and drawn by the same render_ppi, cache
-    slots, overlay and threshold layers as a Level III loop.
+              vector_map=False, jobs=1, motion=None, smooth=False):
+    """panel() for a Level II code (L2VEL@0.5): the last N passes of the
+    tilt off the AWS buckets, each volume fetched from its front only as
+    far as its last cut that holds the moment at that tilt, and drawn by
+    the same render_ppi, cache slots, overlay and threshold layers as a
+    Level III loop.
+
+    A volume gives a frame for EVERY pass of the tilt (nexrad_l2.tilt_cuts):
+    with SAILS the radar comes back down to 0.5 mid-volume, Level III sends
+    each pass as its own N0B, and a loop that drew only the first ran at
+    half their pace (Evan, 2026-09-30: velocity "only updates every 2
+    reflectivity updates"). N frames is N passes, so SAILS halves the
+    volumes fetched; the first pass keeps the volume's old cache slot.
 
     A frame's time is its cut's own start, not the volume's: a 19.5 deg
     cut comes four minutes after the volume's 0.5, and the linked panes
@@ -2285,21 +2642,76 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
     else:
         motion = None
 
-    todo, served = [], []
+    base = l2_base(moment)
+    stamp0 = '%Y%m%d_%H%M%S'
+
+    def cuts_of(idx):
+        """The cuts a volume gives frames for: every pass of the tilt
+        (nexrad_l2.tilt_cuts -- SAILS goes back to 0.5 mid-volume), or the
+        whole volume (None) for a column product."""
+        return [None] if column else nexrad_l2.tilt_cuts(idx, base, tilt)
+
+    def frame_out(ref, el, first):
+        # The first pass keeps the slot a volume's one frame always had,
+        # so a loop drawn before SAILS passes were is still replayed.
+        stamp = ref.valid.strftime(stamp0)
+        if not first:
+            stamp += f"_c{el}"
+        return panel_frame_path(icao, code, ref.valid, bool(wwa),
+                                view_km=view_km, threshold=threshold,
+                                aspect=aspect, pane_h=pane_h, overlay=overlay,
+                                vector_map=vector_map, stamp=stamp,
+                                motion=motion, smooth=smooth)
+
+    def cut_time(idx, el, ref):
+        c = idx.get("cuts", {}).get(str(el)) if el is not None else None
+        if c and c.get("t0"):
+            return datetime.fromtimestamp(c["t0"] / 1000.0, tz=timezone.utc)
+        return ref.valid
+
+    # A loop of n frames is n passes of the tilt, as a Level III loop is n
+    # products: with SAILS that is half as many volumes. How many passes a
+    # volume makes is read off the newest one already on disk.
+    def per_volume(refs):
+        for ref in reversed(refs):
+            idx = nexrad_l2.Volume(ref).index()
+            if idx.get("plan"):
+                return max(1, len(cuts_of(idx)))
+        return 1
+
+    def trim(refs, k):
+        """The newest volumes that hold n passes at k a volume, and one
+        more: the one the radar is scanning may have made only its first."""
+        if k <= 1:
+            return refs
+        need = -(-n // k) + 1
+        return refs[-need:]
+
+    vols = trim(vols, per_volume(vols))
+
+    todo, served, known = [], [], []
     for ref in vols:
         vol = nexrad_l2.Volume(ref)
-        out = panel_frame_path(icao, code, ref.valid, bool(wwa),
-                               view_km=view_km, threshold=threshold,
-                               aspect=aspect, pane_h=pane_h, overlay=overlay,
-                               vector_map=vector_map,
-                               stamp=ref.valid.strftime('%Y%m%d_%H%M%S'),
-                               motion=motion)
-        if os.path.exists(out) and os.path.getsize(out) > 0:
-            valid = _l2_cut_time(vol, moment, tilt) or ref.valid
-            _say("PANEL_FRAME", valid.isoformat(), os.path.abspath(out))
-            served.append(out)
-        else:
-            todo.append((ref, vol, out))
+        idx = vol.index()
+        if not (idx.get("plan") or idx.get("complete")):
+            todo.append((ref, vol))
+            continue
+        els = cuts_of(idx)
+        if not els:
+            todo.append((ref, vol))
+            continue
+        missing = False
+        for k, el in enumerate(els):
+            out = frame_out(ref, el, k == 0)
+            if os.path.exists(out) and os.path.getsize(out) > 0:
+                valid = cut_time(idx, el, ref)
+                _say("PANEL_FRAME", valid.isoformat(), os.path.abspath(out))
+                served.append(out)
+                known.append(valid)
+            else:
+                missing = True
+        if missing:
+            todo.append((ref, vol))
 
     wwa_job = None
     no_cut = []
@@ -2307,46 +2719,75 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
     n_ready = 0
 
     def get(item):
-        ref, vol, _out = item
+        """A volume fetched through its last pass of the tilt (as far as
+        the radar has got, for the one it is scanning): [(valid, el, drawn
+        already)] of the passes complete, and its index."""
+        ref, vol = item
         if column:
             # Every tilt of the volume: whole, or nothing yet.
             idx = vol.fetch()
             if not idx.get("complete"):
-                return None, None
-            return ref.valid, idx
-        el, idx = vol.ensure_cut(l2_base(moment), tilt)
+                return [], None
+            return [(ref.valid, None, False)], idx
+        el, idx = vol.ensure_cut(base, tilt)
         if el is None:
             return None, idx
-        c = idx["cuts"].get(str(el))
-        if not c or not (c["end"] or idx.get("complete")):
-            return None, None              # live: the radar is not there yet
-        return datetime.fromtimestamp(c["t0"] / 1000.0, tz=timezone.utc), idx
+        els = cuts_of(idx)
+        last = els[-1]
+        if not nexrad_l2.cut_done(idx, last):
+            idx = vol.fetch(stop=lambda i: nexrad_l2.cut_done(i, last))
+        got = []
+        for k, e in enumerate(els):
+            c = idx["cuts"].get(str(e))
+            if not c or not (c["end"] or idx.get("complete")):
+                continue                   # live: the radar is not there yet
+            out = frame_out(ref, e, k == 0)
+            got.append((cut_time(idx, e, ref), e,
+                        os.path.exists(out) and os.path.getsize(out) > 0))
+        return got, idx
 
     def collect(pairs):
         """(item, future-or-result) -> ready tuples, newest last."""
         nonlocal wwa_job
         got = []
-        for (ref, vol, out), res in pairs:
+        for (ref, vol), res in pairs:
             try:
-                valid, idx = res.result() if hasattr(res, "result") else res
+                cuts, idx = res.result() if hasattr(res, "result") else res
             except Exception as e:                       # noqa: BLE001
                 log.warning("Level II fetch %s failed: %s", ref.key, e)
                 failed.append(e)
                 continue
-            if valid is None:
+            if cuts is None:
                 if idx is not None:
                     no_cut.append(idx)
                 continue
-            got.append((valid, L2Job(vol, moment, tilt, motion), out))
-            if wwa_job is None and wwa and _HAVE_WWA:
-                wwa_job = _start_wwa_fetch(icao)
+            for valid, el, drawn in cuts:
+                first = el is None or el == (cuts_of(idx) or [el])[0]
+                out = frame_out(ref, el, first)
+                if drawn:
+                    if out not in served:
+                        # Its index was gone (pruned), its frame was not.
+                        _say("PANEL_FRAME", valid.isoformat(),
+                             os.path.abspath(out))
+                        served.append(out)
+                        known.append(valid)
+                    continue
+                got.append((valid, L2Job(vol, moment, tilt, motion, el=el),
+                            out))
+            if got and wwa_job is None and wwa and _HAVE_WWA:
+                wwa_job = _start_wwa_fetch(
+                    icao, min(r.valid for r, _v in todo))
         return sorted(got, key=lambda r: r[0])
 
     def draw(ready, wwa_alerts, jobs):
+        # The live edge is the newest frame the loop will hold, drawn now
+        # or replayed.
+        live = max(known + [v for v, _j, _o in ready], default=None)
         with _loop_caches():
             return _panel_render(icao, code, ready, view_km, wwa, wwa_alerts,
                                  counties, threshold, aspect, pane_h, overlay,
-                                 vector_map, jobs=jobs)
+                                 vector_map, jobs=jobs, smooth=smooth,
+                                 live_from=live)
 
     if todo:
         _say("PANEL_NOTE", f"fetching {len(todo)} Level II volumes"
@@ -2363,6 +2804,12 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
             except Exception as e:                       # noqa: BLE001
                 res = e
             first = collect([(item, _Done(res))])
+            if not isinstance(res, Exception) and res[1] is not None \
+                    and res[1].get("plan"):
+                # Now the plan is known: only as many volumes as n passes.
+                k = max(1, len(cuts_of(res[1])))
+                keep = {r.key for r in trim(vols, k)}
+                rest = [it for it in rest if it[0].key in keep]
         ex = ThreadPoolExecutor(max_workers=min(6, max(1, len(rest))))
         futs = [(item, ex.submit(get, item)) for item in rest]
         wwa_alerts = None
@@ -2374,6 +2821,7 @@ def _panel_l2(icao, code, n, wwa=True, counties=True, view_km=None,
                 got = draw(first, wwa_alerts, 1)
                 served += got
                 n_ready += len(first)
+                known.extend(v for v, _j, _o in first)
             ready = collect(futs)
         finally:
             ex.shutdown(wait=True)
@@ -2467,7 +2915,7 @@ def _panel_vwp(icao, n):
 # the GUI flip-player picks these up with zero new wiring.
 # --------------------------------------------------------------------------
 def render_frame(icao, code, out_path, wwa=True, counties=True,
-                 style="simple", threshold=None, motion=None):
+                 style="simple", threshold=None, motion=None, smooth=False):
     if nexrad_l2.is_l2(code):
         moment, tilt = nexrad_l2.parse_code(code)
         refs = nexrad_l2.recent_volumes(icao, 3)
@@ -2488,7 +2936,7 @@ def render_frame(icao, code, out_path, wwa=True, counties=True,
                 continue
             return render_ppi(job, icao, code, out_path, wwa=wwa,
                               counties=counties, style=style,
-                              threshold=threshold)
+                              threshold=threshold, smooth=smooth)
         where = "complete volume" if tilt is None else f"{tilt:g}° cut"
         raise RuntimeError(f"no {moment} from a {where} in {icao}'s newest "
                            "Level II volumes")
@@ -2498,7 +2946,7 @@ def render_frame(icao, code, out_path, wwa=True, counties=True,
     fname, url = files[-1]
     path = download_nids(url, fname, icao, code)
     return render_ppi(path, icao, code, out_path, wwa=wwa, counties=counties,
-                      style=style, threshold=threshold)
+                      style=style, threshold=threshold, smooth=smooth)
 
 
 def _render_frame_task(payload):
@@ -2509,29 +2957,21 @@ def _render_frame_task(payload):
                    wwa_alerts=payload['wwa_alerts'],
                    counties=payload['counties'],
                    style=payload.get('style', 'simple'),
-                   threshold=payload.get('threshold'))
+                   threshold=payload.get('threshold'),
+                   smooth=bool(payload.get('smooth')))
         return payload['i'], payload['out'], None
     except Exception as e:                               # noqa: BLE001
         return payload['i'], None, str(e)
 
 
 def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
-            counties=True, style="simple", threshold=None):
+            counties=True, style="simple", threshold=None, smooth=False):
     icao = icao.upper()
     n_frames = max(2, min(max(IMAGE_COUNTS), int(n_frames)))
     fps = max(1, int(fps))
     _lat, _lon = SITES[icao][2], SITES[icao][3]
     extent_deg = _degree_extent(_lat, _lon, 230.0)
     warm_terrain_cache(extent_deg)
-
-    wwa_alerts = None
-    if wwa and _HAVE_WWA:
-        try:
-            wwa_alerts, _ = wwa_overlay.fetch_alerts(extent_deg, winter=True,
-                                                     tiers=WWA_TIERS)
-        except Exception as e:                           # noqa: BLE001
-            log.warning("WWA fetch failed (%s); loop renders without.", e)
-            wwa_alerts = []
 
     run_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     base_tag = f"{icao.lower()}_{code.lower()}_{run_stamp}"
@@ -2545,6 +2985,18 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
             f"Animation needs >=2 scans; THREDDS listed only {len(files)} "
             f"{code} files for {icao}.")
 
+    # Each frame wears the warnings of its own scan (_frame_alerts).
+    valids = [_parse_valid(fn) for fn, _u in files]
+    wwa_alerts = None
+    if wwa and _HAVE_WWA:
+        try:
+            wwa_alerts = wwa_overlay.fetch_alert_timeline(
+                extent_deg, min((v for v in valids if v), default=None),
+                winter=True, tiers=WWA_TIERS)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("WWA fetch failed (%s); loop renders without.", e)
+            wwa_alerts = []
+
     _emit(0.03, f"Downloading {len(files)} scans...")
     paths = {}
     with ThreadPoolExecutor(max_workers=min(8, len(files))) as ex:
@@ -2556,8 +3008,10 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
     n = len(files)
     payloads = [dict(i=i, path=paths[i], icao=icao, code=code,
                      out=os.path.join(run_dir, f"_off_{i:03d}.png"),
-                     wwa=wwa, wwa_alerts=wwa_alerts, counties=counties,
-                     style=style, threshold=threshold)
+                     wwa=wwa, wwa_alerts=_frame_alerts(wwa_alerts, valids[i],
+                                                       valids[-1]),
+                     counties=counties, style=style, threshold=threshold,
+                     smooth=smooth)
                 for i in range(n)]
     rendered = {}
     workers = _radar_worker_count(n)
@@ -2592,8 +3046,8 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
             i = p['i']
             try:
                 render_ppi(p['path'], icao, code, p['out'], wwa=wwa,
-                           wwa_alerts=wwa_alerts, counties=counties,
-                           style=style, threshold=threshold)
+                           wwa_alerts=p['wwa_alerts'], counties=counties,
+                           style=style, threshold=threshold, smooth=smooth)
                 rendered[i] = p['out']
             except Exception as e:                       # noqa: BLE001
                 log.warning("Frame %d failed (%s); skipping.", i, e)
@@ -2698,6 +3152,10 @@ def main(argv=None):
     p.add_argument('--threshold', type=float, default=None,
                    help="Hide gates below this value, in the product's own "
                         "unit (velocity by magnitude; HHC and VWP ignore it)")
+    p.add_argument('--smooth', action='store_true',
+                   help="Draw the gates smoothed -- resampled onto the "
+                        "frame's pixels, bilinear between gate centers -- "
+                        "instead of one flat block each (HHC stays blocky)")
     p.add_argument('--aspect', type=float, default=1.0,
                    help="--panel: frame width over height (the GUI pane's "
                         "shape); the same ground area, drawn wider")
@@ -2793,7 +3251,7 @@ def main(argv=None):
                   view_km=args.view_km, threshold=args.threshold,
                   aspect=args.aspect, pane_h=args.pane_h,
                   overlay=args.overlay, vector_map=args.vector_map,
-                  jobs=args.jobs, motion=args.motion)
+                  jobs=args.jobs, motion=args.motion, smooth=args.smooth)
             return 0
         if site_product(icao, code) is None:
             raise RuntimeError(_no_product_note(icao, code))
@@ -2818,7 +3276,7 @@ def main(argv=None):
             animate(icao, code, out_dir, n_frames=args.frames, fps=args.fps,
                     make_mp4=not args.no_mp4, wwa=args.wwa,
                     counties=args.counties, style=args.style,
-                    threshold=args.threshold)
+                    threshold=args.threshold, smooth=args.smooth)
             return 0
         out = args.out or os.path.join(
             fb_paths.output_dir("radar_nexrad"),
@@ -2827,7 +3285,7 @@ def main(argv=None):
             ".png")
         render_frame(icao, code, out, wwa=args.wwa, counties=args.counties,
                      style=args.style, threshold=args.threshold,
-                     motion=args.motion)
+                     motion=args.motion, smooth=args.smooth)
     except Exception as e:                               # noqa: BLE001
         log.error("Failed to render NEXRAD frame: %s", e)
         return 1

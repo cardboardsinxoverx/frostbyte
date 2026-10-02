@@ -98,6 +98,21 @@ def test_the_recon_row_and_the_line_say_the_same_thing():
         == "nothing"
 
 
+def test_the_shear_rows_and_their_lines_say_the_same_thing():
+    """The invest shear trend and forecast (2026-09-28): same contract, same
+    code, one string for each reason."""
+    import fb_trop_auto
+    import tc_diagnostics
+    import tc_shear_fcst
+    assert fb_trop_auto.NOTHING_SAID["diag"] == tc_diagnostics.NOTHING_SAID
+    assert (fb_trop_auto.NOTHING_SAID["shearfcst"]
+            == tc_shear_fcst.NOTHING_SAID)
+    assert tc_diagnostics.EXIT_NOTHING == fb_trop_auto.EXIT_NOTHING
+    for key in ("diag:WP932026", "shearfcst:WP932026"):
+        assert fb_trop_auto.outcome(key, fb_trop_auto.EXIT_NOTHING) \
+            == "nothing"
+
+
 # ---------------------------------------------------------------------------
 # The readers
 # ---------------------------------------------------------------------------

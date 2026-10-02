@@ -131,6 +131,13 @@ MICROWAVE_PRODUCTS = "89,165,37,89pct,color37,ascat"
 # clock for "has anyone been tasked yet".
 REFRESH_RECON_NOTHING_S = 6 * 3600
 
+# An invest with no track posted anywhere yet (the shear trend and forecast;
+# see tc_diagnostics.EXIT_NOTHING). The first best track or tracker run can
+# land at any hour, and the look is cheap -- a b-deck and an a-deck -- so it
+# is asked hourly rather than on the six-hour diagnostic window, which would
+# leave a new invest's charts up to six hours behind its first track.
+REFRESH_NO_TRACK_S = 60 * 60
+
 # After a run that produced nothing this planner can see, how long before the
 # key is offered again. Success is held off for the product's own refresh
 # window; a failure gets a shorter leash so a dropped connection costs one
@@ -181,7 +188,10 @@ BASIN_ROWS = ("outlook", "shear", "sst", "waves", "ace",
 # "failed".
 EXIT_NOTHING = 10
 NOTHING_SAID = {"recon": "no aircraft has flown it",
-                "microwave": "no ATMS pass has seen it yet"}
+                "microwave": "no ATMS pass has seen it yet",
+                # tc_diagnostics.NOTHING_SAID / tc_shear_fcst.NOTHING_SAID
+                "diag": "no best track posted for it yet",
+                "shearfcst": "no forecast track for it yet"}
 
 
 def outcome(key, code):
@@ -786,14 +796,14 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
         _add(f"diag:{sid}", f"Shear trend · {pretty}", "diag",
              "tc_diag", ["shear", sid],
              [os.path.join("tc_diagnostics", "*", f"tc_shear_{sid}.png")],
-             REFRESH_DIAG_S, band + 2)
+             REFRESH_DIAG_S, band + 2, nothing_refresh_s=REFRESH_NO_TRACK_S)
 
         # Its forward half (2026-09-24): SHIPS + GFS + ECMWF IFS/AIFS shear
         # along the official track. Rides the model cycle like the trend.
         _add(f"shearfcst:{sid}", f"Shear forecast · {pretty}", "shearfcst",
              "tc_diag", ["shearfcst", sid],
              [os.path.join("tc_diagnostics", "*", f"tc_shearfcst_{sid}.png")],
-             REFRESH_DIAG_S, band + 2)
+             REFRESH_DIAG_S, band + 2, nothing_refresh_s=REFRESH_NO_TRACK_S)
 
         # Invests get no discussion: there is no official forecast to reason
         # about, which is the whole substance of the product.

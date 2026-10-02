@@ -218,6 +218,21 @@ def test_a_pick_builds_the_chart_on_screen_at_once(owner):
     assert owner._ana_state()[0] == "building"
 
 
+def test_the_queued_sentence_does_not_name_the_same_chart_twice(owner):
+    """The lane is on this product for another sector or row: the keys
+    differ, the names do not, and "Rendering Surface Analysis first; Surface
+    Analysis is next" read as a stammer (Evan's screen, 2026-10-01)."""
+    owner._ana_aim()
+    busy = dict(owner._ana_spec_now)
+    owner._ana_spec_now = dict(busy, key=busy["key"] + " --sector se")
+    word, said = owner._ana_state()
+    assert word == "queued"
+    assert said == "Rendering another 300 mb Wind Speed first; this one is next."
+    owner._ana_spec_now = dict(busy, key="other", label="500 mb Wind Speed")
+    assert owner._ana_state()[1] == ("Rendering 500 mb Wind Speed first; "
+                                     "300 mb Wind Speed is next.")
+
+
 def test_a_click_builds_with_the_switch_off_but_the_walk_does_not(owner, tmp_path):
     owner.fan_prebuild_enabled = False
     owner._ana_tick()
@@ -384,6 +399,83 @@ def test_the_walk_is_the_whole_catalog_not_just_the_open_group(owner):
              for i in range(owner.eu_map_type.count())]
     assert "Far Chart" not in items and owner.moves == []
     assert owner.eu_map_type.currentText() == "300 mb Wind Speed"
+
+
+class UsPage(Page):
+    def _region_spec(self):
+        return ("conus", "CONUS", "CONUS")
+
+
+class UsOwner(Owner):
+    """The United States row, whose catalog moves with its SECTOR: RAP's
+    whole list inside the CONUS box, the GFS adapter's shorter one on
+    Alaska, Hawaii, Puerto Rico and the overview. The real
+    _analysis_row_groups decides which, borrowed like the lane methods."""
+    _MESO_MENU_ROWS = {"conus": ("conus_map_group", "conus_map_type",
+                                 "on_run_conus")}
+    _ANA_POLAR_SCRIPT = G.WeatherLauncherApp._ANA_POLAR_SCRIPT
+    for _n in ("_analysis_row_groups", "_ana_is_polar"):
+        locals()[_n] = G.WeatherLauncherApp.__dict__[_n]
+    del _n
+    RAP_ONLY = {"700-500 mb Lapse Rate": "lr75",
+                "Sfc-6 km Bulk Shear": "shear6"}
+    BOTH = {"300 mb Wind Speed": "wind300", "Surface Analysis (MSLP)": "mslp"}
+
+    def __init__(self):
+        super().__init__()
+        self.model_browser = UsPage()
+        self.conus_map_group = QComboBox(self)
+        self.conus_map_group.addItems(["Upper Air"])
+        self.conus_map_type = QComboBox(self)
+        self.conus_map_type.addItems(["300 mb Wind Speed"])
+        self.conus_sector = QComboBox(self)
+        self.conus_sector.addItems(["CONUS", "Alaska"])
+        self._conus_groups = {
+            "conus": {"Upper Air": ["300 mb Wind Speed",
+                                    "700-500 mb Lapse Rate"],
+                      "Surface": ["Surface Analysis (MSLP)"],
+                      "Wind Shear": ["Sfc-6 km Bulk Shear"]},
+            "us": {"Upper Air": ["300 mb Wind Speed"],
+                   "Surface": ["Surface Analysis (MSLP)"]}}
+        # The TABLE of what the row can hold is RAP's, as the launcher's is.
+        self._meso_row_groups = {"conus": self._conus_groups["conus"]}
+
+    def set_sector(self, name):
+        """The sector moves and the combo is put on the open group of the
+        catalog it now offers, as _swap_row_catalog does on the real row."""
+        self.conus_sector.setCurrentText(name)
+        self.conus_map_type.clear()
+        self.conus_map_type.addItems(
+            self._analysis_row_groups("conus")["Upper Air"])
+
+    def on_run_conus(self):
+        # Like the real handler: outside the box, ANY pick goes to the
+        # adapter with the same subcommand name, and the adapter's argparse
+        # is the first thing to say it has no such chart.
+        name = self.conus_map_type.currentText()
+        sub = {**self.RAP_ONLY, **self.BOTH}[name]
+        script = ("us_weather_maps.py"
+                  if G.us_sector_key(self.conus_sector.currentText())
+                  else "weather_maps.py")
+        self._spawn_job(["py", script, sub], output_image_name="DYNAMIC_CONUS")
+
+
+def test_a_us_sector_outside_the_box_walks_the_adapters_list_not_raps(
+        app, tmp_path, monkeypatch):
+    """Sept. 20-27: 938 lanes died on us_weather_maps.py "invalid choice"
+    (98 RAP-only charts: lapse rates, the shear ladder, outlooks, WWA...)
+    because the walk read the row's static CONUS table while its sector was
+    Alaska. It must walk what the row offers NOW."""
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path))
+    o = UsOwner()
+    o.set_sector("Alaska")
+    asked = [(c["command"][1], c["label"]) for c in o._ana_candidates()]
+    assert asked == [("us_weather_maps.py", "300 mb Wind Speed"),
+                     ("us_weather_maps.py", "Surface Analysis (MSLP)")], asked
+    # Back inside the box the whole RAP list is walked again.
+    o.set_sector("CONUS")
+    labels = {c["label"] for c in o._ana_candidates()}
+    assert set(o.RAP_ONLY) <= labels
 
 
 # ---------------------------------------------------------------------------

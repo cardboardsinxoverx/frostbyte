@@ -401,7 +401,8 @@ def test_a_probability_chart_draws_the_members_share(F, monkeypatch):
     monkeypatch.setattr(F, '_open_chart', lambda: (object(), _Ax(), None))
     monkeypatch.setattr(F, '_glass_cbar', lambda *a, **k: None)
     monkeypatch.setattr(F, '_finish_chart',
-                        lambda fig, ax, tray, title, tag, src_line=None:
+                        lambda fig, ax, tray, title, tag, src_line=None,
+                        stamps=None:
                         drawn.update(title=title, tag=tag, src=src_line))
     F.run_probqpf1()
     assert drawn['qty'] == 'qpf24' and drawn['fhr'] == 48
@@ -435,7 +436,8 @@ def test_the_mean_and_spread_charts_draw_off_the_members(F, monkeypatch):
     monkeypatch.setattr(F, '_open_chart', lambda: (object(), _Ax(), None))
     monkeypatch.setattr(F, '_glass_cbar', lambda *a, **k: None)
     monkeypatch.setattr(F, '_finish_chart',
-                        lambda fig, ax, tray, title, tag, src_line=None:
+                        lambda fig, ax, tray, title, tag, src_line=None,
+                        stamps=None:
                         drawn.append((title, tag, src_line)))
     F.run_spreadmslp()
     F.run_spreadqpf()

@@ -183,9 +183,19 @@ DEFAULT_SECONDS = (
     ("meso_globe", 0.5, 2.0),
     ("charts", 0.5, 2.0),
     ("storm_globe", 1.0, 3.0),
-    ("world_base", 5.0, 120.0),
-    ("sky", 8.0, 30.0),
+    # Measured cold on Evan's box: the world base 135-137 s, the sky 42-75 s
+    # (its leash). The old 120 and 30 left the sky a sliver at 99%.
+    ("world_base", 5.0, 135.0),
+    ("sky", 8.0, 60.0),
 )
+
+# Waits that are cold TOGETHER. A relaunch opens on the world base and on the
+# last sky from disk under one two-hour horizon (fb_globe_overlays.
+# PREWARM_BOOT_FRESH_S, frostbyte_gui.GLOBE_OVERLAY_ADOPT_S), so a boot that
+# has to wait for the base is a boot that will wait for the sky -- planning the
+# sky at its usual near-zero while the base fetches gave the base the whole
+# bar and parked the sky's minute at 99%.
+COLD_TOGETHER = {"world_base": ("sky",)}
 
 _LEDGER_NAME = "boot_timings.json"
 _EMA = 0.5          # weight of the newest boot: follows a changed machine fast
@@ -239,12 +249,23 @@ class _Ledger:
             return self.active[key]
         return self.mean.get(key, 1.0)
 
-    def after(self, key, seen):
-        """Seconds still expected past `key`, for stages not yet run."""
+    def after(self, key, seen, waiting=False):
+        """Seconds still expected past `key`, for stages not yet run.
+
+        A wait still to come is planned at its typical cost -- zero, mostly,
+        on a machine whose cache is warm -- except where this boot is known to
+        be cold: on a machine's first boot every wait really waits, and a
+        `key` that is `waiting` brings its COLD_TOGETHER partners with it."""
         order = self.order
         if key in order:
             order = order[order.index(key) + 1:]
-        return sum(self.mean.get(k, 0.0) for k in order if k not in seen)
+        if not self.measured:
+            cold = set(self.active)
+        else:
+            cold = set(COLD_TOGETHER.get(key, ())) if waiting else set()
+        return sum(self.active[k] if (k in cold and self.active.get(k))
+                   else self.mean.get(k, 0.0)
+                   for k in order if k not in seen)
 
     def record(self, runs):
         """Fold one boot's (key, seconds, waited) runs in and write the file.
@@ -592,6 +613,17 @@ class BootWindow(QWidget):
         return self._bar.value() / float(self._BAR_MAX)
 
 
+def _lastrun(name, *args):
+    """Tell fb_lastrun (the record the NEXT launch reads to learn how far this
+    one got). Looked up, not imported: this module stays import-light."""
+    mod = sys.modules.get("fb_lastrun")
+    if mod is not None:
+        try:
+            getattr(mod, name)(*args)
+        except Exception:
+            pass
+
+
 class Boot:
     """The boot sequence's handle: a window, a bar, and a budget.
 
@@ -619,7 +651,7 @@ class Boot:
         self._waited = False
         self._lo = self._hi = 0.0    # its share of the bar
         self._progress = None        # a counted stage's own 0..1, if pushed
-        self._open("startup", waiting=False)
+        self._open("startup", waiting=False, text="Starting")
 
     # -- the plan -------------------------------------------------------------
     def _close(self):
@@ -632,15 +664,17 @@ class Boot:
             self._key = None
             self._set(self._hi)
 
-    def _open(self, key, waiting):
+    def _open(self, key, waiting, text=None):
         """Start stage `key` and give it its share of what is left of the bar:
-        its own expected seconds against those of every stage still to come."""
+        its own expected seconds against those of every stage still to come.
+        Also where a launch that dies from here on says how far it got."""
+        _lastrun("stage", key, text)
         self._close()
         self._key, self._t, self._waited = key, time.monotonic(), waiting
         self._seen.add(key)
         lo = self._frac()
         own = self.ledger.expected(key, waiting)
-        rest = self.ledger.after(key, self._seen)
+        rest = self.ledger.after(key, self._seen, waiting)
         share = own / (own + rest) if own + rest > 0 else 1.0
         # Never the whole of what is left while more is to come: finish()
         # is the only thing that fills the bar.
@@ -673,7 +707,7 @@ class Boot:
         key = key or text
         try:
             if key != self._key:
-                self._open(key, waiting=False)
+                self._open(key, waiting=False, text=text)
             self.win.set_stage(text, detail)
             self._pump()
         except Exception:
@@ -724,7 +758,7 @@ class Boot:
             return False
 
         self._progress = None
-        self._open(key, waiting=True)
+        self._open(key, waiting=True, text=text)
         try:
             self.win.set_stage(text, detail)
             self._pump()
@@ -820,6 +854,7 @@ class Boot:
             except Exception:
                 pass
         if getattr(self.win, "cancelled", False) or signalled:
+            _lastrun("closed", "cancelled")
             # SystemExit unwinds cleanly from wherever the boot happens to be,
             # including out of a module-level import in frostbyte_gui.
             sys.exit(0)

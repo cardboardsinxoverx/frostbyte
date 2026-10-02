@@ -210,3 +210,123 @@ def test_newest_scan_reads_the_catalog(monkeypatch):
     assert nexrad_tools.newest_scan("KVWX", "N0B", now=now) is None
     monkeypatch.setattr(requests, "get", lambda url, **_kw: _R(200, "<catalog/>"))
     assert nexrad_tools.newest_scan("KVWX", "N0B", now=now) is None
+
+
+def test_a_level_ii_volume_still_being_scanned_is_looked_at_again():
+    """The Level II listing names volumes, not cuts: a SAILS pass of the
+    volume the radar is on never shows as a newer scan, so a Level II loop
+    caught up only once a volume -- velocity every other N0B (Evan,
+    2026-09-30). While that volume is young and the loop's newest frame is
+    a pass old, the catch-up looks; a Level III loop, a fresh frame, or an
+    old volume does not."""
+    now = datetime.now(timezone.utc)
+    vol = now.replace(microsecond=0) - G.timedelta(minutes=4)
+    first_pass = vol + G.timedelta(seconds=20)
+
+    def owner(code):
+        o = _Owner(code=code, n=24)
+        o._nexrad_panel_reload()
+        o.nexrad_viewer.add_frame(first_pass.isoformat(), "/nowhere/p1.png")
+        o.nexrad_viewer.finish()
+        o._nexrad_proc = None
+        o.listed = vol                           # no newer volume listed
+        return o
+    o = owner("L2VEL@0.5")
+    before = len(o.spawned)
+    o._nexrad_panel_refresh()
+    assert len(o.spawned) == before + 1, "the SAILS pass was never looked for"
+    n0b = owner("N0B")
+    before = len(n0b.spawned)
+    n0b._nexrad_panel_refresh()
+    assert len(n0b.spawned) == before
+    assert not G._l2_pass_may_be_due("L2VEL@0.5", vol,
+                                     now - G.timedelta(seconds=30), now=now)
+    assert not G._l2_pass_may_be_due("L2VEL@0.5", vol - G.timedelta(
+        minutes=10), first_pass - G.timedelta(minutes=10), now=now)
+
+
+def test_the_pane_ticks_every_two_minutes():
+    """SAILS makes a 0.5 pass every ~2.5 minutes; a five-minute clock put
+    two N0B passes on the loop at once and a velocity pane a volume behind.
+    The stale mark (and the storms lane on it) stays at five."""
+    v = G.NexradSiteViewer()
+    assert v._AUTO_REFRESH_S == 120.0 and v._auto_timer.interval() == 120_000
+    assert v._STALE_S == 300.0
+
+
+def test_the_fps_slider_sets_the_loop_and_a_saved_speed_moves_it():
+    """FPS is a slider since 2026-09-30 (Evan: the box beside Warnings had
+    stopped taking a number). Its memory is the old line edit, hidden, which
+    picker state saves by name: a restored speed moves the slider and the
+    readout, and the slider sets a playing loop at once."""
+    from PyQt6.QtWidgets import QLabel, QLineEdit, QSlider
+
+    class Rail:
+        _on_nexrad_fps_slider = W._on_nexrad_fps_slider
+        _on_nexrad_fps = W._on_nexrad_fps
+        _nexrad_fps_value = W._nexrad_fps_value
+
+        def __init__(self):
+            self.nexrad_viewer = G.NexradSiteViewer()
+            self.radar_nexrad_fps = QLineEdit("8")
+            self.radar_nexrad_fps_slider = QSlider()
+            self.radar_nexrad_fps_slider.setRange(1, 30)
+            self.radar_nexrad_fps_slider.setValue(8)
+            self.radar_nexrad_fps_lbl = QLabel("8 fps")
+            self.radar_nexrad_fps.textChanged.connect(self._on_nexrad_fps)
+            self.radar_nexrad_fps_slider.valueChanged.connect(
+                self._on_nexrad_fps_slider)
+    r = Rail()
+    v = r.nexrad_viewer
+    v._playing = True
+    r.radar_nexrad_fps_slider.setValue(20)
+    assert r.radar_nexrad_fps.text() == "20" and v._fps == 20
+    assert v._timer.interval() == 50, "the playing loop kept its old pace"
+    assert r.radar_nexrad_fps_lbl.text() == "20 fps"
+    r.radar_nexrad_fps.setText("3")                   # a saved speed restored
+    assert r.radar_nexrad_fps_slider.value() == 3 and v._fps == 3
+    assert r.radar_nexrad_fps_lbl.text() == "3 fps"
+    r.radar_nexrad_fps.setText("99")                  # held to the range
+    assert r.radar_nexrad_fps_slider.value() == 30 and v._fps == 30
+    v._playing = False
+    v._timer.stop()
+
+
+def test_a_playing_loop_decodes_its_next_frames_ahead(tmp_path):
+    """A 48-scan loop is deeper than the pane's decoded-frame cache, so each
+    step decoded a ~2400 x 1600 PNG on the GUI thread (~25 ms a pane): the
+    loop could not go faster than that. While it plays, the next frames are
+    decoded on worker threads and a step only turns one into a pixmap."""
+    from PyQt6.QtGui import QColor, QImage
+    paths = []
+    for k in range(4):
+        img = QImage(64, 32, QImage.Format.Format_RGB32)
+        img.fill(QColor(10 * k, 20, 30))
+        p = tmp_path / f"f{k}.png"
+        assert img.save(str(p))
+        paths.append(str(p))
+    v = G.NexradSiteViewer()
+    v.begin("KAMA · test", depth=4, code="N0B")
+    for k, p in enumerate(paths):
+        v.add_frame(f"2026-09-30T02:0{k}:00+00:00", p)
+    v.finish()
+    v._show(0)
+    assert not v._decode._jobs, "decoded ahead while nothing was playing"
+    # Frames already decoded (each is shown as it lands) are not asked for
+    # again; as the loop deepens past the cache, they are not there.
+    v._pix.clear()
+    v._playing = True
+    v._show(0)
+    ahead = G._NexradDecode.AHEAD
+    assert set(k[0] for k in v._decode._jobs) == {paths[i] for i in range(1, 1 + ahead)}
+    job = v._decode._jobs[(paths[1], None)]
+    job.result(timeout=5)
+    v._pix.clear()
+    v._show(1)
+    assert (paths[1], None) not in v._decode._jobs, "the decoded one unused"
+    assert v._pix[paths[1]].width() == 64
+    assert set(k[0] for k in v._decode._jobs) == \
+        {paths[(1 + i) % 4] for i in range(1, 1 + ahead)}, "the loop wraps"
+    v._playing = False
+    v.hide()
+    v._decode.clear()
