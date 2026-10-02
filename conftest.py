@@ -56,6 +56,7 @@ whether the app happens to be open.
 """
 import ast
 import atexit
+import logging
 import os
 import shutil
 import subprocess
@@ -149,6 +150,17 @@ if not os.environ.get("FROSTBYTE_CONFIG_DIR"):
     os.environ["FROSTBYTE_CONFIG_DIR"] = _SUITE_CONFIG
     atexit.register(shutil.rmtree, _SUITE_CONFIG, ignore_errors=True)
 
+
+@pytest.fixture(autouse=True)
+def _reset_logging_disable():
+    """Collection imports every module, and ~20 call logging.disable(CRITICAL)
+    at import. That is process-wide and sits above every handler, so it blinds
+    caplog for whichever test runs next. Lift it before each test."""
+    if logging.root.manager.disable > logging.NOTSET:
+        logging.disable(logging.NOTSET)
+    yield
+    if logging.root.manager.disable > logging.NOTSET:
+        logging.disable(logging.NOTSET)
 
 
 def _top_level_body(tree):
